@@ -1,4 +1,4 @@
-//! Explicit Janet transports share discovery but not routing authority.
+//! Explicit MCP transports share discovery but not routing authority.
 use super::*;
 use crate::daemon::{exchange, pong_guest};
 use tokio::net::UnixStream;
@@ -66,6 +66,7 @@ impl Direct {
 enum Binding {
     Direct { session_id: String, cwd: String },
     Agy(agy::Target),
+    Managed(managed::Target),
 }
 
 #[derive(Debug, Clone)]
@@ -110,22 +111,90 @@ impl Client {
         }
     }
 
-    pub(super) fn is_agy(&self) -> bool {
-        matches!(self.binding, Binding::Agy(_))
+    pub(super) fn managed(target: managed::Target) -> Self {
+        Self {
+            guest: GuestId::PsychoScript,
+            binding: Binding::Managed(target),
+            discovery: OnceCell::new(),
+        }
     }
 
-    pub(super) fn check_agy(&self, driver: &str) -> Result<(), String> {
-        if driver != "agy"
-            || !matches!(&self.binding, Binding::Agy(target) if *target == agy::Target::from_env()?)
-        {
-            return Err("Antigravity MCP launch changed.".into());
+    fn agy_ui(&self) -> bool {
+        matches!(
+            &self.binding,
+            Binding::Agy(_) | Binding::Managed(managed::Target { driver: "agy", .. })
+        )
+    }
+
+    pub(super) fn check_environment(&self, driver: &str, socket: &Path) -> Result<(), String> {
+        match &self.binding {
+            Binding::Managed(target) => {
+                if *target != managed::Target::from_env(driver, socket)? {
+                    return Err("Managed PsychoScript MCP launch changed.".into());
+                }
+            }
+            Binding::Agy(target) => {
+                reject_managed_hints()?;
+                if driver != "agy" || *target != agy::Target::from_env()? {
+                    return Err("Antigravity MCP launch changed.".into());
+                }
+            }
+            Binding::Direct { .. } => {
+                reject_managed_hints()?;
+                check_launch(std::env::var_os("CANT_REPL_LAUNCH"))?;
+            }
         }
         Ok(())
     }
 
-    async fn discover(&self, socket: &Path, disabled: &[String]) -> Result<Value, String> {
-        let mut stream = connect(socket).await?;
-        check_guest(&mut stream, self.guest).await?;
+    pub(super) fn valid_envelope(&self, raw: &str, msg: &Value) -> bool {
+        valid_envelope(raw, msg, &self.binding)
+    }
+
+    pub(super) async fn check_aux(
+        &self,
+        stream: &mut UnixStream,
+        guest: GuestId,
+        disabled: &[String],
+    ) -> Result<(), String> {
+        match &self.binding {
+            Binding::Agy(target) => target.check_aux(stream, self.guest, guest).await,
+            Binding::Managed(target) if guest == GuestId::Janet => {
+                // As for REPL, verify mixed support before sending any launch ID.
+                self.tool_info(stream, disabled).await?;
+                match exchange(stream, &target.check()).await? {
+                    DaemonResponse::Ok => Ok(()),
+                    _ => Err("Stale managed REPL launch".into()),
+                }
+            }
+            _ => Err("Invalid auxiliary MCP target.".into()),
+        }
+    }
+
+    async fn discover(
+        &self,
+        socket: &Path,
+        disabled: &[String],
+    ) -> Result<(UnixStream, Value), String> {
+        tokio::time::timeout(DISCOVERY_TIMEOUT, async {
+            let mut stream = connect(socket).await?;
+            let primary = match self.binding {
+                Binding::Managed(_) => GuestId::Janet,
+                _ => self.guest,
+            };
+            check_guest(&mut stream, primary).await?;
+            let entry = self.tool_info(&mut stream, disabled).await?;
+            Ok((stream, entry))
+        })
+        .await
+        .map_err(|_| "Timed out discovering Cant MCP.")?
+    }
+
+    async fn tool_info(
+        &self,
+        stream: &mut UnixStream,
+        disabled: &[String],
+    ) -> Result<Value, String> {
         let lang = self.guest.as_str();
         let info = DaemonRequest::ToolInfo {
             language: lang.into(),
@@ -136,7 +205,7 @@ impl Client {
             name,
             description,
             mut input_schema,
-        } = exchange(&mut stream, &info).await?
+        } = exchange(stream, &info).await?
         else {
             return Err(format!("Expected {lang} REPL tool information."));
         };
@@ -155,13 +224,14 @@ impl Client {
             || props["inputs"]["type"] != "object"
             || props["inputs"]["additionalProperties"]["type"] != "string"
         {
-            return Err("Incompatible Janet REPL tool information.".into());
+            return Err(format!("Incompatible {lang} REPL tool information."));
         }
         input_schema["properties"]
             .as_object_mut()
             .unwrap()
             .retain(|field, _| {
-                (self.is_agy() && matches!(field.as_str(), "sessionId" | "cwd"))
+                (matches!(self.binding, Binding::Agy(_))
+                    && matches!(field.as_str(), "sessionId" | "cwd"))
                     || matches!(
                         field.as_str(),
                         "language"
@@ -176,10 +246,12 @@ impl Client {
                             | "limit"
                     )
             });
-        if self.is_agy() {
+        if self.agy_ui() {
             return Ok(build_tool_entry(name, description, input_schema, "agy"));
         }
-        input_schema["required"] = json!(["op", "language"]);
+        if matches!(self.binding, Binding::Direct { .. }) {
+            input_schema["required"] = json!(["op", "language"]);
+        }
         Ok(json!({"name":name,"description":description,"inputSchema":input_schema}))
     }
 
@@ -192,8 +264,9 @@ impl Client {
         mut params: Value,
         cancel: CancellationToken,
     ) -> Value {
-        let invalid = || jsonrpc_error(id.clone(), -32602, "Invalid Janet MCP request.");
+        let invalid = || jsonrpc_error(id.clone(), -32602, "Invalid MCP request.");
         let disabled = &options.disabled_namespaces;
+        let managed = matches!(self.binding, Binding::Managed(_));
         let request = match method {
             "tools/list" => None,
             "tools/call" => {
@@ -202,7 +275,7 @@ impl Client {
                     .and_then(|p| p.remove("arguments"))
                     .unwrap_or_else(|| json!({}));
                 let name = params["name"].as_str().unwrap_or("");
-                let (session_id, cwd) = match &self.binding {
+                let scope = match &self.binding {
                     Binding::Direct { session_id, cwd } => {
                         if name != "repl"
                             || args.as_object_mut().and_then(|o| o.remove("language"))
@@ -210,32 +283,40 @@ impl Client {
                         {
                             return invalid();
                         }
-                        (session_id.clone(), cwd.clone())
+                        Some((session_id.clone(), cwd.clone()))
                     }
-                    Binding::Agy(target) => {
-                        let Some(scope) = target.scope(self.guest, &mut args) else {
-                            return invalid();
-                        };
-                        let endpoint = Endpoint::Agy {
-                            path: socket,
-                            target,
-                            guest: self.guest,
-                        };
-                        match name {
-                            "jobs" if args["allSessions"] != true => {
-                                return handle_jobs_tool_call(endpoint, id, scope.0, args).await
-                            }
-                            "background" if options.background_enabled() => {
-                                return handle_background_tool_call(
-                                    endpoint, id, scope.0, scope.1, args, cancel,
-                                )
-                                .await
-                            }
-                            "repl" => scope,
-                            _ => return invalid(),
-                        }
-                    }
+                    Binding::Managed(target) => target.scope(&mut args),
+                    Binding::Agy(target) => target.scope(self.guest, &mut args),
                 };
+                let Some((session_id, cwd)) = scope else {
+                    return invalid();
+                };
+                let endpoint = Endpoint::Guarded {
+                    path: socket,
+                    client: self,
+                    disabled,
+                };
+                match name {
+                    "jobs" => {
+                        if args["allSessions"] == true
+                            || (managed && !managed::valid_jobs(&args, disabled))
+                        {
+                            return invalid();
+                        }
+                        return handle_jobs_tool_call(endpoint, id, session_id, args).await;
+                    }
+                    "background" if options.background_enabled() => {
+                        if managed && !managed::valid_background(&args) {
+                            return jsonrpc_error(id, -32602, "Provide a script to run or a job id to watch. Room messages arrive as managed turns.");
+                        }
+                        return handle_background_tool_call(
+                            endpoint, id, session_id, cwd, args, cancel,
+                        )
+                        .await;
+                    }
+                    "repl" => {}
+                    _ => return invalid(),
+                }
                 let Some(request) = arguments(args) else {
                     return invalid();
                 };
@@ -244,50 +325,74 @@ impl Client {
                     cwd,
                     language: self.guest.as_str().into(),
                     disabled_namespaces: disabled.clone(),
-                    worker_driver: "agy".into(),
+                    worker_driver: match &self.binding {
+                        Binding::Managed(target) => target.driver,
+                        _ => "agy",
+                    }
+                    .into(),
                     env: Default::default(),
                 };
                 Some(match &self.binding {
-                    Binding::Agy(agy::Target::Managed { launch, .. }) => {
+                    Binding::Agy(agy::Target::Managed { launch, .. })
+                    | Binding::Managed(managed::Target { launch, .. }) => {
                         DaemonRequest::ReplManagedV1 {
                             key,
                             launch: launch.clone(),
                             request,
                         }
                     }
-                    _ => DaemonRequest::Repl { key, request },
+                    Binding::Direct { .. } | Binding::Agy(agy::Target::Hook) => {
+                        DaemonRequest::Repl { key, request }
+                    }
                 })
             }
             _ => return jsonrpc_error(id, -32601, "Method not found."),
         };
-        // Cache failures too. Neither a concurrent caller nor a later list may
-        // retry discovery against a replacement listener.
-        let entry = self
-            .discovery
-            .get_or_init(|| async {
-                tokio::time::timeout(DISCOVERY_TIMEOUT, self.discover(socket, disabled))
-                    .await
-                    .unwrap_or_else(|_| Err("Timed out discovering Janet MCP.".into()))
-            })
-            .await;
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(message) => return jsonrpc_error(id, -32603, message),
+        // A Janet pong alone doesn't identify a mixed host. Verify the JS
+        // schema before sending a launch on this very stream. No session
+        // authority is needed for tools/list during harness initialization.
+        let verified = if managed {
+            match self.discover(socket, disabled).await {
+                Ok(pair) => Some(pair),
+                Err(message) => return jsonrpc_error(id, -32603, &message),
+            }
+        } else {
+            None
+        };
+        let entry = if let Some((_, entry)) = &verified {
+            entry
+        } else {
+            // Keep legacy discovery sticky, even on failure.
+            match self
+                .discovery
+                .get_or_init(|| async {
+                    self.discover(socket, disabled)
+                        .await
+                        .map(|(_, entry)| entry)
+                })
+                .await
+            {
+                Ok(entry) => entry,
+                Err(message) => return jsonrpc_error(id, -32603, message),
+            }
         };
         let Some(req) = request else {
-            let tools = if self.is_agy() {
-                options.tools(entry.clone())
-            } else {
-                vec![entry.clone()]
+            let tools = match &self.binding {
+                Binding::Agy(_) => options.tools(entry.clone()),
+                Binding::Managed(_) => managed::tools(options, entry.clone()),
+                Binding::Direct { .. } => vec![entry.clone()],
             };
             return json!({"jsonrpc":"2.0", "id":id, "result":{"tools":tools}});
         };
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => mcp_tool_result(id, "Janet request cancelled.".into(), true),
+            _ = cancel.cancelled() => mcp_tool_result(id, "REPL request cancelled.".into(), true),
             reply = async {
+                if let Some((mut stream, _)) = verified {
+                    return exchange(&mut stream, &req).await;
+                }
                 let mut stream = connect(socket).await?;
-                if self.is_agy() {
+                if matches!(self.binding, Binding::Agy(_)) {
                     tokio::time::timeout(DISCOVERY_TIMEOUT, check_guest(&mut stream, self.guest)).await.map_err(|_| "Timed out verifying Cant daemon.")??;
                 }
                 exchange(&mut stream, &req).await
@@ -307,7 +412,7 @@ async fn check_guest(stream: &mut UnixStream, expected: GuestId) -> Result<(), S
 pub(super) async fn connect(socket: &Path) -> Result<UnixStream, String> {
     UnixStream::connect(socket)
         .await
-        .map_err(|_| "Janet MCP requires a running daemon.".into())
+        .map_err(|_| "Cant MCP requires a running daemon.".into())
 }
 
 fn arguments(mut args: Value) -> Option<ReplRequest> {
@@ -328,7 +433,7 @@ fn arguments(mut args: Value) -> Option<ReplRequest> {
 // serde_json::Value would erase duplicate keys, including escaped spellings.
 // Validate the original object at each routing boundary before dispatch. Inputs
 // themselves are literal strings, never another routing envelope.
-pub(super) fn valid_envelope(raw: &str, msg: &Value, agy: bool) -> bool {
+fn valid_envelope(raw: &str, msg: &Value, binding: &Binding) -> bool {
     use serde::de::{IgnoredAny, MapAccess, Visitor};
     use serde::Deserialize;
     struct Unique {
@@ -358,6 +463,9 @@ pub(super) fn valid_envelope(raw: &str, msg: &Value, agy: bool) -> bool {
     fn unique<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
         d.deserialize_map(Unique { arguments: true })
     }
+    fn unique_meta<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+        d.deserialize_map(Unique { arguments: false })
+    }
     struct LiteralInputs;
     impl<'de> Deserialize<'de> for LiteralInputs {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -368,8 +476,8 @@ pub(super) fn valid_envelope(raw: &str, msg: &Value, agy: bool) -> bool {
     #[derive(Deserialize, Default)]
     #[serde(deny_unknown_fields)]
     struct Params {
-        #[serde(default)]
-        _meta: Option<IgnoredAny>,
+        #[serde(default, deserialize_with = "unique_meta")]
+        _meta: (),
         #[serde(default, rename = "name")]
         _name: Option<IgnoredAny>,
         #[serde(default, rename = "arguments", deserialize_with = "unique")]
@@ -391,7 +499,7 @@ pub(super) fn valid_envelope(raw: &str, msg: &Value, agy: bool) -> bool {
     if msg.get("params").is_some_and(|p| !p.is_object())
         || params
             .get("_meta")
-            .is_some_and(|meta| !agy || !meta.is_object())
+            .is_some_and(|meta| matches!(binding, Binding::Direct { .. }) || !meta.is_object())
     {
         return false;
     }
@@ -401,7 +509,7 @@ pub(super) fn valid_envelope(raw: &str, msg: &Value, agy: bool) -> bool {
             "tools/list" => params.get("name").is_none() && params.get("arguments").is_none(),
             "tools/call" => match params["name"].as_str() {
                 Some("repl") => params["arguments"].is_object(),
-                Some("jobs" | "background") if agy => {
+                Some("jobs" | "background") if !matches!(binding, Binding::Direct { .. }) => {
                     params.get("arguments").is_none_or(Value::is_object)
                 }
                 _ => false,
@@ -420,10 +528,15 @@ mod tests {
     fn agy_accepts_mcp_metadata_but_not_duplicate_hook_fields() {
         let raw = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"repl","_meta":{"progressToken":1},"arguments":{"op":"history","cwd":"/workspace/demo"}}}"#;
         let msg = serde_json::from_str(raw).unwrap();
-        assert!(valid_envelope(raw, &msg, true));
-        assert!(!valid_envelope(raw, &msg, false));
+        let agy = Binding::Agy(agy::Target::Hook);
+        let direct = Binding::Direct {
+            session_id: "demo".into(),
+            cwd: "/workspace/demo".into(),
+        };
+        assert!(valid_envelope(raw, &msg, &agy));
+        assert!(!valid_envelope(raw, &msg, &direct));
         let duplicate = raw.replace(r#""cwd":"#, r#""cw\u0064":"/workspace/other","cwd":"#);
-        assert!(!valid_envelope(&duplicate, &msg, true));
+        assert!(!valid_envelope(&duplicate, &msg, &agy));
     }
 
     #[test]

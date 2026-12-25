@@ -79,8 +79,10 @@ impl AgyInteractiveProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         env.apply_to(&mut cmd);
-        if env.launch.is_some() {
-            // Preserve the session key, not the normalized ACP path or MCP's cwd.
+        // Both MCP routes need the session key, not ACP's normalized path.
+        if env.repl_guest == crate::config::GuestId::PsychoScript {
+            env.apply_js_mcp(&mut cmd, cwd);
+        } else if env.launch.is_some() {
             cmd.env("CANT_AGY_CWD", cwd);
         }
         #[cfg(unix)]
@@ -1079,5 +1081,54 @@ fn parse_permission_request(
         title,
         detail,
         options,
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn agy_exports_only_the_stamped_guests_mcp_route() {
+    use crate::config::GuestId::{Janet, Monty, PsychoScript};
+    use cant_protocol::daemon::ReplLaunchId;
+
+    let script = r#"printf '%s|%s|%s' "${CANT_REPL_GUEST-unset}" "${CANT_MCP_CWD-unset}" "${CANT_AGY_CWD-unset}" > route"#;
+    let launch = AgyLaunchConfig {
+        program: "/bin/sh".into(),
+        prefix_args: vec!["-c".into(), script.into()],
+    };
+    for (repl_guest, stamped) in [
+        (PsychoScript, true),
+        (PsychoScript, false),
+        (Janet, true),
+        (Monty, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join(".");
+        let env = InteractiveSpawnEnv {
+            repl_guest,
+            launch: stamped.then(|| ReplLaunchId(Uuid::new_v4().to_string())),
+            daemon_socket: Some(dir.path().join("daemon.sock")),
+            slot_env: ["CANT_REPL_GUEST", "CANT_MCP_CWD", "CANT_AGY_CWD"]
+                .map(|key| (key.into(), "stale".into()))
+                .into(),
+            session_id: "demo".into(),
+            room_channel: None,
+            model: None,
+            system_prompt: None,
+            session_skills: Default::default(),
+            pi_session_file: None,
+            resume_handle: None,
+            strict_native: false,
+        };
+        let agy = AgyInteractiveProcess::spawn(&launch, &cwd, &env).unwrap();
+        agy.shutdown().await;
+        let expected = match (repl_guest, stamped) {
+            (_, false) => "unset|unset|unset".to_owned(),
+            (PsychoScript, true) => format!("psychoscript|{}|unset", cwd.display()),
+            (_, true) => format!("unset|unset|{}", cwd.display()),
+        };
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("route")).unwrap(),
+            expected
+        );
     }
 }

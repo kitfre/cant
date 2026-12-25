@@ -1845,7 +1845,7 @@ async fn guest_boundary_rejected_function_reads_do_not_create_or_advance_cursors
     get.call(&reader, json!({"key":"room/seen","meta":true}))
         .await
         .unwrap();
-    Arc::get_mut(&mut writer.sessions).unwrap().language = crate::language::TEST_MONTY;
+    Arc::get_mut(&mut writer.workspace).unwrap().language = crate::language::TEST_MONTY;
     for key in ["room/seen", "room/unseen"] {
         let args = json!({"name":key, "source":"lambda x: x"});
         set_fn.call(&writer, args.clone()).await.unwrap();
@@ -1884,7 +1884,7 @@ async fn room_functions_keep_their_guest_across_restart_and_cas() {
         let store = Arc::new(StateStore::open(&cfg).unwrap().0);
         let hub = Arc::new(CommsHub::with_store(store.clone()));
         let mut ctx = test_ctx(hub, "author", dir.path().to_str().unwrap());
-        Arc::get_mut(&mut ctx.sessions).unwrap().language = language;
+        Arc::get_mut(&mut ctx.workspace).unwrap().language = language;
         (store, ctx)
     };
     let (store, janet) = boot(TEST_JANET);
@@ -2148,7 +2148,7 @@ async fn room_env_only_janet_revision_mismatches_are_typed_conflicts() {
     let before = snapshot();
     let updates = hub.subscribe_env_updates();
     for language in [TEST_MONTY, TEST_JANET] {
-        Arc::get_mut(&mut ctx.sessions).unwrap().language = language;
+        Arc::get_mut(&mut ctx.workspace).unwrap().language = language;
         let expected = if language.id == "janet" {
             "RoomRevisionConflict"
         } else {

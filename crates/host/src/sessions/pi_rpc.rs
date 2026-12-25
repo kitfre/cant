@@ -5,6 +5,7 @@ use super::driver::{
     InitOutcome, InteractiveSpawnEnv, SessionEvent, ThoughtBurstTracker,
 };
 use super::skills::SessionSkillLaunch;
+use crate::config::GuestId;
 use crate::driver_io;
 use cant_protocol::daemon::{
     CompactionCeilingSource, ContextUsage, ContextUsageSource, PermissionOption, PermissionRequest,
@@ -85,8 +86,14 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Pi suffixes colliding invocation names with :N. This is a readiness marker,
 // not authentication; only the separate live launch can authorize attachment.
-fn has_janet_marker(commands: &Value) -> bool {
-    const MARKER: &str = "cant-janet-v1";
+fn has_managed_marker(commands: &Value, guest: GuestId) -> bool {
+    const JANET: &str = "cant-janet-v1";
+    const PSYCHOSCRIPT: &str = "cant-psychoscript-v1";
+    let (marker, description) = match guest {
+        GuestId::Janet => (JANET, "Cant managed Janet v1"),
+        GuestId::PsychoScript => (PSYCHOSCRIPT, "Cant managed PsychoScript v1"),
+        GuestId::Monty => return false,
+    };
     let Some(commands) = commands.as_array() else {
         return false;
     };
@@ -95,18 +102,13 @@ fn has_janet_marker(commands: &Value) -> bool {
         let Some(name) = command["name"].as_str() else {
             return false;
         };
-        if name
-            .strip_prefix(MARKER)
-            .is_some_and(|suffix| suffix.starts_with(':'))
-        {
-            return false;
-        }
-        if name != MARKER {
+        if !matches!(name.split(':').next(), Some(JANET | PSYCHOSCRIPT)) {
             continue;
         }
         let info = &command["sourceInfo"];
         if found
-            || command["description"] != "Cant managed Janet v1"
+            || name != marker
+            || command["description"] != description
             || command["source"] != "extension"
             || !info["path"]
                 .as_str()
@@ -129,7 +131,7 @@ fn has_janet_marker(commands: &Value) -> bool {
 }
 
 pub struct PiRpcProcess {
-    stamped: bool,
+    managed_guest: Option<GuestId>,
     // Aborting a tool may retire the managed extension even if Pi settles normally.
     pub(super) retired: bool,
     pub(super) child: crate::pool::runtime::GroupChild,
@@ -161,7 +163,8 @@ impl PiRpcProcess {
         cwd: &Path,
         env: &InteractiveSpawnEnv,
     ) -> Result<Self, String> {
-        if env.launch.is_some() {
+        let managed_guest = env.launch.as_ref().map(|_| env.repl_guest);
+        if managed_guest.is_some() {
             use rustix::fs::{accessat, Access, AtFlags, CWD};
             // Pi reports its physical cwd, but the launch is bound to the
             // original spelling. Even Path equality ignores a trailing slash.
@@ -204,6 +207,9 @@ impl PiRpcProcess {
         }
         let mut cmd = Command::new(&launch.program);
         env.apply_to(&mut cmd);
+        if let Some(guest) = managed_guest {
+            cmd.env("CANT_REPL_GUEST", guest.as_str());
+        }
         cmd.args(&launch.prefix_args).args(["--mode", "rpc"]);
         if let Some(ref sf) = session_file {
             if let Some(parent) = sf.parent() {
@@ -258,7 +264,7 @@ impl PiRpcProcess {
             stderr_task: Some(stderr_task),
             frame: Vec::new(),
             next_req_id: 1,
-            stamped: env.launch.is_some(),
+            managed_guest,
             retired: false,
             session_file,
             resumed_existing_file,
@@ -353,7 +359,7 @@ impl PiRpcProcess {
         }
     }
 
-    async fn stamped_startup(&mut self, request: Value) -> Result<Value, String> {
+    async fn stamped_startup(&mut self, request: Value, guest: GuestId) -> Result<Value, String> {
         let state = self.stamped_request(request).await?;
         let file = self.session_file.as_deref().and_then(Path::to_str);
         if file.is_none()
@@ -369,8 +375,11 @@ impl PiRpcProcess {
         let data = self
             .stamped_request(json!({"id":id,"type":"get_commands"}))
             .await?;
-        if !has_janet_marker(&data["commands"]) {
-            return Err("Missing or ambiguous managed Janet extension".into());
+        if !has_managed_marker(&data["commands"], guest) {
+            return Err(format!(
+                "Missing or ambiguous managed {} extension",
+                guest.name()
+            ));
         }
         Ok(state)
     }
@@ -379,12 +388,12 @@ impl PiRpcProcess {
         let req_id = format!("init-{}", self.next_req_id);
         self.next_req_id += 1;
         let request = json!({"id": req_id, "type": "get_state"});
-        if self.stamped {
+        if let Some(guest) = self.managed_guest {
             return tokio::select! {
                 biased;
                 _ = stop.cancelled() => Err("session stopped".into()),
                 _ = tokio::time::sleep(PREFLIGHT_TIMEOUT) => Err("managed Pi startup timed out".into()),
-                result = self.stamped_startup(request) => result,
+                result = self.stamped_startup(request, guest) => result,
             };
         }
         self.send(request).await?;
@@ -493,7 +502,7 @@ impl PiRpcProcess {
         self.next_req_id += 1;
 
         let request = json!({"id": req_id, "type": "prompt", "message": prompt});
-        if self.stamped {
+        if self.managed_guest.is_some() {
             // Extension commands run before the RPC input gate. A successful
             // `handled` reply likewise means no agent run was started.
             if prompt.trim_start().starts_with('/') {
@@ -522,7 +531,6 @@ impl PiRpcProcess {
 
         let mut state = PiTurnState {
             assistant_text: String::new(),
-            fallback_text: String::new(),
             turn_error: None,
             stop_reason: "end_turn".to_string(),
             cancelled_sent: false,
@@ -543,7 +551,7 @@ impl PiRpcProcess {
                 Some(()) = cancel_rx.recv() => {
                     if !state.cancelled_sent {
                         state.cancelled_sent = true;
-                        self.retired = self.stamped;
+                        self.retired = self.managed_guest.is_some();
                         let abort_id = format!("abort-{}", self.next_req_id);
                         self.next_req_id += 1;
                         let _ = self.send(json!({"id": abort_id, "type": "abort"})).await;
@@ -554,7 +562,7 @@ impl PiRpcProcess {
                     match rec["type"].as_str() {
                         Some("response") => {
                             if rec["id"].as_str() == Some(req_id.as_str()) {
-                                if self.stamped {
+                                if self.managed_guest.is_some() {
                                     return Err("duplicate managed Pi prompt response".into());
                                 }
 
@@ -593,11 +601,7 @@ impl PiRpcProcess {
                             if let Some(act) = state.thoughts.finalize() {
                                 on_event(act);
                             }
-                            let final_text = if state.assistant_text.is_empty() {
-                                state.fallback_text
-                            } else {
-                                state.assistant_text
-                            };
+                            let final_text = state.assistant_text;
                             let final_stop_reason = state.stop_reason;
                             let final_error = state.turn_error;
                             if self.supports_session_stats {
@@ -702,7 +706,7 @@ impl PiRpcProcess {
                 if msg["role"] == "assistant" {
                     if let Some(sr) = msg["stopReason"].as_str() {
                         state.stop_reason = sr.to_string();
-                        if self.stamped && matches!(sr, "aborted" | "cancelled") {
+                        if self.managed_guest.is_some() && matches!(sr, "aborted" | "cancelled") {
                             self.retired = true;
                         }
                     }
@@ -756,15 +760,20 @@ impl PiRpcProcess {
                         }
                     }
                     if state.assistant_text.is_empty() {
-                        if let Some(blocks) = msg["content"].as_array() {
-                            let joined: String = blocks
-                                .iter()
-                                .filter(|b| b["type"] == "text")
-                                .filter_map(|b| b["text"].as_str())
-                                .collect();
-                            if !joined.is_empty() {
-                                state.fallback_text = joined;
-                            }
+                        state.assistant_text = msg["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|b| b["type"] == "text")
+                            .filter_map(|b| b["text"].as_str())
+                            .collect();
+                    }
+                    // Only the assistant boundary closes progress, not a delta,
+                    // text block or tool event. Settlement owns the last message.
+                    if msg["stopReason"] == "toolUse" {
+                        let text = std::mem::take(&mut state.assistant_text);
+                        if !state.cancelled_sent && !text.is_empty() {
+                            on_event(SessionEvent::Progress(text));
                         }
                     }
                 }
@@ -881,6 +890,7 @@ impl PiRpcProcess {
                     }
                 }
             }
+            Some("auto_retry_start") => state.discard_partial(on_event),
             Some("auto_retry_end") => {
                 // Pi reports retry success for any non-error assistant stop,
                 // including an abort. Only settle the turn at agent_settled.
@@ -895,6 +905,7 @@ impl PiRpcProcess {
             Some("auto_compaction_end") | Some("compaction_end") => {
                 let will_retry = handle_compaction(rec, &mut state.last_exact, on_event);
                 if will_retry {
+                    state.discard_partial(on_event);
                     state.turn_error = None;
                 }
             }
@@ -1091,12 +1102,20 @@ pub(super) struct PiExact {
 
 struct PiTurnState {
     assistant_text: String,
-    fallback_text: String,
     turn_error: Option<String>,
     stop_reason: String,
     cancelled_sent: bool,
     last_exact: Option<PiExact>,
     thoughts: ThoughtBurstTracker,
+}
+
+impl PiTurnState {
+    fn discard_partial(&mut self, on_event: &mut impl FnMut(SessionEvent)) {
+        if !self.assistant_text.is_empty() {
+            self.assistant_text.clear();
+            on_event(SessionEvent::DiscardPartial);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1440,6 +1459,7 @@ mod tests {
         let guide_md = "---\nname: demo-guide\ndescription: Read the guide.\n---\n# Guide\n";
         let table_md = "---\nname: demo-table\ndescription: Read the table.\n---\n# Table\n";
         let env = InteractiveSpawnEnv {
+            repl_guest: GuestId::Janet,
             launch: None,
             daemon_socket: None,
             slot_env: Default::default(),

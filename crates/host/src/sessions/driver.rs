@@ -239,6 +239,7 @@ pub enum SetModelError {
 
 #[derive(Debug, Clone)]
 pub struct InteractiveSpawnEnv {
+    pub repl_guest: crate::config::GuestId,
     pub launch: Option<cant_protocol::daemon::ReplLaunchId>,
     pub daemon_socket: Option<PathBuf>,
     pub slot_env: std::collections::BTreeMap<String, String>,
@@ -257,7 +258,9 @@ impl InteractiveSpawnEnv {
     pub(super) fn apply_to(&self, cmd: &mut tokio::process::Command) {
         cmd.envs(&self.slot_env)
             .env_remove("CANT_REPL_LAUNCH")
+            .env_remove("CANT_REPL_GUEST")
             .env_remove("CANT_AGY_CWD")
+            .env_remove("CANT_MCP_CWD")
             .env("CANT_WORKER", "1")
             .env("CANT_WORKER_SESSION_ID", &self.session_id);
         if let Some(launch) = &self.launch {
@@ -272,10 +275,21 @@ impl InteractiveSpawnEnv {
             cmd.env("CANT_ROOM_CHANNEL", channel);
         }
     }
+
+    pub(super) fn apply_js_mcp(&self, cmd: &mut tokio::process::Command, cwd: &Path) {
+        if self.launch.is_some() && self.repl_guest == crate::config::GuestId::PsychoScript {
+            cmd.env("CANT_MCP_CWD", cwd)
+                .env("CANT_REPL_GUEST", self.repl_guest.as_str());
+        }
+    }
 }
 
 pub enum SessionEvent {
     Delta(String),
+    /// A complete assistant message before a tool call, not the turn's routed answer.
+    Progress(String),
+    /// A harness retry is replacing this message, not the earlier completed ones.
+    DiscardPartial,
     Activity {
         summary: String,
         active: bool,

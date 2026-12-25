@@ -1,6 +1,7 @@
 //! Durable interactive agent protocol sessions (`sessions/*` and daemon `Session*` RPC).
 
 pub mod agy_acp;
+mod bounce;
 pub mod capabilities;
 pub mod catalog;
 pub mod codex_app;
@@ -47,16 +48,17 @@ use crate::comms::{
 use crate::comms::{
     DeferReason, DeliveryOutcome, DeliveryReport, NotAddressedReason, TurnDisposition,
 };
+use crate::config::GuestId;
 use crate::jobs::JobManager;
-use crate::language::PromptSyntax;
+use crate::language::{Language, PromptSyntax};
 use crate::now_ms;
 use crate::pool::runtime::{redact, PoolRuntime, SettlementRx, STOP_SETTLE_TIMEOUT};
 use crate::store::{CompactionCeilingKey, CompactionCeilingRow, SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
-    AgentRole, CatalogModel, ChannelMessage, ChannelSummary, CompactionCeilingSource, ContextUsage,
-    ContextUsageSource, DaemonEvent, HarnessKind, ModelOption, ModelSwitchMode, PermissionRequest,
-    ReplToolResponse, ResumeMode, SessionActivityRecord, SessionStatus, SessionSummary,
-    SessionTurn, TurnMetrics,
+    AgentRole, Backend, BackendChange, BackendPin, BackendSettings, CatalogModel, ChannelMessage,
+    ChannelSummary, CompactionCeilingSource, ContextUsage, ContextUsageSource, DaemonEvent,
+    HarnessKind, ModelOption, ModelSwitchMode, PermissionRequest, ReplToolResponse, ResumeMode,
+    SessionActivityRecord, SessionStatus, SessionSummary, SessionTurn, TurnMetrics,
 };
 use cant_protocol::display::Display;
 use serde_json::Value;
@@ -105,10 +107,20 @@ impl TurnAudience {
         }
     }
 
-    fn instruction(self, room: &str, language: crate::language::Language) -> Option<String> {
+    fn instruction(
+        self,
+        room: &str,
+        role: AgentRole,
+        language: crate::language::Language,
+    ) -> Option<String> {
         Some(match self {
             Self::Direct => return None,
             Self::Room => format!("[room reply · {room}] Your answer posts automatically. Do not send it twice."),
+            Self::Coordination if role == AgentRole::Peer => format!(
+                "[coordination · {room}] Internal peer turn. Your answer stays in session history. \
+                 Report questions, blockers and results through your watched status, not room chat. \
+                 Do not send a separate message or mention."
+            ),
             Self::Coordination => format!(
                 "[coordination · {room}] Your answer stays in session history, not chat. No routine acknowledgment. \
                  If the human needs a result, decision, material disagreement or failure, deliberately send a concise message to {room} using the {send} capability.",
@@ -116,6 +128,19 @@ impl TurnAudience {
             ),
         })
     }
+}
+
+#[test]
+fn peer_coordination_does_not_invite_room_posts() {
+    let instruction = |role| {
+        TurnAudience::Coordination
+            .instruction("demo", role, crate::language::JANET)
+            .unwrap()
+    };
+    let peer = instruction(AgentRole::Peer);
+    assert!(peer.contains("watched status"));
+    assert!(!peer.contains("channels/send"));
+    assert!(instruction(AgentRole::Steward).contains("channels/send"));
 }
 
 enum RemovalCaller<'a> {
@@ -213,9 +238,21 @@ enum SessionCommand {
         model: String,
         reply: oneshot::Sender<Result<(SessionSummary, ModelSwitchMode), String>>,
     },
+    Bounce {
+        guard: Box<bounce::Guard>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Rotate {
         checkpoint_id: String,
     },
+}
+
+enum RestartReason {
+    SetModel {
+        driver: Option<InteractiveDriver>,
+        model: String,
+    },
+    Bounce,
 }
 
 #[derive(Debug, Clone)]
@@ -233,10 +270,20 @@ struct ParentStewardTarget {
     parent_handle: Option<String>,
 }
 
+/// Also fences reviewed operations across daemon restarts and SID reuse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Incarnation(Uuid);
+
+impl Default for Incarnation {
+    fn default() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
 #[derive(Default)]
 struct SessionRuntime {
     // Session IDs can be reused and an explicit stop need not bump generation.
-    incarnation: Arc<()>,
+    incarnation: Incarnation,
     // Retain the generation even while detached: late exits must not close a newer writer.
     generation: u64,
     live: Option<LiveSession>,
@@ -376,6 +423,7 @@ enum TurnEnd {
     Complete {
         renew: bool,
         metrics: TurnMetrics,
+        progress: String,
         text: String,
         error: Option<String>,
     },
@@ -407,6 +455,7 @@ impl SampleOrigin {
 }
 
 struct SessionEntry {
+    repl_guest: Option<GuestId>,
     imported_through: Option<u64>,
     summary: SessionSummary,
     turns: Vec<SessionTurn>,
@@ -520,6 +569,7 @@ impl SessionEntry {
             | TurnState::RetryStarting(InterruptedTurn { seq, .. }) => (None, Some(seq)),
         };
         SessionRow {
+            repl_guest: self.repl_guest,
             summary: self.summary.clone(),
             daemon_epoch_id,
             driver_handle_json: self.driver_handle_json.clone(),
@@ -604,6 +654,11 @@ impl SessionsInner {
     }
 }
 
+enum PreparedSession {
+    Unpooled(Option<GuestId>),
+    Pooled(String),
+}
+
 enum LaunchMode {
     Fresh {
         registration: Option<skills::WorkbenchSkills>,
@@ -617,6 +672,7 @@ enum LaunchMode {
 }
 
 struct Launch {
+    repl_guest: GuestId,
     driver: InteractiveDriver,
     summary: SessionSummary,
     system_prompt: Option<String>,
@@ -664,6 +720,67 @@ impl RuntimeExit {
                 RuntimeEnd::Error(format!("Managed Pi renewal failed: {err}")),
             );
         }
+    }
+
+    async fn restart(
+        &self,
+        reason: RestartReason,
+        proc: InteractiveBackend,
+        push: Option<PushGuard>,
+        stop: &CancellationToken,
+        ticket: Ticket,
+        inbox: &mut mpsc::Receiver<Admitted>,
+    ) -> Result<SessionSummary, String> {
+        // Leave admission open until shutdown finishes. A prompt racing the
+        // restart belongs to the replacement, not the retiring process.
+        let _ = proc.shutdown().await;
+        drop(push);
+        let mgr = &self.sessions;
+        let ctx_cfg = mgr.context_config_policy();
+        let mut gate = mgr.gate();
+        if !mgr.continuing(&mut gate) {
+            return Err("Daemon stopping".into());
+        }
+        let bounce = matches!(reason, RestartReason::Bounce);
+        let (hibernated, overflow) = {
+            let mut inner = mgr.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get_mut(&self.id)
+                .ok_or_else(|| format!("Unknown session '{}'.", self.id))?;
+            if entry.runtime.generation != self.generation
+                || stop.is_cancelled()
+                || entry.summary.status == SessionStatus::Stopped
+            {
+                return Err("Session stopped".into());
+            }
+            let live = entry.runtime.take_live().ok_or("Session detached")?;
+            entry.summary.status = SessionStatus::Hibernated;
+            if let RestartReason::SetModel { driver, model } = reason {
+                entry.change_model(driver, model);
+                SessionManager::enrich_summary_with(
+                    &ctx_cfg,
+                    &mut entry.summary,
+                    entry.imported_through.is_some(),
+                );
+            }
+            entry.persist(mgr.store.as_deref());
+            (entry.summary.clone(), live.overflow)
+        };
+        // Internal wake never joins rooms. Don't even relaunch a bounced
+        // writer if it lost membership while the process was shutting down.
+        if bounce
+            && !hibernated
+                .channel_id
+                .as_deref()
+                .is_some_and(|room| mgr.comms.authorized_members(room, &[&self.id]))
+        {
+            mgr.publish_snapshot(hibernated);
+            return Err("Session is no longer a member of the room".into());
+        }
+        let handoff = Handoff::drain(ticket, inbox, overflow);
+        mgr.resume_locked(&self.id, WakeIntent::Internal, Some(handoff))
+            .inspect_err(|_| mgr.publish_snapshot(hibernated))
     }
 
     async fn fail(
@@ -753,8 +870,10 @@ impl<'a> ReplAdmission<'a> {
 
 /// Single-use authority for a managed activity, not a turn or guest VM stamp.
 pub(crate) struct ReplReceipt {
+    pub(crate) pin_language: Language,
+    launch_stop: Option<CancellationToken>,
     session_id: String,
-    incarnation: Arc<()>,
+    incarnation: Incarnation,
     generation: u64,
     was_active: bool,
     turn_seq: u64,
@@ -781,8 +900,9 @@ impl PinRegistration {
 
 pub struct SessionManager {
     pub(crate) daemon_socket: OnceLock<PathBuf>,
-    janet_launches: OnceLock<()>,
-    pub(crate) language: crate::language::Language,
+    janet_launches: OnceLock<crate::repl::ManagedWorkspaces>,
+    pub(crate) language: Language,
+    additional_guest: Option<Language>,
     pub(crate) preludes: preludes::Registry,
     pool: Arc<PoolRuntime>,
     pub(crate) reply_routes: reply_routes::Routes,
@@ -941,7 +1061,20 @@ impl SessionManager {
         launch: InteractiveLaunchConfig,
         store: Option<Arc<StateStore>>,
         jobs: Arc<JobManager>,
-        language: crate::language::Language,
+        language: Language,
+    ) -> Self {
+        Self::build_with_languages(comms, launch, store, jobs, language, None)
+    }
+
+    // Resolve availability before hydration: boot recovery must neither lose
+    // interrupted JS turns nor claim them without a configured provider.
+    pub(crate) fn build_with_languages(
+        comms: Arc<CommsHub>,
+        launch: InteractiveLaunchConfig,
+        store: Option<Arc<StateStore>>,
+        jobs: Arc<JobManager>,
+        language: Language,
+        additional_guest: Option<Language>,
     ) -> Self {
         jobs.bind_inbox(&comms);
         let mut sessions_inner = SessionsInner::default();
@@ -993,10 +1126,12 @@ impl SessionManager {
                         if ps.imported_through.is_some() {
                             strict_imports.insert(sid.clone());
                         }
-                        let auto_paused = hydrated_summary
-                            .last_error
-                            .as_deref()
-                            .is_some_and(|error| error.starts_with(coordination::QUOTA_PAUSE));
+                        let auto_paused =
+                            janet::resolve_guest(language, additional_guest, ps.row.repl_guest)
+                                .is_err()
+                                || hydrated_summary.last_error.as_deref().is_some_and(|error| {
+                                    error.starts_with(coordination::QUOTA_PAUSE)
+                                });
                         if !auto_paused && hydrated_summary.status == SessionStatus::Interrupted {
                             if let Some(seq) = ps.row.interrupted_turn_seq {
                                 if ps.recovery_attempted_seq != Some(seq) {
@@ -1032,6 +1167,7 @@ impl SessionManager {
                         sessions_inner.sessions.insert(
                             sid,
                             SessionEntry {
+                                repl_guest: ps.row.repl_guest,
                                 imported_through: ps.imported_through,
                                 summary: hydrated_summary,
                                 turns,
@@ -1069,6 +1205,7 @@ impl SessionManager {
         let (event_tx, _) = broadcast::channel(512);
         Self {
             language,
+            additional_guest,
             daemon_socket: OnceLock::new(),
             janet_launches: OnceLock::new(),
             preludes: preludes::Registry::new(store.as_deref(), language),
@@ -1175,7 +1312,7 @@ impl SessionManager {
         if entry.imported_through.is_some() && switched.is_some() {
             return Err("cannot switch native drivers for an imported conversation".into());
         }
-        self.check_janet_entry(&entry.summary, switched)?;
+        self.check_janet_entry(entry, switched)?;
         Ok(Some((target_driver, target_model)))
     }
 
@@ -2001,6 +2138,7 @@ impl SessionManager {
         let Some(entry) = inner.sessions.get_mut(session_id) else {
             return Ok(false);
         };
+        self.managed_language(entry.repl_guest)?;
         if entry.runtime.auto_paused {
             return Ok(false);
         }
@@ -2113,6 +2251,9 @@ impl SessionManager {
                 || entry.runtime.live.is_none()
             {
                 return Ok(());
+            }
+            if let Err(err) = mgr.managed_language(entry.repl_guest) {
+                return Err(Box::new((proc, push_guard, err)));
             }
             if entry.imported_through.is_some() {
                 return Err(Box::new((
@@ -2604,7 +2745,7 @@ impl SessionManager {
 
     fn ensure_channel_router(self: &Arc<Self>) {
         // Don't claim pending recovery notices when no managed writer can run.
-        if self.language.standalone_only() {
+        if self.language.is_psychoscript() {
             return;
         }
         if self
@@ -2668,6 +2809,35 @@ impl SessionManager {
         Some(command)
     }
 
+    pub(crate) fn backend_settings(
+        &self,
+        channel_id: Option<&str>,
+        update: Option<(&str, BackendChange)>,
+    ) -> Result<BackendSettings, String> {
+        // Serialize policy changes and pin snapshots with admission through launch.
+        let _gate = self.admit()?;
+        let inner = self.inner.lock().unwrap();
+        let mut settings = self.comms.backend_settings(channel_id, update)?;
+        if let Some(room) = channel_id {
+            settings.pins = inner
+                .sessions
+                .values()
+                .filter(|e| {
+                    e.summary.status != SessionStatus::Stopped
+                        && e.summary.channel_id.as_deref() == Some(room)
+                })
+                .map(|e| BackendPin {
+                    session_id: e.summary.id.clone(),
+                    guest: e.repl_guest.map(|guest| guest.as_str().to_owned()),
+                })
+                .collect();
+            settings
+                .pins
+                .sort_unstable_by(|a, b| a.session_id.cmp(&b.session_id));
+        }
+        Ok(settings)
+    }
+
     pub(crate) async fn update_channel(
         self: &Arc<Self>,
         caller_id: Option<String>,
@@ -2703,8 +2873,16 @@ impl SessionManager {
         })
     }
 
-    fn janet_repl_guidance(&self) -> String {
-        let (read, list) = self.language.prompt_syntax().skill_calls();
+    fn repl_guidance(syntax: PromptSyntax) -> String {
+        let (read, list) = syntax.skill_calls();
+        if syntax == PromptSyntax::PsychoScript {
+            return format!(
+                "- Active REPL: PsychoScript (JavaScript). Use op=search and op=describe for enabled calls. \
+                 Get fresh tools from `cant()` in each cell, including inside helpers; saved handles expire.\n\
+                 - For scoped skills, use {list} and {read}. For explicitly enabled package skills, read the supplied SKILL.md and its references with `cant().files.read({{path}}).text`. \
+                 If `cant-repl` is enabled, follow only its PsychoScript guide. Never bypass a disabled, conflicting or unavailable skill."
+            );
+        }
         format!(
             "- Active REPL: Janet. Inspect enabled calls with `(doc skills/read)` or `(doc \"skills/\")`.\n\
              - For scoped skills, use {list} and {read}. \
@@ -2712,27 +2890,75 @@ impl SessionManager {
         )
     }
 
-    fn room_repl_guidance(&self) -> String {
-        let room_tools = match self.language.prompt_syntax() {
+    fn room_repl_guidance(language: Language) -> String {
+        let syntax = language.prompt_syntax();
+        let room_tools = match syntax {
+            PromptSyntax::PsychoScript => return format!(
+                "- Shared Room Env: use `cant().room.list({{}})`, `cant().room.get`, `cant().room.set` and `cant().room.watch`. Recheck stale reads before acting.\n{}",
+                Self::repl_guidance(syntax)
+            ),
             PromptSyntax::Monty => "`room.set`, `room.set_fn`, `room.get` and `room.watch`",
             PromptSyntax::Janet => return format!(
                 "- Shared Room Env: see `(doc \"room/\")`. Use `(room/list)`, `room/get`, `room/watch`, `room/put` and `room/publish-fn` (`:based-on` for guarded writes). \
                  Recheck peer handoffs against current status; `[room-env ...]` deltas flag `! stale-read:`. `#t`/`#f` are display notation; write `true`/`false` in Janet.\n\
                  {} If `cant-repl` is enabled, use only its Janet guide.",
-                self.janet_repl_guidance()
+                Self::repl_guidance(syntax)
             ),
             PromptSyntax::Neutral => "the room environment capabilities",
         };
         format!(
             "- Shared Room Env: use {room_tools}. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
              - Active REPL: {name}. If enabled, read `cant-repl` (`references/{id}/index.md`, `references/{id}/room-env.md`, `references/{id}/channels.md`).",
-            name = self.language.name,
-            id = self.language.id,
+            name = language.name,
+            id = language.id,
         )
+    }
+
+    fn append_room_prompts(header: &mut Vec<String>, ch: &ChannelSummary, role: AgentRole) {
+        if let Some(prompts) = ch.prompts.as_ref() {
+            if let Some(common) = prompts.common.as_deref() {
+                header.push(common.to_string());
+            }
+            if let Some(role_prompt) = prompts.for_role(role) {
+                header.push(role_prompt.to_string());
+            }
+        } else {
+            header.push(if role == AgentRole::Steward {
+                "Role: Steward. Coordinate peers and maintain shared room state.".into()
+            } else {
+                "Role: Peer. Read shared specs and publish status handoffs.".into()
+            });
+        }
+    }
+
+    // A native transcript may contain stale room instructions. Refresh just the
+    // mutable room guidance on the first real turn, not the history or user text.
+    fn resumed_room_guidance(
+        &self,
+        language: Language,
+        session_id: &str,
+        room: &str,
+        role: AgentRole,
+    ) -> String {
+        let mut header = vec![Self::room_repl_guidance(language)];
+        if let Some(ch) = self
+            .comms
+            .channel_summary(Some(session_id), room)
+            .filter(|ch| {
+                !ch.closed
+                    && ch.archived_at.is_none()
+                    && ch.member_ids.iter().any(|id| id == session_id)
+            })
+        {
+            header.push("Current room instructions supersede earlier room instructions:".into());
+            Self::append_room_prompts(&mut header, &ch, role);
+        }
+        header.join("\n")
     }
 
     fn build_room_primer(
         &self,
+        language: Language,
         session_id: &str,
         channel_id: &str,
         handle: Option<&str>,
@@ -2767,27 +2993,14 @@ impl SessionManager {
         if !ch.members.is_empty() {
             header.push(format!("Room peers: {}", ch.members.join(", ")));
         }
-        let syntax = self.language.prompt_syntax();
+        let syntax = language.prompt_syntax();
         header.push(
             "Room mechanics:\n\
              - Only [room reply] answers auto-post. [coordination] turns are internal, including direct session prompts, peer handoffs and room watches.\n\
              - Only `@mention` another agent when you intentionally want to wake them (mentions inside markdown code spans/fences are ignored).".into(),
         );
-        header.push(self.room_repl_guidance());
-        if let Some(prompts) = ch.prompts.as_ref() {
-            if let Some(common) = prompts.common.as_deref() {
-                header.push(common.to_string());
-            }
-            if let Some(role_prompt) = prompts.for_role(role) {
-                header.push(role_prompt.to_string());
-            }
-        } else {
-            header.push(if role == AgentRole::Steward {
-                "Role: Steward. Coordinate peers and maintain shared room state.".into()
-            } else {
-                "Role: Peer. Read shared specs and publish status handoffs.".into()
-            });
-        }
+        header.push(Self::room_repl_guidance(language));
+        Self::append_room_prompts(&mut header, &ch, role);
         let manifest = {
             let inner = self.inner.lock().unwrap();
             self.comms.active_room_manifest(session_id, &ch.id, |id| {
@@ -2815,6 +3028,7 @@ impl SessionManager {
                 let list = match syntax {
                     PromptSyntax::Janet => "`(room/list)`",
                     PromptSyntax::Monty => "`room.list()`",
+                    PromptSyntax::PsychoScript => "`cant().room.list({})`",
                     PromptSyntax::Neutral => "the room binding list",
                 };
                 if active.len() > 20 {
@@ -3052,7 +3266,7 @@ impl SessionManager {
         use crate::pool::{Acquire, Claimant};
         drop(self.admit()?);
         let driver = InteractiveDriver::parse(&opts.driver)?;
-        self.check_janet_start(&opts, driver)?;
+
         let caller = || match admission {
             SessionAdmission::LocalAdmin => Ok(Caller::Admin),
             SessionAdmission::Agent => Caller::resolve(
@@ -3068,21 +3282,31 @@ impl SessionManager {
         let repo = original
             .repo(&snapshot, Path::new(opts.cwd.trim()))
             .map_err(|e| e.to_string())?;
-        if let Some(channel) = &opts.channel {
-            let room = self
-                .comms
-                .list_channels(None, true)
-                .into_iter()
-                .find(|r| {
-                    r.id == *channel || r.name.as_ref().is_some_and(|n| format!("#{n}") == *channel)
-                })
-                .ok_or("Unknown or inaccessible room")?;
-            if !original.can_start_in(&room.id)
-                || (admission == SessionAdmission::Agent && self.comms.is_private_room(&room.id))
-            {
-                return Err("Unknown or inaccessible room".into());
+        // Fence the visibility check and the guest-specific diagnostic together.
+        // Admission resolves the policy again after asynchronous acquisition.
+        {
+            let _gate = self.admit()?;
+            if let Some(channel) = &opts.channel {
+                let room = self
+                    .comms
+                    .list_channels(None, true)
+                    .into_iter()
+                    .find(|r| {
+                        r.id == *channel
+                            || r.name.as_ref().is_some_and(|n| format!("#{n}") == *channel)
+                    })
+                    .ok_or("Unknown or inaccessible room")?;
+                if !original.can_start_in(&room.id)
+                    || (room.visibility == cant_protocol::daemon::ChannelVisibility::Private
+                        && (admission == SessionAdmission::Agent || room.id != *channel))
+                {
+                    return Err("Unknown or inaccessible room".into());
+                }
+                opts.channel = Some(room.id);
             }
-            opts.channel = Some(room.id);
+
+            let backend = self.comms.new_session_backend(opts.channel.as_deref())?;
+            self.new_session_guest(&opts, driver, backend, None)?;
         }
         let sid = format!("sess_{}", Uuid::new_v4().simple());
         if opts.channel.is_some() {
@@ -3129,7 +3353,13 @@ impl SessionManager {
             })
             .and_then(|_| {
                 opts.cwd = grant.path.to_string_lossy().into_owned();
-                self.start_prepared(opts, driver, admission, sid.clone(), branch_source)
+                self.start_prepared(
+                    opts,
+                    driver,
+                    admission,
+                    PreparedSession::Pooled(sid.clone()),
+                    branch_source,
+                )
             });
         if result.is_err() {
             self.pool.close_session(&sid);
@@ -3144,6 +3374,16 @@ impl SessionManager {
         self.start_with_admission(opts, SessionAdmission::LocalAdmin)
     }
 
+    /// Explicit in-process selection for fixtures. Socket and agent starts use policy.
+    #[doc(hidden)]
+    pub async fn start_session_for_guest(
+        self: &Arc<Self>,
+        opts: StartSessionOpts,
+        guest: GuestId,
+    ) -> Result<SessionSummary, String> {
+        self.start_unpooled(opts, SessionAdmission::LocalAdmin, Some(guest), None)
+    }
+
     pub(crate) fn start_with_checkpoint(
         self: &Arc<Self>,
         opts: StartSessionOpts,
@@ -3151,14 +3391,10 @@ impl SessionManager {
         src_checkpoint_id: String,
         src_session_id: String,
     ) -> Result<SessionSummary, String> {
-        drop(self.admit()?);
-        self.pool.reject_bare(Path::new(opts.cwd.trim()))?;
-        let driver = InteractiveDriver::parse(&opts.driver)?;
-        self.start_prepared(
+        self.start_unpooled(
             opts,
-            driver,
             admission,
-            format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]),
+            None,
             Some((src_checkpoint_id, src_session_id)),
         )
     }
@@ -3168,6 +3404,16 @@ impl SessionManager {
         opts: StartSessionOpts,
         admission: SessionAdmission,
     ) -> Result<SessionSummary, String> {
+        self.start_unpooled(opts, admission, None, None)
+    }
+
+    fn start_unpooled(
+        self: &Arc<Self>,
+        opts: StartSessionOpts,
+        admission: SessionAdmission,
+        guest: Option<GuestId>,
+        branch_source: Option<(String, String)>,
+    ) -> Result<SessionSummary, String> {
         drop(self.admit()?);
         self.pool.reject_bare(Path::new(opts.cwd.trim()))?;
         let driver = InteractiveDriver::parse(&opts.driver)?;
@@ -3175,48 +3421,61 @@ impl SessionManager {
             opts,
             driver,
             admission,
-            format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]),
-            None,
+            PreparedSession::Unpooled(guest),
+            branch_source,
         )
+    }
+
+    fn new_session_guest(
+        &self,
+        opts: &StartSessionOpts,
+        driver: InteractiveDriver,
+        backend: Option<Backend>,
+        explicit: Option<GuestId>,
+    ) -> Result<GuestId, String> {
+        let guest = match (explicit, backend) {
+            (Some(guest), _) => guest,
+            (None, Some(Backend::Janet)) => GuestId::Janet,
+            (None, Some(Backend::PsychoScript)) => GuestId::PsychoScript,
+            (None, None) => self.language.id.parse().map_err(str::to_owned)?,
+        };
+        self.check_janet_start(opts, driver, guest)?;
+        Ok(guest)
     }
 
     fn start_prepared(
         self: &Arc<Self>,
-        opts: StartSessionOpts,
+        mut opts: StartSessionOpts,
         driver: InteractiveDriver,
         admission: SessionAdmission,
-        session_id: String,
+        prepared: PreparedSession,
         branch_source: Option<(String, String)>,
     ) -> Result<SessionSummary, String> {
-        self.check_janet_start(&opts, driver)?;
+        let pooled = matches!(prepared, PreparedSession::Pooled(_));
+        let (session_id, explicit) = match prepared {
+            PreparedSession::Pooled(id) => (id, None),
+            PreparedSession::Unpooled(guest) => (
+                format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]),
+                guest,
+            ),
+        };
         let cwd_trimmed = opts.cwd.trim();
         if cwd_trimmed.is_empty() {
             return Err("Session working directory (cwd) cannot be empty.".into());
         }
         let cwd_path = PathBuf::from(cwd_trimmed);
-        let model = opts
-            .model
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty());
-        let system_prompt = opts
-            .system_prompt
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
         let role = opts.role;
         let requested_handle = opts
             .handle
-            .map(|h| h.trim().to_string())
+            .as_deref()
+            .map(str::trim)
             .filter(|h| !h.is_empty());
         let requested_channel = opts
             .channel
-            .map(|c| c.trim().to_string())
+            .as_deref()
+            .map(str::trim)
             .filter(|c| !c.is_empty());
-        let parent_session_id = opts
-            .parent_session_id
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
-
-        let registration = match opts.workbench_skills {
+        let registration = match opts.workbench_skills.take() {
             Some(documents)
                 if admission == SessionAdmission::LocalAdmin && requested_channel.is_some() =>
             {
@@ -3236,49 +3495,52 @@ impl SessionManager {
             .writer(&session_id, &cwd_path, true, &mut slot_env)
             .map_err(|e| e.to_string())?;
 
-        let mut channel_id = None;
-        let mut resolved_handle = requested_handle.clone();
-        let mut push_guard: Option<PushGuard> = None;
-
-        // Never let deletion or a visibility change interleave with binding a
-        // member and publishing its session.
+        // Never let deletion, visibility or backend changes interleave with
+        // binding a member and publishing its pinned session.
         let _admission_guard = self.admit()?;
-        if let Some(ch_ref) = requested_channel {
+        let check = |backend| self.new_session_guest(&opts, driver, backend, explicit);
+        let (channel_id, resolved_handle, push_guard, repl_guest) = if let Some(ch_ref) =
+            requested_channel
+        {
             let private_invite =
-                admission == SessionAdmission::LocalAdmin && self.comms.is_private_room(&ch_ref);
+                admission == SessionAdmission::LocalAdmin && self.comms.is_private_room(ch_ref);
             if private_invite
                 && role == AgentRole::Steward
-                && self.inner.lock().unwrap().bound_stewards(&ch_ref) > 0
+                && self.inner.lock().unwrap().bound_stewards(ch_ref) > 0
             {
                 return Err(
                     "Room already has a steward. Stop or remove it before starting another.".into(),
                 );
             }
-            let joined = self.comms.bind_new_session(
-                &session_id,
-                &cwd_path,
-                driver.harness_kind(),
-                requested_handle.as_deref(),
-                &ch_ref,
-                if private_invite {
-                    SessionAdmission::LocalAdmin
-                } else {
-                    SessionAdmission::Agent
-                },
-            );
-            match joined {
-                Ok((id, handle)) => {
-                    resolved_handle = Some(handle);
-                    channel_id = Some(id);
-                    push_guard = Some(self.comms.acquire_push(&session_id, channel_id.as_deref()));
-                }
-                Err(e) => {
-                    self.comms.remove_peer(&session_id);
-                    return Err(e);
-                }
-            }
-        }
-
+            let (id, handle, guest) = self
+                .comms
+                .bind_new_session_checked(
+                    &session_id,
+                    &cwd_path,
+                    driver.harness_kind(),
+                    requested_handle,
+                    ch_ref,
+                    if private_invite {
+                        SessionAdmission::LocalAdmin
+                    } else {
+                        SessionAdmission::Agent
+                    },
+                    |room, backend| {
+                        // The lease was authorized for an exact room. Don't bind
+                        // to a namesake if it disappeared during acquisition.
+                        if pooled && room != Some(ch_ref) {
+                            return Err("Stale session admission".into());
+                        }
+                        check(backend)
+                    },
+                )
+                .inspect_err(|_| self.comms.detach_peer(&session_id))?;
+            let push = self.comms.acquire_push(&session_id, Some(&id));
+            (Some(id), Some(handle), Some(push), guest)
+        } else {
+            let guest = check(self.comms.new_session_backend(None)?)?;
+            (None, requested_handle.map(str::to_owned), None, guest)
+        };
         let cloned_checkpoint = if let Some((src_cp_id, src_sid)) = branch_source {
             let store = self
                 .store
@@ -3305,6 +3567,11 @@ impl SessionManager {
         };
         let active_checkpoint_id = cloned_checkpoint.as_ref().map(|c| c.id.clone());
         let last_checkpoint_stats = cloned_checkpoint.as_ref().map(|c| c.telemetry());
+        let trimmed =
+            |value: Option<String>| value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let model = trimmed(opts.model);
+        let system_prompt = trimmed(opts.system_prompt);
+        let parent_session_id = trimmed(opts.parent_session_id);
 
         let ctx_cfg = self.context_config_policy();
         let mut summary = SessionSummary {
@@ -3331,6 +3598,7 @@ impl SessionManager {
 
         let launched = self.launch(
             Launch {
+                repl_guest,
                 driver,
                 summary,
                 system_prompt,
@@ -3367,7 +3635,7 @@ impl SessionManager {
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.runtime.ensure_available()?;
             intent.validate(self, entry)?;
-            self.check_janet_entry(&entry.summary, None)?;
+            self.check_janet_entry(entry, None)?;
             if entry.runtime.live.is_some() {
                 return Ok(false);
             }
@@ -3420,10 +3688,10 @@ impl SessionManager {
     ) -> Result<SessionSummary, String> {
         // A refused wake must not start background delivery. Revalidate under
         // the session locks before pool rebind and again before attachment.
-        if self.janet_launches.get().is_some() && !self.router_started.load(Ordering::Acquire) {
+        if !self.router_started.load(Ordering::Acquire) {
             let inner = self.inner.lock().unwrap();
             if let Some(entry) = inner.sessions.get(session_id) {
-                self.check_janet_entry(&entry.summary, None)?;
+                self.check_janet_entry(entry, None)?;
             }
         }
         self.ensure_channel_router();
@@ -3494,7 +3762,7 @@ impl SessionManager {
         intent: WakeIntent<'_>,
         handoff: Option<Handoff>,
     ) -> Result<SessionSummary, String> {
-        let (summary, system_prompt, resume_handle, strict_native, retry) = {
+        let (summary, repl_guest, system_prompt, resume_handle, strict_native, retry) = {
             let mut inner = self.inner.lock().unwrap();
             let entry = inner
                 .sessions
@@ -3502,7 +3770,7 @@ impl SessionManager {
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.runtime.ensure_available()?;
             intent.validate(self, entry)?;
-            self.check_janet_entry(&entry.summary, None)?;
+            let repl_guest = self.check_janet_entry(entry, None)?;
             if entry.runtime.live.is_some() {
                 if !intent.automatic()
                     && entry.runtime.auto_paused
@@ -3544,6 +3812,7 @@ impl SessionManager {
             };
             (
                 entry.summary.clone(),
+                repl_guest,
                 entry.system_prompt.clone(),
                 parsed_handle,
                 entry.imported_through.is_some(),
@@ -3611,6 +3880,7 @@ impl SessionManager {
         }
         self.launch(
             Launch {
+                repl_guest,
                 driver,
                 summary,
                 system_prompt,
@@ -3638,6 +3908,7 @@ impl SessionManager {
         mut mode: LaunchMode,
     ) -> Result<SessionSummary, String> {
         let Launch {
+            repl_guest,
             driver,
             summary,
             system_prompt,
@@ -3661,13 +3932,15 @@ impl SessionManager {
             slot_env.insert("CANT_POOL_RUSTC_WRAPPER".into(), wrapper);
         }
         // Preflight before bind/rebind; recheck the actual backend at issuance.
-        self.check_janet_entry(&summary, Some(driver))?;
+        let language = self.managed_language(Some(repl_guest))?;
+        self.check_janet_summary(language, &summary, Some(driver))?;
         slot_env.remove("CANT_REPL_LAUNCH");
         let spawn_env = InteractiveSpawnEnv {
+            repl_guest,
             launch: self
                 .janet_launches
                 .get()
-                .map(|()| cant_protocol::daemon::ReplLaunchId(Uuid::new_v4().to_string())),
+                .map(|_| cant_protocol::daemon::ReplLaunchId(Uuid::new_v4().to_string())),
             daemon_socket: self.daemon_socket.get().cloned(),
             slot_env,
             session_id: session_id.clone(),
@@ -3678,7 +3951,8 @@ impl SessionManager {
                     .and_then(|pid| self.room_channel_for_session(pid))
                     .filter(|ch| !self.comms.is_private_room(ch))
             }),
-            session_skills: self.launch_skills(
+            session_skills: self.launch_skills_for(
+                language,
                 &session_id,
                 driver,
                 channel,
@@ -3730,6 +4004,7 @@ impl SessionManager {
                     inner.sessions.insert(
                         session_id.clone(),
                         SessionEntry {
+                            repl_guest: Some(repl_guest),
                             imported_through: None,
                             summary: summary.clone(),
                             turns: Vec::new(),
@@ -3833,6 +4108,7 @@ impl SessionManager {
         self.drain.supervise(Self::run_session(
             exit,
             summary.clone(),
+            language,
             spawn_env,
             proc,
             (inbox, init),
@@ -3966,6 +4242,7 @@ impl SessionManager {
     async fn run_session(
         exit: RuntimeExit,
         summary: SessionSummary,
+        pin_language: Language,
         spawn_env: InteractiveSpawnEnv,
         mut proc: InteractiveBackend,
         (inbox, init): (Inbox, Ticket),
@@ -4215,9 +4492,9 @@ impl SessionManager {
         let mut pending_init_ms = Some(init_started.elapsed().as_millis() as u64);
         drop(init);
         mgr.comms.coordination_ready.notify_one();
-        // Native context from outside Cant has no room primer. The imported
-        // block is not a turn: only a fresh prompt consumes the first primer.
-        let needs_primer = spawn_env.strict_native
+        // An imported conversation or an idle writer relaunched before its
+        // first prompt can have a native handle but no Cant primer yet.
+        let needs_primer = (spawn_env.strict_native || channel_id.is_some())
             && mgr
                 .inner
                 .lock()
@@ -4231,7 +4508,7 @@ impl SessionManager {
         let mut seed_delivered_this_handle = false;
         let context_resume = is_resume && !init_outcome.resumed_natively;
         let mut turns_on_handle: u64 = 0;
-        let syntax = mgr.language.prompt_syntax();
+        let syntax = pin_language.prompt_syntax();
         let mut skill_context = spawn_env.session_skills.format_prompt_context(syntax);
 
         let mut immediate_cmd: Option<Admitted> = None;
@@ -4423,18 +4700,22 @@ impl SessionManager {
                     ticket.set(DrainPhase::Running, Some(turn_seq));
                     let prompt = match channel_id
                         .as_deref()
-                        .and_then(|room| audience.instruction(room, mgr.language))
+                        .and_then(|room| audience.instruction(room, role, pin_language))
                     {
                         Some(instruction) => format!("{instruction}\n{prompt}"),
                         None => prompt,
                     };
-                    let native_room_resume =
-                        turns_on_handle == 0 && has_native_primer && channel_id.is_some();
-                    let effective_prompt = if native_room_resume {
-                        format!("{}\n\n{prompt}", mgr.room_repl_guidance())
+                    let native_room_resume = channel_id
+                        .as_deref()
+                        .filter(|_| turns_on_handle == 0 && has_native_primer);
+                    let effective_prompt = if let Some(room) = native_room_resume {
+                        let guidance =
+                            mgr.resumed_room_guidance(pin_language, &session_id, room, role);
+                        format!("{guidance}\n\n{prompt}")
                     } else if turns_on_handle == 0 && !has_native_primer {
                         if let Some(ref ch_id) = channel_id {
                             match mgr.build_room_primer(
+                                pin_language,
                                 &session_id,
                                 ch_id,
                                 handle.as_deref(),
@@ -4454,9 +4735,10 @@ impl SessionManager {
                     };
                     // A native handle may contain another guest's instructions even
                     // without a room, a prior Cant turn, or a projected seed.
-                    let first_janet = turns_on_handle == 0 && syntax == PromptSyntax::Janet;
-                    let effective_prompt = if first_janet && channel_id.is_none() {
-                        format!("{}\n\n{effective_prompt}", mgr.janet_repl_guidance())
+                    let refresh_guest = turns_on_handle == 0
+                        && matches!(syntax, PromptSyntax::Janet | PromptSyntax::PsychoScript);
+                    let effective_prompt = if refresh_guest && channel_id.is_none() {
+                        format!("{}\n\n{effective_prompt}", Self::repl_guidance(syntax))
                     } else {
                         effective_prompt
                     };
@@ -4465,15 +4747,15 @@ impl SessionManager {
                     let effective_prompt = match context {
                         Some(seed) => format!(
                             "{seed}\n\n[context recovery · {}] {}\n\n{effective_prompt}",
-                            mgr.language.name, mgr.language.recovery_guidance(),
+                            pin_language.name, pin_language.recovery_guidance(),
                         ),
-                        None if first_janet && native_resume => format!(
+                        None if refresh_guest && native_resume => format!(
                             "[workbench-resume]\n{}\n{effective_prompt}",
-                            mgr.language.recovery_guidance(),
+                            pin_language.recovery_guidance(),
                         ),
-                        None if native_room_resume => format!(
+                        None if native_room_resume.is_some() => format!(
                             "[workbench-resume]\nCurrent `repl` syntax ({}) supersedes earlier REPL instructions. Do not replay prior calls.\n{effective_prompt}",
-                            mgr.language.program_format,
+                            pin_language.program_format,
                         ),
                         None => effective_prompt,
                     };
@@ -4487,7 +4769,7 @@ impl SessionManager {
                     let reply_channel = channel_id
                         .as_deref()
                         .filter(|_| audience == TurnAudience::Room);
-                    let mut pending_anchor = reply_channel;
+                    let mut progress = String::new();
                     let mut reply_position = None;
                     let mut timing = TurnTimingTracker::new(Instant::now());
                     let mut turn_outcome: Option<(String, String, Option<String>)> = None;
@@ -4510,21 +4792,38 @@ impl SessionManager {
                                     timing.on_delta(Instant::now());
                                     // A room client treats every delta as a chat bubble, even
                                     // without a reply position. Keep unbound driver streams intact.
-                                    if direct || (channel_id.is_some() && reply_channel.is_none()) {
+                                    if direct
+                                        || stop.is_cancelled()
+                                        || (channel_id.is_some() && reply_channel.is_none())
+                                    {
                                         return;
                                     }
-                                    if let Some(ch_id) =
-                                        pending_anchor.take_if(|_| !text.is_empty())
-                                    {
-                                        reply_position = mgr.comms.start_reply(&session_id, ch_id);
+                                    if reply_position.is_none() && !text.is_empty() {
+                                        reply_position = reply_channel.and_then(|room| {
+                                            mgr.comms.start_reply(&session_id, room)
+                                        });
                                     }
                                     mgr.emit(
                                         &session_id,
                                         DaemonEvent::SessionDelta {
                                             session_id: session_id.clone(),
                                             reply_position,
-                                            text,
+                                            text: redact(text),
                                         },
+                                    );
+                                }
+                                SessionEvent::DiscardPartial => reply_position = None,
+                                SessionEvent::Progress(text) => {
+                                    let text = redact(text);
+                                    if !progress.is_empty() {
+                                        progress.push_str("\n\n");
+                                    }
+                                    progress.push_str(&text);
+                                    mgr.publish_progress(
+                                        &session_id,
+                                        stamp,
+                                        text,
+                                        reply_position.take(),
                                     );
                                 }
                                 SessionEvent::Activity {
@@ -4567,9 +4866,9 @@ impl SessionManager {
                                         })
                                         && language
                                             .as_deref()
-                                            .is_none_or(|id| id == mgr.language.id)
+                                            .is_none_or(|id| id == pin_language.id)
                                     {
-                                        Some(mgr.language.program_format.into())
+                                        Some(pin_language.program_format.into())
                                     } else {
                                         language.and_then(activity_language)
                                     };
@@ -4929,6 +5228,7 @@ impl SessionManager {
                             let end = TurnEnd::Complete {
                                 renew,
                                 metrics,
+                                progress,
                                 text,
                                 error,
                             };
@@ -5207,58 +5507,46 @@ impl SessionManager {
                             }
                         }
                     } else {
-                        let _ = proc.shutdown().await;
-                        drop(push_guard);
-                        let ctx_cfg = mgr.context_config_policy();
-                        let mut gate = mgr.gate();
-                        if !mgr.continuing(&mut gate) {
-                            let _ = reply.send(Err("Daemon stopping".into()));
-                            return;
-                        }
-                        let (hibernated_summary, overflow) = {
-                            let mut inner = mgr.inner.lock().unwrap();
-                            let Some(entry) = inner.sessions.get_mut(&session_id) else {
-                                let _ = reply.send(Err(format!("Unknown session '{session_id}'.")));
-                                return;
-                            };
-                            if entry.runtime.generation != runtime_gen
-                                || stop.is_cancelled()
-                                || entry.summary.status == SessionStatus::Stopped
-                            {
-                                let _ = reply.send(Err("Session stopped".into()));
-                                return;
-                            }
-                            let Some(live) = entry.runtime.take_live() else {
-                                let _ = reply.send(Err("Session detached".into()));
-                                return;
-                            };
-                            entry.summary.status = SessionStatus::Hibernated;
-                            entry.change_model(switched_driver, model);
-                            Self::enrich_summary_with(
-                                &ctx_cfg,
-                                &mut entry.summary,
-                                entry.imported_through.is_some(),
-                            );
-                            entry.persist(mgr.store.as_deref());
-                            (entry.summary.clone(), live.overflow)
-                        };
                         let switch_mode = if switched_driver.is_some() {
                             ModelSwitchMode::Handoff
                         } else {
                             ModelSwitchMode::Resumed
                         };
-                        let handoff = Handoff::drain(ticket, &mut cmd_rx, overflow);
-                        match mgr.resume_locked(&session_id, WakeIntent::Internal, Some(handoff)) {
-                            Ok(summary) => {
-                                let _ = reply.send(Ok((summary, switch_mode)));
-                            }
-                            Err(err) => {
-                                mgr.publish_snapshot(hibernated_summary);
-                                let _ = reply.send(Err(err));
-                            }
-                        }
+                        let result = exit
+                            .restart(
+                                RestartReason::SetModel {
+                                    driver: switched_driver,
+                                    model,
+                                },
+                                proc,
+                                push_guard,
+                                &stop,
+                                ticket,
+                                &mut cmd_rx,
+                            )
+                            .await;
+                        let _ = reply.send(result.map(|summary| (summary, switch_mode)));
                         return;
                     }
+                }
+                SessionCommand::Bounce { guard, reply } => {
+                    ticket.set(DrainPhase::Running, None);
+                    if let Err(err) = guard.check(mgr, &session_id, &ticket).await {
+                        let _ = reply.send(Err(err));
+                        continue;
+                    }
+                    let result = exit
+                        .restart(
+                            RestartReason::Bounce,
+                            proc,
+                            push_guard,
+                            &stop,
+                            ticket,
+                            &mut cmd_rx,
+                        )
+                        .await;
+                    let _ = reply.send(result.map(|_| ()));
+                    return;
                 }
             }
         }
@@ -5404,7 +5692,7 @@ impl SessionManager {
             ));
         }
         entry.runtime.ensure_available()?;
-        self.check_janet_entry(&entry.summary, None)?;
+        self.check_janet_entry(entry, None)?;
         let key =
             self.comms
                 .stage_prompt(session_id, entry.summary.channel_id.as_deref(), prompt)?;
@@ -5562,7 +5850,7 @@ impl SessionManager {
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.summary.handle = Some(resolved);
             entry.persist(self.store.as_deref());
-            entry.summary.clone()
+            self.visible_summary(entry)
         };
 
         self.emit(
@@ -5618,7 +5906,7 @@ impl SessionManager {
                 .get(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.check_switch(requested_driver)?;
-            self.check_janet_entry(&entry.summary, requested_driver)?;
+            self.check_janet_entry(entry, requested_driver)?;
             let effective = requested_driver
                 .map(|d| d.name().to_owned())
                 .unwrap_or_else(|| entry.summary.driver.clone());
@@ -5674,7 +5962,7 @@ impl SessionManager {
                 .get_mut(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.check_switch(requested_driver)?;
-            self.check_janet_entry(&entry.summary, requested_driver)?;
+            self.check_janet_entry(entry, requested_driver)?;
             match entry.runtime.commands() {
                 Some(tx) => Target::Live(tx),
                 None => {
@@ -5770,13 +6058,13 @@ impl SessionManager {
             entry.summary.interrupted_turn_seq = None;
             let updated = if entry.summary.status != SessionStatus::Stopped {
                 entry.summary.status = SessionStatus::Stopped;
-                Some(entry.summary.clone())
+                Some(self.visible_summary(entry))
             } else {
                 None
             };
             entry.runtime.turn = TurnState::Idle;
             entry.runtime.rotating_handoff = None;
-            entry.runtime.incarnation = Arc::new(());
+            entry.runtime.incarnation = Incarnation::default();
             let pool_waiters = self.pool.close_session_waiters(session_id);
             let stop = entry.runtime.take_live().map(|live| live.stop);
             (stop, pool_waiters, resolved, updated)
@@ -5985,7 +6273,7 @@ impl SessionManager {
         entry.sample_origin = None;
         entry.turns.clear();
         entry.next_turn_seq = 0;
-        entry.runtime.auto_paused = false;
+        entry.runtime.auto_paused = self.managed_language(entry.repl_guest).is_err();
         entry.runtime.turn = TurnState::Idle;
         entry.runtime.rotating_handoff = None;
         entry.resume_mode = None;
@@ -6006,7 +6294,7 @@ impl SessionManager {
         self.unregister_pins(session_id);
         let resolved_perms: Vec<String> =
             entry.pending_permissions.drain().map(|(k, _)| k).collect();
-        Some((stop, resolved_perms, entry.summary.clone()))
+        Some((stop, resolved_perms, self.visible_summary(entry)))
     }
 
     fn remove_pi_transcript(&self, session_id: &str) {
@@ -6292,6 +6580,7 @@ impl SessionManager {
         // the same fence as the start event and runtime generation capture.
         let session_id = admission.managed_sid()?;
         let entry = inner.sessions.get(session_id)?;
+        let pin_language = self.managed_language(entry.repl_guest).ok()?;
         self.emit(
             session_id,
             DaemonEvent::SessionActivity {
@@ -6307,8 +6596,15 @@ impl SessionManager {
             },
         );
         Some(ReplReceipt {
+            pin_language,
+            // Reset/Close retire the workspace scope, not the managed launch.
+            launch_stop: entry
+                .runtime
+                .janet_launch
+                .as_ref()
+                .map(janet::Published::stop_token),
             session_id: session_id.into(),
-            incarnation: entry.runtime.incarnation.clone(),
+            incarnation: entry.runtime.incarnation,
             generation: entry.runtime.generation,
             was_active: entry.runtime.active(),
             turn_seq: entry.next_turn_seq,
@@ -6331,6 +6627,8 @@ impl SessionManager {
         display: Option<Display>,
     ) -> bool {
         let ReplReceipt {
+            pin_language,
+            launch_stop,
             session_id,
             incarnation,
             generation,
@@ -6343,7 +6641,7 @@ impl SessionManager {
             language,
         } = receipt;
         let preview = if is_eval {
-            self.encode_repl_preview(reply)
+            self.encode_repl_preview(pin_language, reply)
         } else {
             None
         };
@@ -6358,7 +6656,7 @@ impl SessionManager {
                     .raw_value
                     .as_ref()
                     .is_some_and(|raw| raw.get("view").is_none())
-                && language.as_deref() == Some(self.language.program_format)
+                && language.as_deref() == Some(pin_language.program_format)
                 && output == reply.text
                 && d.valid_for(&output)
         });
@@ -6367,7 +6665,9 @@ impl SessionManager {
         let _gate = self.gate();
         let mut inner = self.inner.lock().unwrap();
         if !inner.sessions.get(&session_id).is_some_and(|entry| {
-            Arc::ptr_eq(&incarnation, &entry.runtime.incarnation)
+            // Pi renewal revokes the launch before detaching the old writer.
+            launch_stop.as_ref().is_none_or(|stop| !stop.is_cancelled())
+                && incarnation == entry.runtime.incarnation
                 && generation == entry.runtime.generation
                 && (!was_active || entry.runtime.active())
         }) {
@@ -6431,6 +6731,16 @@ impl SessionManager {
         }
     }
 
+    // A configuration mismatch is local to this boot. Never let a rename or
+    // shutdown persist the diagnostic over a quota pause or driver failure.
+    fn visible_summary(&self, entry: &SessionEntry) -> SessionSummary {
+        let mut summary = entry.summary.clone();
+        if let Err(error) = self.managed_language(entry.repl_guest) {
+            summary.last_error = Some(error);
+        }
+        summary
+    }
+
     pub fn list_sessions(&self) -> (Vec<SessionSummary>, Vec<PermissionRequest>) {
         self.visible_sessions(None)
     }
@@ -6448,7 +6758,7 @@ impl SessionManager {
                 if viewer.is_some_and(|id| !self.session_visible(id, entry)) {
                     continue;
                 }
-                let mut summary = entry.summary.clone();
+                let mut summary = self.visible_summary(entry);
                 Self::enrich_summary_with(&ctx_cfg, &mut summary, entry.imported_through.is_some());
                 sessions.push(summary);
                 let mut perms: Vec<PermissionRequest> = entry
@@ -6486,7 +6796,7 @@ impl SessionManager {
             .sessions
             .get(session_id)
             .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
-        Ok((entry.summary.clone(), entry.turns.clone()))
+        Ok((self.visible_summary(entry), entry.turns.clone()))
     }
 
     #[cfg(test)]

@@ -4,7 +4,7 @@ import { setImmediate } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { ReplRequest } from "./client.ts";
 import { collectForwardedEnv, createCantPiExtension, type CantPiOptions } from "./index.ts";
-import type { JanetClient } from "./janet-client.ts";
+import type { ManagedClient } from "./managed-client.ts";
 import { installManaged, managedClient } from "./managed.ts";
 
 const cwd = "/workspace/demo";
@@ -21,7 +21,7 @@ function gate() {
 	return { wait, release };
 }
 
-function fixture(overrides: Partial<JanetClient> = {}) {
+function fixture(overrides: Partial<ManagedClient> = {}) {
 	const transport = new AbortController();
 	const requests: ReplRequest[] = [];
 	const state = {
@@ -29,8 +29,8 @@ function fixture(overrides: Partial<JanetClient> = {}) {
 		id: "pi-conversation", file: "/workspace/demo/session.jsonl", mode: "rpc", cwd,
 		path, codeSource: "builtin", callable: true,
 	};
-	const client: JanetClient = {
-		cwd, closed: transport.signal, close: () => transport.abort(),
+	const client: ManagedClient = {
+		guest: "janet", cwd, closed: transport.signal, close: () => transport.abort(),
 		async negotiate() { return info; },
 		async attach() { state.attachments++; },
 		async repl(req) { requests.push(req); return ok; },
@@ -106,6 +106,27 @@ test("await negotiation, then mark only after RPC startup; attach only on ordina
 	assert.equal(f.preflight("after", args), undefined);
 	await f.run("after", args);
 	assert.deepEqual(f.requests, [args]);
+});
+
+test("PsychoScript marker, tool and skill reader match the launch, including codemode-only turns", async () => {
+	const description = "Persistent PsychoScript JavaScript REPL. Example: cant().files.read({path: 'README.md'}).text";
+	const f = fixture({ guest: "psychoscript", async negotiate() { return { ...info, description }; } });
+	f.state.active.push("codemode");
+	await f.start();
+	assert.deepEqual([...f.commands], [["cant-psychoscript-v1", "Cant managed PsychoScript v1"]]);
+	assert.equal(f.tools[0].label, "Cant PsychoScript REPL");
+	assert.match(f.tools[0].promptSnippet!, /PsychoScript/);
+	assert.equal(f.tools[0].description, description);
+	await f.input();
+	const prompt = f.prompt();
+	assert.match(prompt.promptGuidelines[0], /shares the PsychoScript workspace/);
+	assert.match(prompt.sections.skills, /Use repl.*cant\(\)\.files\.read\(\{path: ".*"\}\)\.text \(PsychoScript\)/);
+	assert.doesNotMatch(prompt.sections.skills, /Janet|files\/read/);
+	assert.ok(f.preflight("bad", { op: "reset", language: "janet" })?.block);
+	f.emit("agent_settled");
+	await f.input();
+	assert.match(f.prompt(["repl"]).sections.skills, /tools\.repl.*cant\(\)\.files\.read/);
+	assert.equal(f.state.attachments, 1);
 });
 
 test("unavailable, excluded or shadowed tools, wrong session and reload never publish the marker", async () => {
@@ -256,17 +277,24 @@ test("managed options cannot switch endpoint, widen namespaces or select legacy 
 		assert.throws(() => managedClient({ ...options, env }), /Unsupported/);
 		assert.equal(Object.hasOwn(env, "CANT_REPL_LAUNCH"), false);
 	}
+	assert.throws(() => managedClient({ env: { ...launch(), CANT_REPL_GUEST: "psychoscript" }, defaultLanguage: "janet" }), /Unsupported/);
+	assert.throws(() => managedClient({ env: launch(), defaultLanguage: "psychoscript" }), /Unsupported/);
 	const env = launch();
 	managedClient({ env, defaultLanguage: "janet", socketPath: env.CANT_SOCKET, defaultMode: "strict" }).close();
 });
 
 test("a consumed process stamp survives failed startup, options.env masking and reload; never forward it", () => {
 	const pi = {} as ExtensionAPI;
-	assert.deepEqual(collectForwardedEnv({ ...launch(), CANT_FORWARD_ENV: "CANT_REPL_LAUNCH" }), {});
+	assert.deepEqual(collectForwardedEnv({
+		...launch(), CANT_REPL_GUEST: "psychoscript", CANT_FORWARD_ENV: "CANT_REPL_LAUNCH,CANT_REPL_GUEST",
+	}), {});
+	assert.throws(() => createCantPiExtension({ defaultLanguage: "psychoscript", env: {} })(pi), /managed launch/);
 	assert.throws(() => createCantPiExtension({ defaultLanguage: "janet", env: {} })(pi), /managed launch/);
+	process.env.CANT_REPL_GUEST = "psychoscript";
 	process.env.CANT_REPL_LAUNCH = "";
 	assert.throws(() => createCantPiExtension({ env: {} })(pi), /override/);
 	assert.equal(Object.hasOwn(process.env, "CANT_REPL_LAUNCH"), false);
+	assert.equal(Object.hasOwn(process.env, "CANT_REPL_GUEST"), false);
 	assert.throws(() => createCantPiExtension()(pi), /fresh process/);
 	const env = launch();
 	assert.throws(() => createCantPiExtension({ env })(pi), /fresh process/);

@@ -2015,7 +2015,9 @@ pub(super) fn resolve_live_codex_session_locked(
         .strip_prefix("codex-")
         .filter(|t| !t.is_empty())?;
     inner.sessions.values().find_map(|entry| {
+        // Managed JS uses its stamped session ID, never a native thread alias.
         let matched = entry.runtime.active()
+            && entry.repl_guest != Some(crate::config::GuestId::PsychoScript)
             && entry.summary.driver.eq_ignore_ascii_case("codex")
             && entry
                 .driver_handle_json
@@ -2029,7 +2031,7 @@ pub(super) fn resolve_live_codex_session_locked(
 }
 
 impl SessionManager {
-    /// Map a live Codex MCP caller ID (`codex-<thread>`) to its active managed `sess_...` ID.
+    /// Map a legacy Codex MCP caller ID (`codex-<thread>`) to its active managed `sess_...` ID.
     /// Returns `None` for non-Codex IDs, unknown threads, or inactive/hibernated/reset sessions.
     pub(crate) fn resolve_live_codex_session(&self, caller_session_id: &str) -> Option<String> {
         let inner = self.inner.lock().unwrap();
@@ -2164,6 +2166,7 @@ impl SessionManager {
 
     fn resolve_catalog(
         &self,
+        language: Language,
         room: Option<&str>,
         workspace: Option<&str>,
         room_mount_boundary: Option<&str>,
@@ -2272,7 +2275,7 @@ impl SessionManager {
 
         let pi_packages = discover_pi_package_skills(&roots, &mut builder.budget);
         Ok(builder.resolve(
-            self.language,
+            language,
             snapshot.room_overrides,
             snapshot.workspace_overrides,
             pi_packages,
@@ -2281,18 +2284,19 @@ impl SessionManager {
 
     fn room_catalog(
         &self,
+        language: Language,
         session: &str,
         room: &str,
         cwd: &Path,
-        bound_repo: Option<&Path>,
         registration: Option<&WorkbenchSkills>,
     ) -> Result<ResolvedCatalog, String> {
         let (current, mounts) = self
             .comms
             .skill_context(session, room)
             .ok_or("Expected an open room ID with explicit membership")?;
-        let root = self.authorized_room_workspace(session, cwd, bound_repo, &mounts);
+        let root = self.authorized_room_workspace(session, cwd, None, &mounts);
         self.resolve_catalog(
+            language,
             Some(room),
             root.as_deref(),
             root.as_deref(),
@@ -2301,8 +2305,21 @@ impl SessionManager {
         )
     }
 
-    pub(super) fn launch_skills(
+    /// A normal launch can report catalog failure on the next turn. For an
+    /// elective restart, leave a working process alone if discovery fails.
+    pub(super) fn check_room_skills(
         &self,
+        language: Language,
+        sid: &str,
+        room: &str,
+        cwd: &Path,
+    ) -> Result<(), String> {
+        self.room_catalog(language, sid, room, cwd, None).map(drop)
+    }
+
+    pub(super) fn launch_skills_for(
+        &self,
+        language: Language,
         session: &str,
         driver: InteractiveDriver,
         room: Option<&str>,
@@ -2310,10 +2327,11 @@ impl SessionManager {
         registration: Option<&WorkbenchSkills>,
     ) -> SessionSkillLaunch {
         let resolved = match room {
-            Some(room_id) => self.room_catalog(session, room_id, cwd, None, registration),
+            Some(room_id) => self.room_catalog(language, session, room_id, cwd, registration),
             None => {
                 let root = self.authorized_standalone_workspace(session, cwd, None);
                 self.resolve_catalog(
+                    language,
                     None,
                     root.as_deref(),
                     None,
@@ -2344,6 +2362,7 @@ impl SessionManager {
         &self,
         caller_session_id: &str,
         fallback_cwd: &Path,
+        language: Language,
     ) -> Result<Vec<EnabledSkillRecord>, String> {
         let caller = self.resolve_live_skill_caller(caller_session_id, fallback_cwd);
         let catalog = if let Some(room_id) = caller.room_id.as_deref() {
@@ -2355,6 +2374,7 @@ impl SessionManager {
                     &mounts,
                 );
                 self.resolve_catalog(
+                    language,
                     Some(room_id),
                     root.as_deref(),
                     root.as_deref(),
@@ -2368,6 +2388,7 @@ impl SessionManager {
                     caller.bound_repo.as_deref(),
                 );
                 self.resolve_catalog(
+                    language,
                     None,
                     root.as_deref(),
                     None,
@@ -2382,6 +2403,7 @@ impl SessionManager {
                 caller.bound_repo.as_deref(),
             );
             self.resolve_catalog(
+                language,
                 None,
                 root.as_deref(),
                 None,
@@ -2397,11 +2419,12 @@ impl SessionManager {
         caller_session_id: &str,
         fallback_cwd: &Path,
         name: &str,
+        language: Language,
     ) -> Result<EnabledSkillRecord, String> {
         if !is_valid_skill_name(name) {
             return Err(format!("Invalid skill name '{name}'"));
         }
-        self.session_enabled_skills(caller_session_id, fallback_cwd)?
+        self.session_enabled_skills(caller_session_id, fallback_cwd, language)?
             .into_iter()
             .find(|skill| skill.name == name)
             .ok_or_else(|| {
@@ -2455,12 +2478,13 @@ impl SessionManager {
             SkillRequest::List { scope, cwd } => {
                 let catalog = match scope {
                     SkillScope::Room(id) => {
-                        self.room_catalog(session, &id, Path::new(&cwd), None, None)?
+                        self.room_catalog(self.language, session, &id, Path::new(&cwd), None)?
                     }
                     SkillScope::Workspace(path) => {
                         let root = workspace_root(Path::new(&path))
                             .ok_or("Expected an absolute workspace directory")?;
                         self.resolve_catalog(
+                            self.language,
                             None,
                             Some(&root),
                             Some(&root),
@@ -2632,6 +2656,7 @@ impl SessionManager {
                     .or_else(|| active_workspace(cwd_path, &mounts));
                 let scan_cwd = cwd_mount.as_ref().map(|_| cwd_path);
                 self.resolve_catalog(
+                    self.language,
                     Some(&id),
                     cwd_mount.as_deref(),
                     cwd_mount.as_deref(),
@@ -2646,6 +2671,7 @@ impl SessionManager {
                     return Err("Requested cwd is outside the workspace scope".into());
                 }
                 self.resolve_catalog(
+                    self.language,
                     None,
                     Some(&root),
                     Some(&root),
@@ -2714,6 +2740,7 @@ mod tests {
     use super::*;
     use crate::comms::{CommsHub, SessionAdmission};
     use crate::config::PersistenceConfig;
+    use crate::language::TEST_PSYCHOSCRIPT;
     use crate::sessions::{
         driver::InteractiveLaunchConfig, pi_rpc::PiLaunchConfig, tests::wait_for_status,
         StartSessionOpts,
@@ -2724,6 +2751,19 @@ mod tests {
 
     const DOC: &str =
         "---\nname: demo-guide\ndescription: Explain the example.\n---\nExample guidance.\n";
+
+    impl SessionManager {
+        fn launch_skills(
+            &self,
+            session: &str,
+            driver: InteractiveDriver,
+            room: Option<&str>,
+            cwd: &Path,
+            registration: Option<&WorkbenchSkills>,
+        ) -> SessionSkillLaunch {
+            self.launch_skills_for(self.language, session, driver, room, cwd, registration)
+        }
+    }
 
     fn projectable() -> String {
         DOC.replace("Example guidance.", "<!--cant:skill-v1-->\n<!--cant:slot example janet-->Janet example.<!--cant:or monty-->Mock example.<!--cant:end-->")
@@ -2915,6 +2955,59 @@ mod tests {
             active_workspace(&nested.join("src"), &mounts).as_deref(),
             nested.to_str()
         );
+    }
+
+    #[test]
+    fn pi_skills_and_room_guidance_follow_the_launch_guest_not_the_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let store = Arc::new(StateStore::in_memory());
+        let comms = Arc::new(CommsHub::with_store(store.clone()));
+        let room = comms
+            .open_private_room("owner", "owner", &cwd, None, Default::default())
+            .unwrap();
+        let mgr = SessionManager::with_store(comms, InteractiveLaunchConfig::default(), store);
+        mgr.manage_skills(
+            "owner",
+            SkillRequest::Add {
+                scope: SkillScope::Workspace(cwd.display().to_string()),
+                markdown: projectable().replace("demo-guide", "legacy-guide"),
+            },
+        )
+        .unwrap();
+        let registration = WorkbenchSkills::try_from(vec![projectable()
+            .replace("or monty", "or psychoscript")
+            .replace("Mock example.", "JavaScript example.")])
+        .unwrap();
+        let launch = |language, room: Option<&str>| {
+            mgr.launch_skills_for(
+                language,
+                "owner",
+                InteractiveDriver::Pi,
+                room,
+                &cwd,
+                Some(&registration),
+            )
+        };
+        let staged = launch(TEST_PSYCHOSCRIPT, Some(&room.id)).pi_skills;
+        assert_eq!(staged.len(), 1);
+        assert!(staged[0].markdown.ends_with("JavaScript example.\n"));
+        assert!(!staged[0].markdown.contains("Janet"));
+        assert_eq!(launch(mgr.language, None).pi_skills.len(), 1);
+        assert!(launch(TEST_PSYCHOSCRIPT, None).pi_skills.is_empty());
+
+        let primer = mgr
+            .build_room_primer(
+                TEST_PSYCHOSCRIPT,
+                "owner",
+                &room.id,
+                None,
+                super::super::AgentRole::Peer,
+                None,
+            )
+            .unwrap();
+        assert!(primer.contains("cant().room.list({})"));
+        assert!(!primer.contains("Active REPL: Janet") && !primer.contains("(doc "));
     }
 
     #[test]
@@ -3134,8 +3227,10 @@ exec sleep 30
             },
         )
         .unwrap();
-        let check_delivery = |mgr: &SessionManager, body: &str| {
-            let skills = mgr.session_enabled_skills(&owner.id, dir.path()).unwrap();
+        let check_delivery = |mgr: &SessionManager, sid: &str, body: &str| {
+            let skills = mgr
+                .session_enabled_skills(sid, dir.path(), mgr.language)
+                .unwrap();
             assert_eq!(skills.len(), 2);
             assert_eq!(
                 skills[0].digest,
@@ -3143,7 +3238,7 @@ exec sleep 30
             );
             for skill in skills {
                 let read = mgr
-                    .read_session_skill(&owner.id, dir.path(), &skill.name)
+                    .read_session_skill(sid, dir.path(), &skill.name, mgr.language)
                     .unwrap();
                 assert_eq!(read, skill);
                 assert_eq!(
@@ -3155,7 +3250,8 @@ exec sleep 30
             }
             let primer = mgr
                 .build_room_primer(
-                    &owner.id,
+                    mgr.language,
+                    sid,
                     channel,
                     None,
                     super::super::AgentRole::Peer,
@@ -3173,7 +3269,7 @@ exec sleep 30
             );
             assert_eq!(primer.contains("room.set_fn"), mgr.language.id == "monty");
             for driver in [InteractiveDriver::Agy, InteractiveDriver::Codex] {
-                let launch = mgr.launch_skills(&owner.id, driver, Some(channel), dir.path(), None);
+                let launch = mgr.launch_skills(sid, driver, Some(channel), dir.path(), None);
                 let prompt = launch
                     .format_prompt_context(mgr.language.prompt_syntax())
                     .unwrap();
@@ -3187,7 +3283,7 @@ exec sleep 30
                 assert_eq!(prompt.contains("skills.read("), mgr.language.id == "monty");
             }
         };
-        check_delivery(&mgr, "Janet example.");
+        check_delivery(&mgr, &owner.id, "Janet example.");
         let combined = format!("{staged_doc}{staged_extra}");
         for (room, expected) in [
             (Some(channel), combined.as_str()),
@@ -3209,19 +3305,23 @@ exec sleep 30
         mgr.shutdown_all();
         store.flush();
         store.shutdown();
-        // Same driver, different injected guests. Both sources survive restart
-        // without re-registration or retaining the old rendering.
+        // Both sources survive restart and render for each session's pinned guest.
+        fs::remove_file(dir.path().join(&owner.id)).unwrap();
         for (language, body) in [
             (crate::language::TEST_MONTY, "Mock example."),
             (crate::language::TEST_JANET, "Janet example."),
         ] {
-            fs::remove_file(dir.path().join(&owner.id)).unwrap();
             let (store, mgr) = boot(language);
             let mut events = mgr.subscribe_events();
-            mgr.wake_session(&owner.id, false).await.unwrap();
-            wait_for_status(&mut events, &owner.id, SessionStatus::Idle).await;
-            assert_eq!(staged(&owner.id), combined.replace("Janet example.", body));
-            check_delivery(&mgr, body);
+            let member = if language.id == "monty" {
+                assert!(mgr.wake_session(&owner.id, false).await.is_err());
+                mgr.start_session(start(Some(channel))).await.unwrap()
+            } else {
+                mgr.wake_session(&owner.id, false).await.unwrap()
+            };
+            wait_for_status(&mut events, &member.id, SessionStatus::Idle).await;
+            assert_eq!(staged(&member.id), combined.replace("Janet example.", body));
+            check_delivery(&mgr, &member.id, body);
             if language.id == "janet" {
                 // A staged copy isn't authorization for a later scoped read.
                 mgr.manage_skills(
@@ -3234,10 +3334,10 @@ exec sleep 30
                 )
                 .unwrap();
                 assert!(mgr
-                    .read_session_skill(&owner.id, dir.path(), "demo-guide")
+                    .read_session_skill(&owner.id, dir.path(), "demo-guide", mgr.language)
                     .is_err());
                 assert!(mgr
-                    .read_session_skill(&owner.id, dir.path(), "extra-guide")
+                    .read_session_skill(&owner.id, dir.path(), "extra-guide", mgr.language)
                     .is_ok());
             }
             mgr.shutdown_all();
@@ -4409,6 +4509,32 @@ done
             .await
             .is_err());
 
+        // The same standalone caller must not inherit the primary guest's template.
+        sessions
+            .manage_skills(
+                "standalone",
+                SkillRequest::Add {
+                    scope: SkillScope::Workspace(ws.display().to_string()),
+                    markdown: projectable(),
+                },
+            )
+            .unwrap();
+        let mut guest = make_ctx("standalone", None);
+        let args = json!({"name": "demo-guide"});
+        let primary = read_cap.call(&guest, args.clone()).await.unwrap();
+        assert_eq!(
+            primary["markdown"],
+            DOC.replace("Example guidance.", "Janet example.")
+        );
+        Arc::get_mut(&mut guest.workspace).unwrap().language = TEST_PSYCHOSCRIPT;
+        let listed = list_cap.call(&guest, json!({})).await.unwrap();
+        assert!(listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["name"] != "demo-guide"));
+        assert!(read_cap.call(&guest, args).await.is_err());
+
         sessions.shutdown_all();
     }
 
@@ -5339,7 +5465,7 @@ done
             ["repo-root-skill"]
         );
         let std_enabled = std_mgr
-            .session_enabled_skills("standalone", &std_sub)
+            .session_enabled_skills("standalone", &std_sub, std_mgr.language)
             .unwrap();
         assert_eq!(
             std_enabled

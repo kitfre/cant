@@ -273,6 +273,11 @@ impl SessionsInner {
         let (sessions, workspaces, prompt) = match language.prompt_syntax() {
             PromptSyntax::Janet => ("sessions/list", "workspaces/list", "sessions/prompt"),
             PromptSyntax::Monty => ("sessions.list", "workspaces.list", "sessions.prompt"),
+            PromptSyntax::PsychoScript => (
+                "cant().sessions.list()",
+                "cant().workspaces.list({})",
+                "cant().sessions.prompt({sessionId, prompt})",
+            ),
             PromptSyntax::Neutral => ("session status", "workspace status", "session prompt"),
         };
         if count > 0 {
@@ -833,6 +838,38 @@ impl SessionManager {
         self.publish_summary(entry);
     }
 
+    /// Same lifecycle fence as the final post, but retain the turn claim.
+    pub(super) fn publish_progress(
+        &self,
+        id: &str,
+        stamp: TurnStamp,
+        text: String,
+        position: Option<cant_protocol::daemon::ReplyPosition>,
+    ) {
+        if stamp.audience != TurnAudience::Room || crate::comms::coordination::silent(&text) {
+            return;
+        }
+        let mut guard = self.gate();
+        if !self.continuing(&mut guard) {
+            return;
+        }
+        let inner = self.inner.lock().unwrap();
+        let Some(room) = inner
+            .sessions
+            .get(id)
+            .filter(|e| e.runtime.owns(stamp) && e.runtime.active())
+            .and_then(|e| e.summary.channel_id.as_deref())
+        else {
+            return;
+        };
+        // Fallback-only messages have no streaming anchor yet.
+        if let Some(position) = position.or_else(|| self.comms.start_reply(id, room)) {
+            if self.comms.post_progress(id, room, text, position).is_err() {
+                tracing::warn!(session = id, "could not persist room progress");
+            }
+        }
+    }
+
     /// A room post is an external effect. Keep the claim until the assistant
     /// history, terminal status and any required handoff commit together.
     pub(super) fn finalize_turn(
@@ -903,14 +940,15 @@ impl SessionManager {
             .get(id)
             .filter(|e| e.runtime.owns(stamp) && e.runtime.active())
             .ok_or("Turn no longer active")?;
-        let (metrics, text, error, renew) = match end {
+        let (metrics, mut progress, text, error, renew) = match end {
             TurnEnd::Complete {
                 metrics,
+                progress,
                 text,
                 error,
                 renew,
-            } => (Some(metrics), text, error, renew),
-            TurnEnd::Failed(error) => (None, String::new(), Some(error), false),
+            } => (Some(metrics), progress, text, error, renew),
+            TurnEnd::Failed(error) => (None, String::new(), String::new(), Some(error), false),
         };
         let quota = !renew && is_quota_exhausted(error.as_deref(), &text);
         let error = if quota {
@@ -933,6 +971,16 @@ impl SessionManager {
                 post(&text, Recipients(Some(&inner)))
             };
         let handoff = self.handoff_candidate(&inner, id, stamp, &posted, &text, error.as_deref());
+        // Only the final answer routes or hands off. History keeps one turn and one metric sample.
+        let text = if progress.is_empty() {
+            text
+        } else {
+            if !text.is_empty() {
+                progress.push_str("\n\n");
+                progress.push_str(&text);
+            }
+            progress
+        };
         let assistant = (!text.is_empty()).then(|| SessionTurn {
             seq: entry.next_turn_seq + 1,
             role: "assistant".into(),
@@ -1190,7 +1238,7 @@ impl SessionManager {
                         *self_seq,
                         children,
                         members,
-                        self.language,
+                        self.managed_language(inner.sessions[id].repl_guest)?,
                     ),
                     Coordination::Jobs | Coordination::LostJobs => {
                         // A new live batch can share a still-unclaimed loss receipt.
@@ -1203,11 +1251,10 @@ impl SessionManager {
                             if kind == NoticeKind::LostJobs {
                                 prompt.push_str("\nA prior completion batch was lost when the daemon restarted. Its logs are unavailable; verify outcomes before retrying.");
                             }
-                            prompt.push_str(&format!(
-                                "\nYour reply stays in session history. Escalate genuine questions or blockers \
-                                 explicitly via a watched status update or a direct message using {}.",
-                                self.language.prompt_syntax().channel_send()
-                            ));
+                            prompt.push_str(
+                                "\nYour reply stays in session history. Use a watched status update \
+                                 for internal questions or blockers; follow your role instructions.",
+                            );
                             commit(Some(prompt))
                         });
                     }

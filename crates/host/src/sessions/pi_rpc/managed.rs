@@ -22,6 +22,7 @@ fn startup(commands: Value) -> String {
 fn fixture(stamped: bool, script: &str) -> (TempDir, InteractiveSpawnEnv, PiLaunchConfig) {
     let cwd = tempfile::tempdir().unwrap();
     let env = InteractiveSpawnEnv {
+        repl_guest: GuestId::Janet,
         launch: stamped.then(|| ReplLaunchId(Uuid::new_v4().to_string())),
         daemon_socket: Some(cwd.path().join("fixture.sock")),
         slot_env: Default::default(),
@@ -93,8 +94,9 @@ async fn stamped_cwd_must_already_be_physical_before_session_setup() {
 #[test]
 fn requires_one_unsuffixed_marker_with_extension_provenance() {
     let valid = marker();
-    assert!(has_janet_marker(&json!([{"name":"other"},valid])));
-    assert!(!has_janet_marker(&json!([valid, valid])));
+    let accepts = |commands: Value| has_managed_marker(&commands, GuestId::Janet);
+    assert!(accepts(json!([{"name":"other"},valid])));
+    assert!(!accepts(json!([valid, valid])));
     for (field, value) in [
         ("/description", "old"),
         ("/source", "prompt"),
@@ -105,7 +107,58 @@ fn requires_one_unsuffixed_marker_with_extension_provenance() {
     ] {
         let mut invalid = marker();
         *invalid.pointer_mut(field).unwrap() = value.into();
-        assert!(!has_janet_marker(&json!([invalid])), "{field}");
+        assert!(!accepts(json!([invalid])), "{field}");
+    }
+}
+
+fn js_marker() -> Value {
+    let mut js = marker();
+    js["name"] = "cant-psychoscript-v1".into();
+    js["description"] = "Cant managed PsychoScript v1".into();
+    js
+}
+
+#[test]
+fn marker_must_match_the_pin_without_other_guest_or_shadowed_commands() {
+    for (guest, expected, other) in [
+        (GuestId::Janet, marker(), js_marker()),
+        (GuestId::PsychoScript, js_marker(), marker()),
+    ] {
+        for invalid in [
+            json!([other]),
+            json!([expected, other]),
+            json!([expected, expected]),
+            json!([expected, {"name":"cant-janet-v1:2"}]),
+            json!([expected, {"name":"cant-psychoscript-v1:2"}]),
+        ] {
+            assert!(!has_managed_marker(&invalid, guest), "{guest:?}: {invalid}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pi_exports_and_preflights_only_the_launch_guest() {
+    for (guest, expected, reply) in [
+        (Some(GuestId::Janet), "janet", startup(json!([marker()]))),
+        (
+            Some(GuestId::PsychoScript),
+            "psychoscript",
+            startup(json!([js_marker()])),
+        ),
+        (None, "unset", STATE.into()),
+    ] {
+        let script = format!("[ \"${{CANT_REPL_GUEST-unset}}\" = {expected} ]\n{reply}");
+        let (cwd, mut env, launch) = fixture(guest.is_some(), &script);
+        env.repl_guest = guest.unwrap_or(GuestId::Janet);
+        env.slot_env
+            .insert("CANT_REPL_GUEST".into(), "stale".into());
+        let mut pi =
+            PiRpcProcess::spawn(&launch, &cwd.path().canonicalize().unwrap(), &env).unwrap();
+        timeout(LIMIT, pi.initialize(&env, &CancellationToken::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        pi.shutdown().await;
     }
 }
 

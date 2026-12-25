@@ -1,6 +1,8 @@
 # PsychoScript: persistent JavaScript in Cant
 
-Experimental, standalone CLI only. Cant uses the TypeScript implementation of
+Experimental. Use the standalone CLI or opt into a mixed Janet host. See the
+[PsychoScript REPL guide](../skills/repl/references/psychoscript/index.md)
+for working examples. Cant uses the TypeScript implementation of
 [PsychoScript 0.21.0](https://github.com/anomalyco/psychoscript/tree/v0.21.0),
 not the Rust crate. A workspace keeps top-level declarations, closures and shared
 objects across submissions. A compatible checkpoint restores the interpreter's
@@ -90,7 +92,109 @@ means the latest state is not recoverable on restart. A lost workspace must not
 be repaired by automatically replaying old cells. History and captured output
 are not VM snapshots.
 
-This guest does not provide managed agents, MCP, client-mounted preludes or room
-computations. It is not a sandbox for untrusted code. Run `just test-psychoscript`
-for the TypeScript checks and the opt-in pinned-runner integration test, in
-addition to `just ci` for the Rust workspace.
+## Opt into a mixed host
+
+For a private demo, use the separate socket and 0700 data directory above.
+In addition to `just build-psychoscript`, build the Janet sibling with
+`cargo build --locked --target-dir target -p cant --bin cant-janet-runner`.
+Before starting the demo daemon, use this config **instead** of the standalone
+one. Use `target/debug/cant ping` to start it and `target/debug/cant shutdown`
+when finished, both inside that environment. This is not a sandbox:
+
+```json
+{"language":"janet","mixedGuests":true}
+```
+
+The primary must be Janet (also the default). Both runners must be executable
+siblings of `cant`. Cant checks durable storage and pins both runners before
+opening the store or asking a running daemon to stop on `cant restart`.
+Installing both runners alone changes nothing. With `mixedGuests` absent or
+false, only the configured primary runs and stored mixed preferences are ignored.
+`"language":"psychoscript"` still selects standalone JavaScript, not mixed mode.
+
+On a mixed host, ping, ordinary CLI REPLs, direct messages, helper scripts and
+mounts stay on Janet. The default backend (initially Janet) applies to room
+REPLs and new interactive sessions, including unbound sessions. A room can
+override it. Changes persist without a restart, don't convert or delete
+workspaces, and **never move existing sessions**. Each session keeps its guest
+across restarts.
+
+### Managed JavaScript sessions
+
+Start a **new** interactive session after selecting PsychoScript for the room
+or default. Cant binds its REPL to the driver, session and working directory
+for that launch. Neither a request's `language` field nor a conversation or
+thread ID selects the workspace. A stale or mismatched launch fails rather
+than falling back to Janet or a standalone workspace.
+
+- **Pi** uses its native adapter. Pi checks the guest's tool schema and reports
+  a matching extension marker before Cant publishes the launch.
+- **Antigravity** (`agy acp`) uses the installed [Cant plugin](../README.md#antigravity).
+  Its MCP server must inherit the launch environment. Unlike standalone use,
+  the managed session doesn't rely on the hook for its workspace.
+- **Codex** (`codex app-server`) uses a private `cant_managed` MCP server.
+  Cant disables the ordinary `cant` server for that process only, not the
+  plugin hooks. Leave `cant_managed` to Cant; conflicting local settings can
+  prevent startup.
+
+Both managed MCP profiles expose `repl` and `jobs` for the launching session.
+Omit `sessionId`, `cwd` and `language` on MCP requests. Both profiles disable
+Cant one-shot delegates. Standalone `cant mcp` doesn't offer JavaScript. Use the
+jobs guide for your driver:
+
+- [Pi](../skills/repl/references/psychoscript/jobs.md) and
+  [Codex](../adapters/codex/skills/cant-repl/references/psychoscript/jobs.md)
+  start commands with `cant().background.start({script, args})`.
+- [Antigravity](../adapters/antigravity/skills/cant-repl/references/psychoscript/jobs.md)
+  uses its separate `background` MCP tool. Start commands with `op: "run"`;
+  `op: "watch"` needs a job ID. Managed channel messages arrive as turns.
+
+### Discovery and coordination
+
+Use `op: "search"` and `op: "describe"` on the **live** REPL. A managed
+session can call enabled global adapter tools, for example
+`cant().project.actions("demo")` if a connected client provides that tool.
+Reply tools may be valid only for the originating turn. A tool's presence
+doesn't grant access to a project or room; check caller permissions and don't
+reuse stale handles.
+
+On a mixed host, authorized room REPLs and managed sessions can discover
+[interactive sessions](../skills/repl/references/psychoscript/channels.md) and
+use `cant().sessions.list()`. The list is **not confined to the current room**:
+it includes unbound sessions and sessions in other channels the caller can
+access. A room route alone doesn't provide managed adapters or reply tools.
+
+Use the mounted source checkout by default; see the
+[pool guide](../skills/pools/references/psychoscript/index.md)
+for isolated work. Standalone JavaScript doesn't provide session management.
+Share [JSON room values](../skills/repl/references/psychoscript/room-env.md)
+with `cant().room.set({name, value})`. Prelude mounts, view previews and
+published room functions aren't available in JavaScript.
+
+### Local operator protocol
+
+Use the daemon control socket, not an agent tool or the single-host
+`set_guest_language` request. Supply the exact open channel ID (not its name),
+then send the observed revision back with the same ID. For example:
+
+```jsonl
+{"type":"backend_settings","channel_id":"ch-7"}
+{"type":"set_backend","channel_id":"ch-7","revision":"<observed revision>","change":{"kind":"channel","guest":"psychoscript"}}
+```
+
+Both return `type: backend_settings` with a `settings` object containing
+`channel_id`, `revision`, `available`, `default`, `channel_override`, `route`
+and non-stopped session `pins` (`session_id`, `guest`; null guest means unknown).
+Set the channel's `guest` explicitly to `null` to inherit, or use
+`{"kind":"default","guest":"janet"}` to change the default. With `channel_id`
+null, only the default can be read or changed. On stale revision, read again
+and reconfirm rather than retrying a write blindly.
+
+The revision guards settings, not execution. Pass the entire observed route
+epoch to `repl_room_v1` in `route: {channelId, epoch}`. The guest in
+`mixed:v1:<guest>:<base UUID>:<route UUID>` is a hint; the daemon checks the
+route and selects the guest. Changing effective backend invalidates old routes,
+even after switching back. Changing only inheritance keeps the route valid.
+
+Run `just test-psychoscript` for the TypeScript checks and opt-in pinned-runner
+integration tests, in addition to `just ci` for the Rust workspace.

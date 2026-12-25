@@ -3,7 +3,7 @@
 A managed skill can share prose and name just the places where guest syntax
 matters. Register the **source**, not a rendered copy, as a workbench snapshot
 or a room/workspace `skills` registration. Keep templates outside native skill
-discovery. Here is a complete dual-language example:
+discovery. Here is a complete three-language example:
 
 ```markdown
 ---
@@ -11,7 +11,7 @@ name: demo
 description: Read the example file
 ---
 <!--cant:skill-v1-->
-Inspect it with <!--cant:slot read janet-->`(get (files/read "example.txt") :text)`<!--cant:or monty-->`files.read("example.txt").text`<!--cant:end-->.
+Inspect it with <!--cant:slot read janet-->`(get (files/read "example.txt") :text)`<!--cant:or monty-->`files.read("example.txt").text`<!--cant:or psychoscript-->`cant().files.read({path: "example.txt"}).text`<!--cant:end-->.
 ```
 
 Use the strict four-line workbench header with a language-neutral, plain
@@ -26,13 +26,15 @@ lowercase ASCII slugs (start with a letter, digits and single hyphens allowed,
 64 bytes max). Only the selected bytes replace the slot; put entire fenced
 examples, including their language labels, inside it. There are no includes,
 nested slots, code execution, Markdown parsing, escaping or recursive
-substitutions. Include every guest the template supports in **every** slot: `janet`
-and `monty` for the shared pool guide. Older readers do not select variants.
+substitutions. Include every guest the template supports in **every** slot:
+`janet`, `monty` and `psychoscript` for the shared pool and profile jobs guides.
+Older readers do not select variants.
 
 ```sh
 cargo build --locked -p cant --bin cant
 target/debug/cant skills render --language janet < skill-sources/pools.md
 target/debug/cant skills render --language monty < skill-sources/pools.md
+target/debug/cant skills render --language psychoscript < skill-sources/pools.md
 ```
 
 The offline command reads one complete UTF-8 skill (at most 256 KiB) and writes
@@ -60,10 +62,10 @@ Codex and Antigravity skills is advisory, not an access boundary. Don't register
 a plain native copy alongside its same-named managed source.
 
 Each bundled profile exposes one `cant-repl` and one `cant-pools` landing page.
-Both point to plain `references/<guest>/index.md` guides for Janet and Monty.
-Only follow the
-one matching the live tool. Reference files are not skills. Do not advertise a
-second guest or bypass disabled, conflicted or unavailable skills via other copies.
+Both point to plain `references/<guest>/index.md` guides for Janet, Monty and
+PsychoScript. Only follow the one matching the live tool. Reference files are
+not skills. Do not advertise a second guest or bypass disabled, conflicted or
+unavailable skills via other copies.
 
 ## Regenerating the checked-in files
 
@@ -74,31 +76,39 @@ python3 scripts/skills.py
 python3 scripts/skills.py --check  # also runs in CI
 ```
 
-- Edit `skill-sources/{janet,monty}/` for guest-specific REPL guides. Use
-  sibling links. The generator writes `skills/{repl,pools}/` for Pi and
-  `adapters/{codex,antigravity}/skills/cant-{repl,pools}/` for MCP clients.
+- Edit `skill-sources/{janet,monty,psychoscript}/` for guest-specific REPL
+  guides. Use sibling links. The generator writes `skills/{repl,pools}/` for
+  Pi and `adapters/{codex,antigravity}/skills/cant-{repl,pools}/` for MCP clients.
 - Edit `skill-sources/pools.md` for shared pool guidance. The generator uses
   the offline renderer to produce all three guides from one template. Likewise,
   `skill-sources/{codex,antigravity}-jobs.md` replace the default jobs page
   with the corresponding profile's guidance. Only the body goes in a reference.
-  Neither MCP profile offers delegates; Antigravity uses its own background
-  tool and disables web search. These policies are independent of the guest.
+  Neither MCP profile offers Cant one-shot delegates. Antigravity disables
+  web search and starts commands via its `background` MCP tool, not inside
+  the REPL. Pi and Codex use `cant().background.start` for JavaScript. The
+  live tool catalog and caller permissions still apply; a guide does not
+  enable a driver, worker or session operation.
 - Check mode compares file sets and bytes, Pi registration, local Markdown
   links, reserved markers, guest syntax, retired call forms and profile exclusions.
   Remove obsolete bundles explicitly; the script never deletes unexpected files. Use
   `--cant PATH` for another local build. No runtime or install-time generation is needed.
 
-For an opt-in runtime check, use a matched release build of `cant` and both
-sibling runners, from a trusted checkout:
+For opt-in runtime checks, use matching builds from a trusted checkout. The
+default check uses Janet and Monty. For `--with-psychoscript`, put **all three**
+runners beside `cant`: `cant-janet-runner`, `cant-monty-runner` and the optional
+[`cant-psychoscript-runner`](psychoscript.md).
 
 ```sh
 python3 scripts/test-skill-examples.py --cant target/release/cant
+python3 scripts/test-skill-examples.py --cant target/debug/cant --with-psychoscript
 ```
 
-This checks the generated bundles, then runs selected read-only examples in
-separate temporary workspaces and daemons for each guest. It also tests the
-README’s preview mounts and one-shot computations with invented data. It does
-not execute job, network, pool or delegation recipes.
+This checks the generated bundles, then exercises profile discovery and
+selected read-only examples in separate temporary workspaces and daemons.
+PsychoScript coverage is limited to profile discovery and the read-only guide:
+the three JSON requests under **Start small**, then a second call to `readText`.
+It does not test JavaScript apps. Only Janet and Monty exercise preview mounts
+and one-shot computations. No job, network, pool or delegation recipes run.
 
 When switching guests, refresh cached plugin copies and stale workbench
 registrations, reload clients and restage managed sessions. Cant cannot infer

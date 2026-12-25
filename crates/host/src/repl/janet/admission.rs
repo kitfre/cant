@@ -2,6 +2,7 @@
 //! candidate, its restored locks and a proposed catalog are disposable until then.
 use super::*;
 use crate::executor::janet::{EncodedMounts, OpenError, Opened, RestoreError};
+use crate::language::Language;
 use cant_protocol::runner::MountedPrelude;
 
 pub(super) const MISMATCH: &str = "Mounted preludes changed. Restore the exact prelude set and retry, or explicitly reset the workspace.";
@@ -16,6 +17,7 @@ impl Intent {
     pub(in crate::repl) fn capture(
         sessions: &SessionManager,
         request: &ReplRequest,
+        language: Language,
     ) -> Result<Option<Self>, String> {
         if matches!(
             request,
@@ -23,7 +25,7 @@ impl Intent {
         ) {
             return Ok(None);
         }
-        let rows = sessions.preludes.snapshot()?;
+        let rows = sessions.preludes.snapshot_for(language)?;
         let encoded = EncodedMounts::new(&rows)?;
         Ok(Some(Self { rows, encoded }))
     }
@@ -34,6 +36,7 @@ pub(in crate::repl) struct Pending<'a, 'w> {
     pub key: &'a SlotKey,
     pub workspace: &'w Arc<Mutex<ReplWorkspace>>,
     pub owner: &'a ScopeGuard,
+    pub observation: &'a JanetObservation,
     pub attached: Option<&'a str>,
     pub disabled: &'a [String],
 }
@@ -58,6 +61,16 @@ impl<'w> Pending<'_, 'w> {
                 .is_some_and(|id| id != ws.workspace_id || !slot.visible())
         {
             return Err(STALE.into());
+        }
+        // Switching backends must not revoke a suspended workspace. Its scope
+        // can therefore outlive a route, even through an A→B→A switch. Recheck
+        // this request's observation after queuing and again after cold staging.
+        if let JanetObservation::Room(route) = self.observation {
+            drop(
+                ws.comms
+                    .check_repl_route(&self.key.sid, &route.channel_id, &route.epoch)
+                    .map_err(|_| STALE)?,
+            );
         }
         // UUID equality alone is insufficient: a LiveOnly loss retains its UUID.
         // Probe again after the final wait for the slot map. Cleanly reaped
@@ -163,7 +176,12 @@ impl ReplWorkspace {
             Phase::Deferred(state) => Some(state.mounts),
             Phase::Cold(None) => None,
         };
-        if expected.is_some_and(|mounts| mounts != id) || !self.sessions.preludes.matches(&rows) {
+        if expected.is_some_and(|mounts| mounts != id)
+            || !self
+                .sessions
+                .preludes
+                .matches_for(self.language.identity(), &rows)
+        {
             return Err(MISMATCH.into());
         }
         GenerationContracts::check_builtins(&self.catalog, self.language.as_ref(), &rows)?;
@@ -277,7 +295,11 @@ impl Stage {
                 mounts,
             } => (plan, opened, mounts),
         };
-        if !ws.sessions.preludes.matches(&plan.catalog.preludes) {
+        if !ws
+            .sessions
+            .preludes
+            .matches_for(ws.language.identity(), &plan.catalog.preludes)
+        {
             return Err(MISMATCH.into());
         }
         d.restored = false;
@@ -311,4 +333,40 @@ impl Stage {
         }
         Ok(Some(plan))
     }
+}
+
+#[tokio::test]
+async fn standalone_admission_ignores_primary_preludes() {
+    use crate::{
+        config::GuestId,
+        language::{TEST_JANET, TEST_MONTY},
+    };
+
+    let sessions = SessionManager::new(Default::default());
+    let guest = GuestId::PsychoScript;
+    let js = Language {
+        id: guest.as_str(),
+        name: guest.name(),
+        program_format: "javascript",
+    };
+    let request = ReplRequest::Eval {
+        code: "42".into(),
+        inputs: Default::default(),
+        tool_summary: None,
+    };
+    let capture = |language| Intent::capture(&sessions, &request, language);
+    let registry = &sessions.preludes;
+    registry.register_test_kind("demo.card/v1");
+    let janet = capture(TEST_JANET).unwrap().unwrap();
+    let standalone = capture(js).unwrap().unwrap();
+    assert_eq!(janet.rows.len(), 1);
+    assert!(standalone.rows.is_empty());
+    assert!(registry.matches_for(js, &standalone.rows));
+    assert!(!registry.matches_for(js, &janet.rows));
+    assert!(capture(TEST_MONTY).is_err());
+    assert!(!registry.matches_for(TEST_MONTY, &janet.rows));
+
+    sessions.unmount_prelude("demo".into()).await.unwrap();
+    assert!(!registry.matches_for(TEST_JANET, &janet.rows));
+    assert!(registry.matches_for(js, &standalone.rows));
 }

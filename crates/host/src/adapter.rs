@@ -266,13 +266,23 @@ impl Capability for ExternalAdapterCapability {
         if let Some((launch, scope)) = ctx.workspace.managed_caller() {
             return self.call_managed(ctx, launch, scope, args, name).await;
         }
+        if ctx.workspace.language.is_psychoscript() {
+            return Err(CapabilityError::NotFound(self.meta.public_name()));
+        }
         let hub = self
             .adapter
             .hub
             .upgrade()
             .ok_or_else(|| CapabilityError::NotFound(self.meta.public_name()))?;
+        // Ephemeral Monty can still use a legacy session provider, but a plain
+        // key cannot assert a managed identity to a daemon-wide provider.
+        // Check the registry before taking the hub lock, not a SID prefix.
+        let managed_sid = ctx.sessions.has_session(&ctx.session_id);
         let pending = {
             let guard = hub.read().unwrap();
+            if managed_sid && guard.global_adapters.contains(&self.adapter.adapter_id) {
+                return Err(CapabilityError::NotFound(self.meta.public_name()));
+            }
             self.enqueue(
                 guard.registrations(Some(&ctx.session_id)),
                 &ctx.session_id,

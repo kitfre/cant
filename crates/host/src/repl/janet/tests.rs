@@ -68,6 +68,7 @@ impl ReplManager {
         assert!(!reply.is_error);
         let selected = self
             .select_janet(
+                self.language.identity(),
                 &mut key.clone(),
                 None,
                 &Default::default(),
@@ -186,13 +187,8 @@ impl Idle {
                 executable: dir.path().join("absent").into(),
                 args: vec![],
             }));
-            ws.meta.set_state(
-                1,
-                true,
-                None,
-                Some(if live_only { "live_only" } else { "durable" }),
-                None,
-            );
+            ws.sync_meta();
+            ws.meta.state.lock().unwrap().active = true;
             owner
         };
         Self {
@@ -254,7 +250,7 @@ async fn managed_rotation_preserves_caller_without_sid_fallback_or_discovery() {
     key.session_id = "sess_demo".into();
     key.worker_driver = "pi".into();
     crate::jobs::agents::register(&f.mgr.catalog);
-    let mut ws = ReplWorkspace::new(key.clone(), &f.mgr);
+    let mut ws = ReplWorkspace::new(key.clone(), &f.mgr, f.mgr.language.clone());
     // Seed a legacy SID registration below the socket gate. It must not be
     // used even when the current launch has no connected local provider.
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -290,6 +286,17 @@ async fn managed_rotation_preserves_caller_without_sid_fallback_or_discovery() {
             .len(),
         2
     );
+    // Same SID, but a standalone workspace gets neither global nor session adapters.
+    let standalone = WorkspaceMeta {
+        session_id: key.session_id.clone(),
+        language: Language {
+            id: GuestId::PsychoScript.as_str(),
+            name: GuestId::PsychoScript.name(),
+            program_format: "javascript",
+        },
+        ..Default::default()
+    };
+    assert!(standalone.adapter_registrations(&ws.adapters).is_empty());
     let launch = ReplLaunchId(Uuid::new_v4().to_string());
     let scope = f
         .mgr
@@ -316,6 +323,7 @@ async fn managed_rotation_preserves_caller_without_sid_fallback_or_discovery() {
         &mut ws,
         &f.mgr.workspaces,
         SlotKey {
+            guest: f.mgr.language.identity().id,
             sid: key.session_id.clone(),
             cwd: key.cwd.clone(),
             partition: Partition::Unbound,
@@ -399,6 +407,18 @@ async fn unknown_or_missing_launch_cannot_borrow_an_ownerless_workspace() {
 }
 
 #[tokio::test]
+async fn checkpoint_helpers_cannot_inspect_or_kill_a_sibling_guest() {
+    let f = Idle::new(false).await;
+    let mut other = f.key.clone();
+    other.language = GuestId::PsychoScript.as_str().into();
+    assert!(f.mgr.workspace_checkpoint_stats(&other).await.is_none());
+    assert!(!f.mgr.kill_workspace_runner_for_test(&other).await);
+    assert!(f.mgr.workspace_checkpoint_stats(&f.key).await.is_some());
+    assert!(f.mgr.kill_workspace_runner_for_test(&f.key).await);
+    f.mgr.shutdown().await;
+}
+
+#[tokio::test]
 async fn idle_clean_exit_refuses_old_attachment_and_requires_exact_frontier() {
     let f = Idle::new(false).await;
     f.stale(&f.old, eval()).await;
@@ -416,6 +436,33 @@ async fn idle_clean_exit_refuses_old_attachment_and_requires_exact_frontier() {
     assert_eq!(ws.generation, 1);
     drop(ws);
     f.mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn in_cell_stats_use_the_completed_frontier_until_dispatch_is_cancelled() {
+    for (live_only, label) in [(false, "durable"), (true, "live_only")] {
+        let f = Idle::new(live_only).await;
+        let mut ws = f.slot.lock().await;
+        crate::capabilities::workspace::register(&ws.catalog);
+        let (plan, contracts) = ws.snapshot_catalog(&Snapshot::default()).ok().unwrap();
+        // Simulate the fence in begin_durable without launching a runner.
+        ws.durable.as_mut().unwrap().phase = Phase::Lost;
+        let ctx = ws.bind_catalog(plan, contracts, Default::default()).ctx;
+        ws.next_submission += 1;
+        let guard = DispatchGuard(&mut ws);
+        let tool = ctx
+            .catalog
+            .get_by_tool_name("__cant_workspace_stats")
+            .unwrap();
+        let stats = tool.call(&ctx, json!({})).await.unwrap();
+        assert_eq!(stats["durability"], label);
+        assert_eq!(stats["evaluations"], LAST.submission);
+        assert!(stats["maxEvaluations"].is_null() && stats["maxSources"].is_null());
+        drop(guard);
+        assert_eq!(ctx.workspace.snapshot().durability.as_deref(), Some("lost"));
+        drop(ws);
+        f.mgr.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -482,6 +529,70 @@ impl ReplManager {
         .await
         .unwrap()
     }
+}
+
+#[tokio::test]
+async fn queued_room_reset_cannot_cross_a_backend_round_trip() {
+    use cant_protocol::daemon::{Backend, BackendChange};
+    let f = Idle::new(false).await;
+    let mgr = &f.mgr;
+    mgr.comms
+        .enable_mixed_backends(mgr.store.backend_policy().unwrap());
+    let route = f.room("demo-switch");
+    let target = ReplTarget::Room(&route);
+    let (before, ()) = mgr
+        .run_target(f.key.clone(), history(), target, |_, _| ())
+        .await
+        .unwrap();
+    let slot = mgr
+        .workspaces
+        .lock()
+        .await
+        .values()
+        .find(|s| s.meta.workspace_id == before.workspace_id)
+        .unwrap()
+        .workspace
+        .clone();
+    let held = slot.lock().await;
+    let mut queued = Box::pin(
+        mgr.run_target(f.key.clone(), ReplRequest::Reset, target, |_, _| {
+            panic!("stale reset was admitted")
+        }),
+    );
+    tokio::select! {
+        biased;
+        _ = &mut queued => panic!("did not queue"),
+        _ = std::future::ready(()) => (),
+    }
+    let id = Some(route.channel_id.as_str());
+    let mut settings = mgr.comms.backend_settings(id, None).unwrap();
+    for guest in [Backend::PsychoScript, Backend::Janet] {
+        settings = mgr
+            .comms
+            .backend_settings(
+                id,
+                Some((&settings.revision, BackendChange::Default { guest })),
+            )
+            .unwrap();
+    }
+    assert!(!held.durable.as_ref().unwrap().scope.is_revoked());
+    drop(held);
+    assert!(matches!(queued.await, Err(reason) if reason == STALE));
+    let fresh = ReplRoomRoute {
+        epoch: settings.route.unwrap(),
+        ..route
+    };
+    let (after, ()) = mgr
+        .run_target(
+            f.key.clone(),
+            history(),
+            ReplTarget::Room(&fresh),
+            |_, _| (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after.workspace_id, before.workspace_id);
+    mgr.shutdown().await;
 }
 
 #[tokio::test]
@@ -569,6 +680,7 @@ async fn room_defaults_are_per_call_and_close_spares_siblings_and_notices() {
     let selection = f
         .mgr
         .select_janet(
+            f.mgr.language.identity(),
             &mut key,
             None,
             &Default::default(),
@@ -697,7 +809,7 @@ impl Idle {
     }
 
     fn intent(&self) -> Intent {
-        Intent::capture(&self.mgr.sessions, &eval())
+        Intent::capture(&self.mgr.sessions, &eval(), self.mgr.language.identity())
             .unwrap()
             .unwrap()
     }
@@ -865,9 +977,13 @@ async fn empty_recovery_requires_the_exact_never_begun_frontier() {
     );
 
     // An empty-set request queued before the exact set was remounted cannot replace it.
-    let empty = Intent::capture(&ReplManager::for_test().sessions, &eval())
-        .unwrap()
-        .unwrap();
+    let empty = Intent::capture(
+        &ReplManager::for_test().sessions,
+        &eval(),
+        crate::language::JANET,
+    )
+    .unwrap()
+    .unwrap();
     assert!(
         matches!(ws.stage(empty, false, &Default::default(), &[]).await, Err(e) if e == admission::MISMATCH)
     );

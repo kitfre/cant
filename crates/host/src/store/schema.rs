@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 27;
+pub const CURRENT_SCHEMA_VERSION: u32 = 29;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -637,6 +637,18 @@ CREATE INDEX repl_checkpoints_blob_id ON repl_checkpoints(blob_id) WHERE blob_id
 CREATE INDEX repl_checkpoints_lru ON repl_checkpoints(phase, last_used_at_ms);
 "#;
 
+// NULL identifies the mixed-host default; every other row belongs to a room.
+// Validate guest names on read, not via CHECK (see v25 quick_check above).
+const MIGRATION_V29: &str = r#"
+CREATE TABLE IF NOT EXISTS backend_policy (
+    channel_id TEXT UNIQUE REFERENCES channels(id) ON DELETE CASCADE,
+    guest TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS backend_default ON backend_policy(1) WHERE channel_id IS NULL;
+INSERT INTO backend_policy(channel_id, guest)
+    SELECT NULL, 'janet' WHERE NOT EXISTS (SELECT 1 FROM backend_policy WHERE channel_id IS NULL);
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -936,6 +948,17 @@ fn run_migrations_with_dir(
     if version < 27 {
         migrate_v27_checkpoint_telemetry(conn)?;
     }
+    if version < 28 {
+        migrate_v28_session_guest(conn)?;
+    }
+    if version < 29 {
+        let migration = |e| classify_migration_error("v29 backend policy", e);
+        let tx = conn.transaction().map_err(migration)?;
+        tx.execute_batch(MIGRATION_V29).map_err(migration)?;
+        tx.pragma_update(None, "user_version", 29u32)
+            .map_err(migration)?;
+        tx.commit().map_err(migration)?;
+    }
     // Some v22 stores predate the optional display extension.
     ensure_activity_display(conn)
 }
@@ -1133,6 +1156,37 @@ fn migrate_v27_checkpoint_telemetry(conn: &mut Connection) -> Result<(), DbOpenE
         }
     }
     tx.pragma_update(None, "user_version", 27u32)
+        .map_err(migration)?;
+    tx.commit().map_err(migration)
+}
+
+// Older sessions never recorded a guest. Leave them unpinned until explicit
+// adoption; neither the current configuration nor a checkpoint proves origin.
+fn migrate_v28_session_guest(conn: &mut Connection) -> Result<(), DbOpenError> {
+    let migration = |e| classify_migration_error("v28 session guest", e);
+    let tx = conn.transaction().map_err(migration)?;
+    let compatible = tx
+        .query_row(
+            "SELECT type = 'TEXT' COLLATE NOCASE AND [notnull] = 0 AND dflt_value IS NULL
+             FROM pragma_table_info('sessions') WHERE name = 'repl_guest' COLLATE NOCASE",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(migration)?;
+    match compatible {
+        None => tx
+            .execute_batch("ALTER TABLE sessions ADD COLUMN repl_guest TEXT;")
+            .map_err(migration)?,
+        Some(true) => (),
+        Some(false) => {
+            return Err(DbOpenError::Migration {
+                context: "v28 session guest",
+                detail: "expected nullable repl_guest TEXT without a default".into(),
+            })
+        }
+    }
+    tx.pragma_update(None, "user_version", 28u32)
         .map_err(migration)?;
     tx.commit().map_err(migration)
 }
@@ -2379,6 +2433,32 @@ mod tests {
         assert_eq!(turns[2].metrics, None);
         assert_eq!(turns[3].metrics, Some(expected_metrics));
         store.shutdown();
+    }
+
+    #[test]
+    fn v28_leaves_legacy_sessions_unpinned_and_preserves_existing_pins_on_replay() {
+        let mut db = open_in_memory().unwrap();
+        db.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN repl_guest;
+             INSERT INTO sessions(id,driver,cwd,created_at,updated_at)
+                VALUES ('demo','pi','/workspace/demo',1,1);
+             INSERT INTO repl_checkpoints(sid,cwd,owner)
+                VALUES ('demo','/workspace/demo','demo');
+             PRAGMA user_version=27;",
+        )
+        .unwrap();
+        run_migrations(&mut db, 27).unwrap();
+        let pin = |db: &Connection| {
+            db.query_row("SELECT repl_guest FROM sessions", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(pin(&db), None);
+        db.execute_batch("UPDATE sessions SET repl_guest='monty'; PRAGMA user_version=27;")
+            .unwrap();
+        run_migrations(&mut db, 27).unwrap();
+        assert_eq!(pin(&db).as_deref(), Some("monty"));
     }
 
     #[test]

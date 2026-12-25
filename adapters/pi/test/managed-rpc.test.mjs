@@ -42,13 +42,18 @@ const info = {
 		},
 	},
 };
+const jsInfo = structuredClone(info);
+jsInfo.description = "PsychoScript JavaScript fixture. Example: cant().files.read({path: 'README.md'}).text";
+jsInfo.input_schema.properties.language.enum = ["psychoscript"];
+jsInfo.input_schema.properties.code.description = "JavaScript source from fixture.";
+jsInfo.input_schema.properties.inputs.description = "Read literal strings via inputs['key'].";
 const pong = { type: "pong", pid: 100, version: "0.1.0", drivers: [], languages: ["janet"] };
 const write = (stream, value) => stream.write(JSON.stringify(value) + "\n");
 const direct = (args) => ({ type: "toolCall", id: randomUUID(), name: "repl", arguments: args });
 const script = (code) => ({ ...direct({ code }), name: "codemode" });
 const example = { op: "eval", code: "(+ 1 2)", inputs: { label: "café" } };
 
-function stage(t, mode) {
+function stage(t, mode, guest) {
 	const dir = mkdtempSync(join(tmpdir(), "rpc-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const cwd = join(dir, "work");
@@ -67,14 +72,16 @@ function stage(t, mode) {
 	for (const file of readdirSync(src)) {
 		if (file.endsWith(".ts") && !file.endsWith(".test.ts")) copyFileSync(join(src, file), join(dir, "src", file));
 	}
-	return { dir, cwd, agent, adapter, fixture, skill, mode, file: join(dir, "session.jsonl") };
+	return { dir, cwd, agent, adapter, fixture, skill, mode, guest, file: join(dir, "session.jsonl") };
 }
 
 async function start(t, staged, calls, scenario = "ready") {
-	const { dir, cwd, agent, adapter, fixture, skill, mode, file } = staged;
+	const { dir, cwd, agent, adapter, fixture, skill, mode, file, guest } = staged;
+	const language = guest ?? "janet";
+	const name = language === "psychoscript" ? "PsychoScript" : "Janet";
 	const socket = join(dir, "fake.sock");
 	const launch = randomUUID();
-	const badStartup = scenario === "schema" || scenario === "stall";
+	const badStartup = scenario === "schema" || scenario === "stall" || scenario === "wrong-guest";
 	const change = new EventEmitter();
 	const wire = [], rpc = [], requests = [];
 	const sockets = new Set();
@@ -103,6 +110,7 @@ async function start(t, staged, calls, scenario = "ready") {
 		HOME: dir, TMPDIR: dir, XDG_CACHE_HOME: dir, XDG_CONFIG_HOME: dir, XDG_DATA_HOME: dir,
 		XDG_RUNTIME_DIR: dir, XDG_STATE_HOME: dir, PI_OFFLINE: "1", SCRIPTED_CALLS: JSON.stringify(calls),
 		CANT_SOCKET: socket, CANT_WORKER: "1", CANT_WORKER_TURNS: "managed", CANT_WORKER_SESSION_ID: sessionId,
+		...(guest ? { CANT_REPL_GUEST: guest } : {}),
 		CANT_REPL_LAUNCH: launch, CANT_FORWARD_ENV: "CANT_REPL_LAUNCH",
 	} });
 	const closed = once(child, "close");
@@ -160,16 +168,16 @@ async function start(t, staged, calls, scenario = "ready") {
 		write(connection, pong);
 		const query = await next("tool_info");
 		assert.equal(query.connection, connection);
-		assert.deepEqual(query.body, { type: "tool_info", language: "janet", disabled_namespaces: [] });
+		assert.deepEqual(query.body, { type: "tool_info", language, disabled_namespaces: [] });
 		await delay(75);
 		assert.ok(!rpc.some((x) => x.id === "init-1"));
 		assert.equal(wire.length, cursor);
-		const metadata = structuredClone(info);
+		const metadata = structuredClone(language === "psychoscript" && scenario !== "wrong-guest" ? jsInfo : info);
 		if (scenario === "schema") metadata.input_schema.properties.code.maxLength--;
 		if (scenario !== "stall") write(connection, metadata);
 		if (badStartup) {
 			await wait("failed extension startup", () => stopped, startup);
-			assert.match(diagnostic, /Failed to load extension.*Managed Janet/);
+			assert.match(diagnostic, new RegExp(`Failed to load extension.*Managed ${name}`));
 			assert.equal(rpc.length, 0);
 			assert.equal(requests.length, 0);
 			return { stop };
@@ -184,7 +192,7 @@ async function start(t, staged, calls, scenario = "ready") {
 	assert.equal(state.model.id, "proof");
 	send("commands-2", "get_commands");
 	const { commands } = await response("commands-2", "get_commands", startup);
-	const markers = commands.filter((c) => /^cant-janet-v1(?::|$)/.test(c.name));
+	const markers = commands.filter((c) => /^cant-(?:janet|psychoscript)-v1(?::|$)/.test(c.name));
 	assert.equal(wire.length, cursor);
 	assert.equal(requests.length, 0);
 	if (scenario !== "ready") {
@@ -193,8 +201,8 @@ async function start(t, staged, calls, scenario = "ready") {
 	}
 	assert.equal(markers.length, 1, diagnostic);
 	const [marker] = markers;
-	assert.equal(marker.name, "cant-janet-v1");
-	assert.equal(marker.description, "Cant managed Janet v1");
+	assert.equal(marker.name, `cant-${language}-v1`);
+	assert.equal(marker.description, `Cant managed ${name} v1`);
 	assert.equal(marker.source, "extension");
 	assert.equal(marker.sourceInfo.source, "cli");
 	assert.equal(marker.sourceInfo.scope, "temporary");
@@ -228,7 +236,7 @@ async function start(t, staged, calls, scenario = "ready") {
 	async function operation(request) {
 		const { body, connection } = await next("repl_managed_v1");
 		assert.deepEqual(body, {
-			type: "repl_managed_v1", launch, key: { sessionId, cwd, language: "janet", workerDriver: "pi" }, request,
+			type: "repl_managed_v1", launch, key: { sessionId, cwd, language, workerDriver: "pi" }, request,
 		});
 		const text = `receipt-${randomUUID()}`;
 		const reply = () => write(connection, { type: "repl", text, isError: false, workspaceId: "demo", generation: 1, status: "ok" });
@@ -255,25 +263,28 @@ async function start(t, staged, calls, scenario = "ready") {
 	return { attach, operation, settle, retired, stop, send, response, requests, rpc, state, launch };
 }
 
-function payload({ tools, prompt }, mode) {
+function payload({ tools, prompt }, mode, metadata = info) {
 	const names = tools.map((tool) => tool.name).sort();
 	assert.deepEqual(names, mode === "only" ? ["codemode"] : mode ? ["codemode", "repl"] : ["repl"]);
 	assert.ok(prompt.includes("Demonstration recipe"));
-	assert.ok(prompt.includes("files/read (Janet)"));
+	if (metadata === jsInfo) {
+		assert.match(prompt, /cant\(\)\.files\.read\(\{path: ".*"\}\)\.text \(PsychoScript\)/);
+		assert.doesNotMatch(prompt, /Janet|files\/read/);
+	} else assert.ok(prompt.includes("files/read (Janet)"));
 	if (mode) assert.ok(prompt.includes("tools.repl"));
 	if (mode === "only") {
-		assert.ok(prompt.includes(info.description));
+		assert.ok(prompt.includes(metadata.description));
 		return;
 	}
 	const { description, parameters } = tools.find((tool) => tool.name === "repl");
-	assert.ok(description.includes(info.description));
+	assert.ok(description.includes(metadata.description));
 	assert.equal(parameters.additionalProperties, false);
 	assert.deepEqual(parameters.required, ["op"]);
 	const p = parameters.properties;
 	assert.deepEqual(Object.keys(p).sort(), ["code", "id", "inputs", "limit", "name", "offset", "op", "origin", "query"]);
 	assert.deepEqual(p.op.enum, ops);
 	assert.equal(p.code.maxLength, 262144);
-	for (const name of ["code", "inputs"]) assert.equal(p[name].description, info.input_schema.properties[name].description);
+	for (const name of ["code", "inputs"]) assert.equal(p[name].description, metadata.input_schema.properties[name].description);
 }
 
 for (const reason of ["missing", "schema", "stall"]) {
@@ -282,6 +293,24 @@ for (const reason of ["missing", "schema", "stall"]) {
 		await pi.stop();
 	});
 }
+
+test("PsychoScript refuses a Janet schema before startup", async (t) => {
+	const pi = await start(t, stage(t, "on", "psychoscript"), [], "wrong-guest");
+	await pi.stop();
+});
+
+test("PsychoScript marker, skill prompt, tool schema and attached call agree on the guest", async (t) => {
+	const staged = stage(t, "on", "psychoscript");
+	const request = { op: "eval", code: "cant().files.read({path: inputs.skill}).text", inputs: { skill: staged.skill } };
+	const pi = await start(t, staged, [direct(request)]);
+	await pi.attach();
+	const { text, reply } = await pi.operation(request);
+	reply();
+	await pi.settle();
+	await pi.stop();
+	payload(pi.requests[0], "on", jsInfo);
+	assert.ok(JSON.stringify(pi.requests[1].result.content).includes(text));
+});
 
 for (const ack of ["wrong", "late"]) {
 	test(`no model request: ${ack} attach acknowledgement`, async (t) => {

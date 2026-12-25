@@ -1,0 +1,15 @@
+# Background jobs in Antigravity
+
+To run a long command, call the `background` MCP tool (`mcp_cant_cant_background`) with these arguments, **not** the `repl` tool:
+
+```json
+{"op": "run", "script": "cargo", "args": ["test", "--workspace"]}
+```
+
+Antigravity runs the call in the background and wakes the conversation with the final status and output tail. There is no need to poll. To inspect or stop a running command, use `cant().jobs.list({activeOnly: true})` in the REPL, then pass its job ID to `cant().jobs.tail({id})` or `cant().jobs.cancel({id})`. Cancel only your own authorized work.
+
+The plugin enables `background` with `--background-tool`. To wait for an existing job, use `op: "watch"` with its `id`. A watch without a job ID is invalid; managed room messages arrive as turns.
+
+The separate `jobs` MCP tool lists this session’s jobs with `{"op":"list","activeOnly":true}`. For `tail` or `cancel`, include the job `id`. Omit routing fields; the launch supplies the workspace.
+
+For work that needs another agent rather than a shell command, use Antigravity’s native `invoke_subagent` tool.

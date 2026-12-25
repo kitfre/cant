@@ -5,26 +5,26 @@ import { Value } from "typebox/value";
 import type { ReplRequest } from "./client.ts";
 import { GUESTS, replParameters } from "./guest.ts";
 import type { CantPiOptions } from "./index.ts";
-import { takeJanet, type JanetClient } from "./janet-client.ts";
+import { discardManagedLaunch, hasManagedLaunch, MANAGED_NAMES, takeManaged, type ManagedClient } from "./managed-client.ts";
 
-export function managedClient(options: CantPiOptions): JanetClient {
+export function managedClient(options: CantPiOptions): ManagedClient {
 	const env = options.env ?? process.env;
-	if (env !== process.env && Object.hasOwn(process.env, "CANT_REPL_LAUNCH")) {
-		delete process.env.CANT_REPL_LAUNCH;
-		delete env.CANT_REPL_LAUNCH;
-		throw new Error("Cannot override a managed Janet launch.");
+	if (env !== process.env && hasManagedLaunch(process.env)) {
+		discardManagedLaunch(process.env);
+		discardManagedLaunch(env);
+		throw new Error("Cannot override a managed launch.");
 	}
-	const client = takeJanet(env, process.cwd());
-	if (!client) throw new Error("Missing managed Janet launch.");
+	const client = takeManaged(env, process.cwd());
+	if (!client) throw new Error("Missing managed launch.");
 	if (
 		(options.socketPath !== undefined && options.socketPath !== env.CANT_SOCKET) ||
-		(options.defaultLanguage !== undefined && options.defaultLanguage !== "janet") ||
+		(options.defaultLanguage !== undefined && options.defaultLanguage !== client.guest) ||
 		(options.defaultMode !== undefined && options.defaultMode !== "strict") ||
 		options.disabledNamespaces?.length || options.defaultDriver !== undefined ||
 		options.binaryPath !== undefined || options.descriptionWaitMs !== undefined
 	) {
 		client.close();
-		throw new Error("Unsupported managed Janet options.");
+		throw new Error("Unsupported managed REPL options.");
 	}
 	return client;
 }
@@ -55,7 +55,7 @@ interface Turn {
 }
 
 /** One process, one Pi conversation, one launch. No legacy adapter or reverse capabilities. */
-export async function installManaged(pi: ExtensionAPI, client: JanetClient, extensionPath: string): Promise<void> {
+export async function installManaged(pi: ExtensionAPI, client: ManagedClient, extensionPath: string): Promise<void> {
 	const lifetime = new AbortController();
 	let admission: "accepted" | Turn | undefined;
 	function retire() {
@@ -70,6 +70,10 @@ export async function installManaged(pi: ExtensionAPI, client: JanetClient, exte
 		throw error;
 	});
 	client.closed.throwIfAborted();
+	const name = MANAGED_NAMES[client.guest];
+	const fileReader = client.guest === "janet"
+		? /\bfiles\/read\b/.test(info.description) && GUESTS.janet.reader
+		: /\bcant\(\)\.files\.read\(/.test(info.description) && 'cant().files.read({path: "/absolute/path/SKILL.md"}).text';
 	const parameters = replParameters(info);
 	const schema = JSON.stringify(parameters);
 	let conversation: { id: string; file: string; codemode: boolean } | undefined;
@@ -93,28 +97,28 @@ export async function installManaged(pi: ExtensionAPI, client: JanetClient, exte
 	}
 
 	const tool: ToolDefinition<typeof parameters> = {
-		name: "repl", label: "Cant Janet REPL", description: info.description,
-		promptSnippet: "Use a persistent Janet workspace for files, commands and data analysis",
+		name: "repl", label: `Cant ${name} REPL`, description: info.description,
+		promptSnippet: `Use a persistent ${name} workspace for files, commands and data analysis`,
 		parameters, exposure: "direct", executionMode: "sequential",
 		async execute(id, params, signal, _update, ctx) {
 			const turn = admission;
-			if (!turn || turn === "accepted") throw new Error("Inactive Janet REPL.");
+			if (!turn || turn === "accepted") throw new Error(`Inactive ${name} REPL.`);
 			const approved = turn.pending.get(id);
 			turn.pending.delete(id);
 			// Pi permits later tool_call handlers to mutate args without re-validation.
-			if (!approved || !isDeepStrictEqual(approved.request, params)) throw new Error("Unapproved Janet REPL call.");
+			if (!approved || !isDeepStrictEqual(approved.request, params)) throw new Error(`Unapproved ${name} REPL call.`);
 			const run = tail.then(async () => {
 				signal?.throwIfAborted();
 				if (!live(ctx) || admission !== turn || !ctx.tools.some(tool => tool.name === "repl") ||
 					(approved.parent !== undefined && !turn.scripts.has(approved.parent))) {
-					throw new Error("Inactive Janet REPL.");
+					throw new Error(`Inactive ${name} REPL.`);
 				}
 				// Once sent, abort has an ambiguous outcome. Never replay or lend
 				// the connection to a later call, even if the reply races the abort.
 				signal?.addEventListener("abort", retire, { once: true });
 				try {
 					const reply = await client.repl(approved.request, lifetime.signal);
-					if (!live(ctx) || admission !== turn) throw new Error("Retired Janet REPL.");
+					if (!live(ctx) || admission !== turn) throw new Error(`Retired ${name} REPL.`);
 					const { text, isError, workspaceId, generation, submissionId, status } = reply;
 					return { content: [{ type: "text" as const, text }], details: { workspaceId, generation, submissionId, status }, isError };
 				} catch (error) {
@@ -165,16 +169,16 @@ export async function installManaged(pi: ExtensionAPI, client: JanetClient, exte
 		const viaScript = !!conversation?.codemode && prompt.selectedTools.includes("codemode") && !prompt.hiddenTools.includes("codemode");
 		admission = { direct, viaScript, scripts: new Set(), pending: new Map() };
 		if (direct && viaScript) {
-			prompt.promptGuidelines.push("Prefer direct repl. Codemode's tools.repl shares the Janet workspace; store()/load() do not.");
+			prompt.promptGuidelines.push(`Prefer direct repl. Codemode's tools.repl shares the ${name} workspace; store()/load() do not.`);
 		}
-		if ((!direct && !viaScript) || prompt.sections.skills || !/\bfiles\/read\b/.test(info.description)) return;
+		if ((!direct && !viaScript) || prompt.sections.skills || !fileReader) return;
 		const skills = formatSkillsForPrompt(prompt.skills, "indirect").trim();
 		if (!skills) return;
 		const reader = direct ? "repl" : "Pi codemode to call tools.repl";
-		prompt.sections.skills = `Use ${reader} with op="eval" and ${GUESTS.janet.reader} (Janet) to load a skill's SKILL.md by its absolute path.\n\n${skills}`;
+		prompt.sections.skills = `Use ${reader} with op="eval" and ${fileReader} (${name}) to load a skill's SKILL.md by its absolute path.\n\n${skills}`;
 	});
 	pi.on("tool_call", (event, ctx) => {
-		const deny = { block: true, reason: "Not allowed in managed Janet." };
+		const deny = { block: true, reason: `Not allowed in managed ${name}.` };
 		if (!live(ctx) || !admission || admission === "accepted") return deny;
 		const { direct, viaScript, pending, scripts } = admission;
 		const { toolName, toolCallId, parentToolCallId } = event;
@@ -185,7 +189,7 @@ export async function installManaged(pi: ExtensionAPI, client: JanetClient, exte
 		// Deferred and codemode-exposed tools remain callable despite deselection.
 		if (toolName !== "repl" || (parentToolCallId === undefined ? !direct : !viaScript || !scripts.has(parentToolCallId))) return deny;
 		const approved = request(event.input, parameters);
-		if (!approved) return { block: true, reason: "Invalid Janet REPL arguments." };
+		if (!approved) return { block: true, reason: `Invalid ${name} REPL arguments.` };
 		pending.set(toolCallId, { request: approved, parent: parentToolCallId });
 	});
 	pi.on("tool_execution_end", ({ toolCallId }) => {
@@ -205,6 +209,6 @@ export async function installManaged(pi: ExtensionAPI, client: JanetClient, exte
 		conversation = { id, file, codemode: selected.includes("codemode") };
 		pi.setActiveTools(selected.filter(name => name === "repl" || name === "codemode"));
 		if (!live(ctx)) return;
-		pi.registerCommand("cant-janet-v1", { description: "Cant managed Janet v1", handler: async () => {} });
+		pi.registerCommand(`cant-${client.guest}-v1`, { description: `Cant managed ${name} v1`, handler: async () => {} });
 	});
 }

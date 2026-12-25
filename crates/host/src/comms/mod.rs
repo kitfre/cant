@@ -1,5 +1,6 @@
 //! Local inter-agent peer discovery and channels (`peers/*` and `channels/*`).
 
+mod backends;
 pub mod capabilities;
 pub mod coordination;
 use coordination::{Coordination, NoticeKey, Pending};
@@ -314,7 +315,7 @@ impl PeerRecord {
 
 struct ChannelRecord {
     id: String,
-    repl_route_epoch: Option<ReplRouteEpoch>,
+    repl_route: Option<backends::Route>,
     kind: ChannelKind,
     visibility: ChannelVisibility,
     name: Option<String>,
@@ -345,17 +346,7 @@ struct ChannelRecord {
     claimed_watches: HashMap<(String, String), u64>,
 }
 
-fn fresh_repl_epoch() -> ReplRouteEpoch {
-    ReplRouteEpoch(uuid::Uuid::new_v4().to_string())
-}
-
 impl ChannelRecord {
-    fn rotate_repl_route(&mut self) {
-        if let Some(epoch) = &mut self.repl_route_epoch {
-            *epoch = fresh_repl_epoch();
-        }
-    }
-
     fn member_only(&self) -> bool {
         self.kind == ChannelKind::Direct || self.visibility == ChannelVisibility::Private
     }
@@ -578,7 +569,7 @@ impl ChannelRecord {
             .unwrap_or(0);
         ChannelSummary {
             id: self.id.clone(),
-            repl_route_epoch: self.repl_route_epoch.clone(),
+            repl_route_epoch: self.repl_route.as_ref().map(|r| r.epoch.clone()),
             kind: self.kind,
             visibility: self.visibility,
             name: self.name.clone(),
@@ -612,7 +603,7 @@ impl ChannelRecord {
 
 #[derive(Default)]
 struct CommsInner {
-    repl_routes: bool,
+    repl_routes: backends::Routes,
     managed: HashMap<String, Option<String>>,
     headless: HashMap<NoticeKey, Pending>,
     last_order: u64,
@@ -784,6 +775,8 @@ enum PostMode {
     Peer,
     /// Ordinary client posts may join a public room, but not as a managed identity.
     Client(Option<ReplyPosition>),
+    /// Visible in the transcript, but not a new prompt or a peer notification.
+    Progress(ReplyPosition),
 }
 
 enum PostTarget {
@@ -821,18 +814,10 @@ pub struct CommsHub {
 /// Otherwise reset could finish between validation and registration, missing the new guard.
 #[must_use]
 pub(crate) struct ReplRouteRead<'a> {
-    _lock: std::sync::MutexGuard<'a, CommsInner>,
+    inner: std::sync::MutexGuard<'a, CommsInner>,
 }
 
 impl CommsHub {
-    pub(crate) fn enable_repl_routes(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.repl_routes = true;
-        for ch in inner.channels.values_mut() {
-            ch.repl_route_epoch.get_or_insert_with(fresh_repl_epoch);
-        }
-    }
-
     pub(crate) fn check_repl_route(
         &self,
         viewer: &str,
@@ -840,7 +825,7 @@ impl CommsHub {
         observed: &ReplRouteEpoch,
     ) -> Result<ReplRouteRead<'_>, crate::store::janet::Fault> {
         self.read_repl_channel(viewer, channel_id, |ch| {
-            ch.repl_route_epoch.as_ref() == Some(observed)
+            ch.repl_route.as_ref().is_some_and(|r| &r.epoch == observed)
         })
     }
 
@@ -865,7 +850,7 @@ impl CommsHub {
         }) {
             return Err(crate::store::janet::Fault::Stale);
         }
-        Ok(ReplRouteRead { _lock: inner })
+        Ok(ReplRouteRead { inner })
     }
 }
 
@@ -949,7 +934,7 @@ impl CommsHub {
                             cid,
                             ChannelRecord {
                                 id: pc.row.id,
-                                repl_route_epoch: None,
+                                repl_route: None,
                                 kind: pc.row.kind,
                                 visibility: pc.row.visibility,
                                 name: pc.row.name,
@@ -1076,7 +1061,7 @@ impl CommsHub {
             .filter(|ch| ch.can_access(viewer_id))?;
         // Coalesce to the latest summary, but never give a cleared post a fresh
         // route. Reset preserves the sequence counter; other rotations keep posts.
-        if ch.repl_route_epoch.is_some() {
+        if ch.repl_route.is_some() {
             if let Some(post) = &last_message {
                 ch.messages
                     .binary_search_by_key(&post.seq, |m| m.seq)
@@ -1143,6 +1128,16 @@ impl CommsHub {
         channel_id: &str,
         skills: WorkbenchSkills,
     ) -> Result<ChannelSummary, String> {
+        self.set_workbench_skills_checked(channel_id, skills, |_| Ok(()))
+    }
+
+    /// Check a reviewed room under the same lock as the skill snapshot commit.
+    pub(crate) fn set_workbench_skills_checked(
+        &self,
+        channel_id: &str,
+        skills: WorkbenchSkills,
+        check: impl FnOnce(&ChannelSummary) -> Result<(), String>,
+    ) -> Result<ChannelSummary, String> {
         let mut inner = self.inner.lock().unwrap();
         let CommsInner {
             channels, peers, ..
@@ -1162,7 +1157,8 @@ impl CommsHub {
                 ch.display_label()
             ));
         }
-        debug_assert!(ch.is_open_room());
+        let summary = ch.summary(None, peers, self.ephemeral_ttl_ms);
+        check(&summary)?;
         if ch.workbench_skills != skills {
             if let Some(store) = &self.store {
                 store.commit(StoreOp::SetWorkbenchSkills {
@@ -1172,7 +1168,7 @@ impl CommsHub {
             }
             ch.workbench_skills = skills;
         }
-        Ok(ch.summary(None, peers, self.ephemeral_ttl_ms))
+        Ok(summary)
     }
 
     // Non-message updates only. Posts commit their own row and message atomically.
@@ -2289,6 +2285,32 @@ impl CommsHub {
         )
     }
 
+    pub(crate) fn post_progress(
+        &self,
+        session: &str,
+        room: &str,
+        body: String,
+        position: ReplyPosition,
+    ) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner
+            .channels
+            .get(room)
+            .is_some_and(|ch| ch.members.contains(session))
+        {
+            return Err("No longer in this room".into());
+        }
+        self.post_locked(
+            &mut inner,
+            session,
+            PostTarget::Existing(room.into()),
+            body,
+            PostMode::Progress(position),
+            Recipients::default(),
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn send_message_with_position(
         &self,
         caller_id: &str,
@@ -2547,7 +2569,12 @@ impl CommsHub {
             .transpose()?;
         let hub = update.hub;
         let row = ch.updated_row(update)?;
+        let renamed = row.name != ch.name;
         self.commit_room_change(&mut inner, row, hub)?;
+        if renamed {
+            // Rename preserves a REPL draft, but invalidates operator confirmation.
+            inner.repl_routes.invalidate_settings();
+        }
         Ok(inner.channels[&ch_id].summary(caller_id, &inner.peers, self.ephemeral_ttl_ms))
     }
 
@@ -2854,6 +2881,7 @@ impl CommsHub {
             reply_position: match mode {
                 PostMode::Peer => None,
                 PostMode::Client(position) => position,
+                PostMode::Progress(position) => Some(position),
             },
             seq,
             channel_id: row.id.clone(),
@@ -2870,18 +2898,21 @@ impl CommsHub {
         let mut deliveries = Vec::new();
         let mut pending = Vec::new();
         let durable = self.store.as_ref().is_some_and(|s| s.is_persistent());
-        for id in row.members.iter().filter(|id| *id != caller_id) {
-            let (report, turn) = inner.plan_delivery(ch, id, &message, recipients, durable);
-            if let Some(turn) = turn {
-                pending.push((
-                    turn.key(Some(&ch.id), id),
-                    Pending::new(turn, inner.last_order + 1),
-                ));
+        // Skip planning altogether for progress, including unmanaged pushes and waiters.
+        if !matches!(mode, PostMode::Progress(_)) {
+            for id in row.members.iter().filter(|id| *id != caller_id) {
+                let (report, turn) = inner.plan_delivery(ch, id, &message, recipients, durable);
+                if let Some(turn) = turn {
+                    pending.push((
+                        turn.key(Some(&ch.id), id),
+                        Pending::new(turn, inner.last_order + 1),
+                    ));
+                }
+                if report.delivery == DeliveryOutcome::Unmanaged(UnmanagedDelivery::Pushed) {
+                    row.notified_cursors.insert(id.clone(), seq);
+                }
+                deliveries.push(report);
             }
-            if report.delivery == DeliveryOutcome::Unmanaged(UnmanagedDelivery::Pushed) {
-                row.notified_cursors.insert(id.clone(), seq);
-            }
-            deliveries.push(report);
         }
         if let Some(store) = &self.store {
             // Both the source body and its eventual retry prompt must fit
@@ -2975,7 +3006,7 @@ fn stage_channel(
     let ts = now_ms();
     ChannelRecord {
         id: format!("ch-{}", inner.next_channel_num + 1),
-        repl_route_epoch: inner.repl_routes.then(fresh_repl_epoch),
+        repl_route: inner.repl_routes.route(kind, None),
         kind,
         visibility,
         name,

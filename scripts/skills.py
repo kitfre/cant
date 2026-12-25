@@ -9,9 +9,9 @@ import subprocess
 
 
 SOURCES = Path("skill-sources")
-NATIVE = ("janet", "monty")
-PROFILES = {"pi": NATIVE, "codex": NATIVE, "antigravity": NATIVE}
-JANET_PAGES = {"index.md", "repl.md", "files.md", "channels.md", "room-env.md", "jobs.md"}
+GUESTS = {"janet": "Janet", "monty": "Monty", "psychoscript": "PsychoScript"}
+PROFILES = ("pi", "codex", "antigravity")
+REPL_PAGES = {"index.md", "repl.md", "files.md", "channels.md", "room-env.md", "jobs.md"}
 REPL_HEADER = """---
 name: cant-repl
 description: Use Cant’s active REPL to browse and edit files, analyze data, run commands and jobs, recover results and coordinate sessions in rooms.
@@ -33,10 +33,10 @@ Never guess from the harness, switch languages or retry code in another guest.
 """
 
 
-def router(guests):
+def router():
     entries = "\n".join(
-        f"- `{guest}` ({guest.title()}) → [{guest.title()} guide](references/{guest}/index.md)"
-        for guest in guests
+        f"- `{guest}` ({name}) → [{name} guide](references/{guest}/index.md)"
+        for guest, name in GUESTS.items()
     )
     return ROUTER.format(links=entries)
 
@@ -85,21 +85,22 @@ def disabled_calls(profile):
 
 def guide(cant, guest, profile):
     docs = {p.name: p.read_bytes().decode() for p in sorted((SOURCES / guest).glob("*.md"))}
-    if guest == "janet":
-        siblings = JANET_PAGES - {"index.md"}
-        if docs.keys() != JANET_PAGES or not siblings.issubset(links(docs["index.md"])):
-            raise SystemExit("Expected six Janet pages with sibling links from index.md")
+    siblings = REPL_PAGES - {"index.md"}
+    if docs.keys() != REPL_PAGES or not siblings.issubset(links(docs["index.md"])):
+        raise SystemExit(f"Expected six {GUESTS[guest]} pages with sibling links from index.md")
     if profile == "pi":
         return docs
 
-    # Both MCP packages disable delegates. Antigravity also uses its own
-    # background tool and disables web search.
+    # Both MCP packages disable delegates. Antigravity also disables web
+    # search and starting background commands inside the REPL.
     _, docs["jobs.md"] = render(cant, f"{profile}-jobs.md", guest)
     return docs
 
 
 def check_content(root, docs, disabled):
     wrong_guest = {
+        "psychoscript": (r"```(?:python|scheme)|\bMonty\b|\bfrom cant import\b|\broom\.(?:put|setFn|set_fn)\b"
+                         r"|\bjobs\.(?:start|output)\b|\b(?:session_id|lease_id|slot_id|expected_version)\b"),
         "monty": r"```scheme|#[tf]\b|#:|\((?:define\b|[\w-]+/|last-result\b|results?\b(?!\.))",
         "janet": (r"```(?:python|scheme)|\bMonty\b|#[tf]\b|#:|\binputs\[|\b\w+\.\w+\("
                   r"|\b\w+_\w+\(|\((?:define|lambda|last-result|room/set(?:-fn)?|background/start|system/exec)\b"),
@@ -113,6 +114,8 @@ def check_content(root, docs, disabled):
                 raise SystemExit(f"{root / name}: nested native skill")
             if not text.strip():
                 raise SystemExit(f"{root / name}: empty reference")
+            if guest != "psychoscript":
+                forbidden.append(r"```(?:javascript|js)\b|\bPsychoScript\b|\bcant\(\)")
             if guest != "janet":
                 forbidden.append(r"```janet|\bJanet\b|\((?:defn?|doc|room/put|room/publish-fn|results/last)\b")
             if guest == "monty":
@@ -139,20 +142,20 @@ def main():
     pi = json.loads(Path("adapters/pi/package.json").read_bytes())["pi"]
     if pi["skills"] != ["../../skills/repl", "../../skills/pools"]:
         raise SystemExit("Unexpected Pi skill registration")
-    pools = {guest: render(args.cant, "pools.md", guest) for guest in NATIVE}
+    pools = {guest: render(args.cant, "pools.md", guest) for guest in GUESTS}
     pool_header = pools["janet"][0]
     if any(header != pool_header for header, _ in pools.values()):
         raise SystemExit("Expected one neutral pool header")
     problems = []
-    for profile, guests in PROFILES.items():
-        landing = router(guests)
+    landing = router()
+    for profile in PROFILES:
         disabled = disabled_calls(profile)
         parent = Path("skills") if profile == "pi" else Path("adapters") / profile / "skills"
         bundles = {
             "repl": {Path("SKILL.md"): REPL_HEADER + landing},
             "pools": {Path("SKILL.md"): pool_header + POOL_INTRO + landing},
         }
-        for guest in guests:
+        for guest in GUESTS:
             refs = Path("references") / guest
             bundles["pools"][refs / "index.md"] = pools[guest][1]
             for file, text in guide(args.cant, guest, profile).items():

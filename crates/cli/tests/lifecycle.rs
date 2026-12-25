@@ -689,12 +689,27 @@ fn drain_expiry_and_force_interrupt_only_the_claimed_turn() {
             assert!(out.status.success());
         }
         wait_for_shutdown(&socket);
-        cli(&socket, "ping");
-        let history = exchange(&socket, json!({"type":"session_history", "session_id":sid})).0;
-        assert_eq!(history["session"]["status"], "interrupted", "{history}");
-        assert_eq!(history["session"]["interruptedTurnSeq"], 1);
-        assert_eq!(history["turns"].as_array().unwrap().len(), 1);
-        cli(&socket, "shutdown");
+        // Check the restart boundary before boot recovery can claim the
+        // interruption and start a replacement driver from the user's PATH.
+        let cfg = cant_host::config::PersistenceConfig {
+            data_dir: Some(dir.0.join("data")),
+            ..Default::default()
+        };
+        assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
+        let store = cant_host::store::StateStore::open(&cfg).unwrap().0;
+        store.reconcile_previous_epoch().unwrap();
+        let snapshot = store.load_sessions_snapshot().unwrap();
+        let [session] = snapshot.sessions.as_slice() else {
+            panic!("expected only the blocked session");
+        };
+        assert_eq!(session.row.summary.id, sid.as_str().unwrap());
+        assert_eq!(
+            session.row.summary.status,
+            cant_protocol::daemon::SessionStatus::Interrupted
+        );
+        assert_eq!(session.row.interrupted_turn_seq, Some(1));
+        assert_eq!(session.turns.len(), 1);
+        store.shutdown();
     }
 }
 

@@ -3,8 +3,12 @@ import { createConnection } from "node:net";
 import { isAbsolute, resolve } from "node:path";
 import type { ReplRequest, ReplToolResponse, ToolInfo } from "./client.ts";
 
+export const MANAGED_NAMES = { janet: "Janet", psychoscript: "PsychoScript" } as const;
+export type ManagedGuest = keyof typeof MANAGED_NAMES;
+
 // Unlike CantClient, this has no raw request, endpoint override, worker or spawn path.
-export interface JanetClient {
+export interface ManagedClient {
+	readonly guest: ManagedGuest;
 	readonly cwd: string;
 	readonly closed: AbortSignal;
 	negotiate(signal: AbortSignal): Promise<ToolInfo>;
@@ -29,7 +33,7 @@ const OPS = Object.keys(OPERANDS);
 
 type Fields = Record<string, unknown>;
 function check(ok: unknown): asserts ok {
-	if (!ok) throw new Error("Invalid managed Janet configuration or frame.");
+	if (!ok) throw new Error("Invalid managed REPL configuration or frame.");
 }
 
 function fields(value: unknown): Fields {
@@ -49,19 +53,20 @@ function exact(value: unknown, expected: string[]): boolean {
 	return Array.isArray(value) && value.length === expected.length && expected.every((v, i) => value[i] === v);
 }
 
+// Ping describes the primary guest, not the managed launch.
 function pong(reply: Fields) {
 	check(reply.type === "pong" && exact(reply.languages, ["janet"]) && nonblank(reply.version) && integer(reply.pid, 1));
 	check(Array.isArray(reply.drivers) && reply.drivers.every(driver => nonblank(driver) && driver !== "pi"));
 	return { pid: reply.pid, version: reply.version };
 }
 
-function toolInfo(reply: Fields): ToolInfo {
+function toolInfo(reply: Fields, guest: ManagedGuest): ToolInfo {
 	check(reply.type === "tool_info" && reply.name === "repl" && nonblank(reply.description));
 	const schema = fields(reply.input_schema);
 	check(schema.type === "object" && schema.additionalProperties === false && exact(schema.required, ["op"]));
 	const props = fields(schema.properties);
 	const op = fields(props.op), language = fields(props.language);
-	check(op.type === "string" && exact(op.enum, OPS) && language.type === "string" && exact(language.enum, ["janet"]));
+	check(op.type === "string" && exact(op.enum, OPS) && language.type === "string" && exact(language.enum, [guest]));
 	const code = fields(props.code), inputs = fields(props.inputs);
 	check(code.type === "string" && code.maxLength === MAX_SOURCE && nonblank(code.description));
 	check(inputs.type === "object" && fields(inputs.additionalProperties).type === "string" && nonblank(inputs.description));
@@ -172,17 +177,29 @@ function canonical(path: string | undefined, max: number): path is string {
 	return !!path && isAbsolute(path) && resolve(path) === path && !path.includes("\0") && Buffer.byteLength(path) <= max;
 }
 
-export function takeJanet(env: NodeJS.ProcessEnv, cwd: string): JanetClient | undefined {
-	if (!Object.hasOwn(env, "CANT_REPL_LAUNCH")) return undefined;
-	const launch = env.CANT_REPL_LAUNCH;
+export function hasManagedLaunch(env: NodeJS.ProcessEnv): boolean {
+	return Object.hasOwn(env, "CANT_REPL_LAUNCH") || Object.hasOwn(env, "CANT_REPL_GUEST");
+}
+
+export function discardManagedLaunch(env: NodeJS.ProcessEnv) {
 	delete env.CANT_REPL_LAUNCH;
+	delete env.CANT_REPL_GUEST;
+}
+
+export function takeManaged(env: NodeJS.ProcessEnv, cwd: string): ManagedClient | undefined {
+	if (!hasManagedLaunch(env)) return undefined;
+	const launch = Object.hasOwn(env, "CANT_REPL_LAUNCH") && env.CANT_REPL_LAUNCH;
+	// Only pre-pin launches omit this field. Never infer a guest from Ping or tool_info.
+	const guest = Object.hasOwn(env, "CANT_REPL_GUEST") ? env.CANT_REPL_GUEST : "janet";
+	discardManagedLaunch(env);
+	check(guest === "janet" || guest === "psychoscript");
 	const { CANT_WORKER_SESSION_ID: sessionId, CANT_SOCKET: path } = env;
 	check(launch && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(launch));
 	check(env.CANT_WORKER === "1" && env.CANT_WORKER_TURNS === "managed");
 	check(nonblank(sessionId) && sessionId === sessionId.trim() && !sessionId.includes("\0") && Buffer.byteLength(sessionId) <= 512);
 	// Linux sockaddr_un must fit including the terminator; never let Node truncate it.
 	check(canonical(path, 107) && path !== "/" && canonical(cwd, 4096));
-	const key = { sessionId, cwd, language: "janet", workerDriver: "pi" };
+	const key = { sessionId, cwd, language: guest, workerDriver: "pi" };
 	const lifetime = new AbortController();
 	const closed = lifetime.signal;
 	const close = () => lifetime.abort();
@@ -208,18 +225,18 @@ export function takeJanet(env: NodeJS.ProcessEnv, cwd: string): JanetClient | un
 			return result;
 		} catch {
 			close();
-			throw new Error("Managed Janet connection failed or retired.");
+			throw new Error(`Managed ${MANAGED_NAMES[guest]} connection failed or retired.`);
 		} finally {
 			clearTimeout(deadline);
 			signal.removeEventListener("abort", close);
 		}
 	};
 
-	const client: JanetClient = {
-		cwd, closed, close,
+	const client: ManagedClient = {
+		guest, cwd, closed, close,
 		negotiate: signal => run("new", signal, async send => {
 			const before = pong(await send({ type: "ping" }));
-			const info = toolInfo(await send({ type: "tool_info", language: "janet", disabled_namespaces: [] }));
+			const info = toolInfo(await send({ type: "tool_info", language: guest, disabled_namespaces: [] }), guest);
 			const after = pong(await send({ type: "ping" }));
 			check(before.pid === after.pid && before.version === after.version);
 			return info;

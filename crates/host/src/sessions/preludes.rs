@@ -1,4 +1,4 @@
-//! One ordered, durable snapshot per daemon. Readers never wait on validation.
+//! One ordered, durable snapshot for the primary guest. Readers never wait on validation.
 use super::{compute, SessionManager, StateStore, StoreOp};
 use crate::{
     capability::CapabilityCatalog,
@@ -15,7 +15,7 @@ use std::{
 use tokio::{sync::Mutex, time::timeout};
 
 pub(crate) struct Registry {
-    language_name: &'static str,
+    language: Language,
     // None is latched for the lifetime of the registry, not a valid empty set.
     active: Option<RwLock<Vec<MountedPrelude>>>,
     writer: Mutex<()>,
@@ -24,7 +24,7 @@ pub(crate) struct Registry {
 impl Registry {
     pub(super) fn new(store: Option<&StateStore>, language: Language) -> Self {
         let rows = store
-            .filter(|_| !language.standalone_only())
+            .filter(|_| !language.is_psychoscript())
             .map_or_else(|| Ok(Vec::new()), |s| s.load_preludes(language.id));
         let active = if matches!(language.id, "janet" | "monty") {
             // A durable checkpoint may depend on any row, including a private helper.
@@ -47,7 +47,7 @@ impl Registry {
             Some(load_neighbors(rows, language))
         };
         Self {
-            language_name: language.name,
+            language,
             active: active.map(RwLock::new),
             writer: Mutex::default(),
         }
@@ -57,7 +57,7 @@ impl Registry {
         self.active.as_ref().ok_or_else(|| {
             format!(
                 "Stored {} preludes are unavailable. Repair the stored set and restart Cant.",
-                self.language_name
+                self.language.name
             )
         })
     }
@@ -66,7 +66,7 @@ impl Registry {
         self.active().map(|_| ())
     }
 
-    pub(crate) fn matches(&self, rows: &[MountedPrelude]) -> bool {
+    fn matches(&self, rows: &[MountedPrelude]) -> bool {
         self.active
             .as_ref()
             .is_some_and(|active| active.read().unwrap().as_slice() == rows)
@@ -76,8 +76,28 @@ impl Registry {
         Ok(self.active()?.read().unwrap().clone())
     }
 
+    // PsychoScript workspaces have a fixed empty set, independent of the primary
+    // registry's contents or availability, including during admission rechecks.
+    pub(crate) fn snapshot_for(&self, language: Language) -> Result<Vec<MountedPrelude>, String> {
+        if language.is_psychoscript() {
+            return Ok(Vec::new());
+        }
+        if language.id != self.language.id {
+            return Err(format!("No prelude registry for {}.", language.name));
+        }
+        self.snapshot()
+    }
+
+    pub(crate) fn matches_for(&self, language: Language, rows: &[MountedPrelude]) -> bool {
+        if language.is_psychoscript() {
+            rows.is_empty()
+        } else {
+            language.id == self.language.id && self.matches(rows)
+        }
+    }
+
     #[cfg(test)]
-    pub(super) fn register_test_kind(&self, kind: &str) {
+    pub(crate) fn register_test_kind(&self, kind: &str) {
         self.active()
             .unwrap()
             .write()

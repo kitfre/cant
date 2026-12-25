@@ -84,7 +84,7 @@ fn publish(
         .comms
         .try_room_env_set(&ctx.session_id, resolve_channel(ctx, args).as_deref(), opts)
         .map_err(|error| match error {
-            super::env::SetError::Conflict(message) if ctx.sessions.language.id == "janet" => {
+            super::env::SetError::Conflict(message) if ctx.workspace.language.id == "janet" => {
                 CapabilityError::exec("RoomRevisionConflict", message)
             }
             other => CapabilityError::exec("RoomEnvError", other),
@@ -140,7 +140,7 @@ impl Capability for RoomSetFn {
             "room/set-fn",
             name,
             RoomBindingKind::Fn {
-                language: ctx.sessions.language.id.into(),
+                language: ctx.workspace.language.id.into(),
                 source,
                 params,
             },
@@ -179,7 +179,7 @@ impl Capability for RoomGet {
 
         let (_channel_id, outcome) = ctx
             .comms
-            .read_room_env(&ctx.session_id, channel, key, ctx.sessions.language.id)
+            .read_room_env(&ctx.session_id, channel, key, ctx.workspace.language.id)
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
 
         let binding = match outcome {

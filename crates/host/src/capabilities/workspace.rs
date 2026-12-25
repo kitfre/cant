@@ -82,7 +82,7 @@ impl Capability for WorkspaceOp {
 /// Usage is as of the last completed submission in this generation, so the
 /// submission asking does not count itself.
 async fn stats(ctx: &CallContext) -> Result<Value, CapabilityError> {
-    let summary = ctx.workspace.snapshot();
+    let summary = ctx.workspace.live_state();
     let restarts = match ctx.sessions.store() {
         Some(store) => {
             let store = Arc::clone(store);
@@ -99,7 +99,7 @@ async fn stats(ctx: &CallContext) -> Result<Value, CapabilityError> {
     let usage = summary.usage;
     Ok(json!({
         "generation": summary.generation,
-        "evaluations": usage.map_or(0, |u| u.evaluations),
+        "evaluations": usage.map_or(summary.durable_evaluations, |u| u.evaluations),
         "maxEvaluations": usage.map(|u| u.max_evaluations),
         "sourceBytes": usage.map_or(0, |u| u.source_bytes),
         "maxSources": usage.map(|u| u.max_sources),
@@ -114,7 +114,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         (Op::Pin, "pin", "Keep JSON data or literal helper source across runner failures (128 keys, 96 KiB total). Never replayed. Reset, close or daemon shutdown clears pins.", &["key", "value"][..]),
         (Op::Unpin, "unpin", "Remove a workspace pin; return whether it existed.", &["key"][..]),
         (Op::List, "pins", "Return the current workspace's pinned record. No code is executed.", &[][..]),
-        (Op::Stats, "stats", "Report this generation's runner lifetime usage against its caps (as of the last completed submission; caps are null before one completes) and this session's restarts from the retained 500-event window (see `cant status` for monotonic daemon-wide totals).", &[][..]),
+        (Op::Stats, "stats", "Report usage and durability as of the last completed submission. If the runner reports no usage, durable workspaces count completed evals; sourceBytes is 0 and caps are null. Session restarts cover the retained 500-event window (see `cant status` for monotonic daemon-wide totals).", &[][..]),
     ] {
         let properties: Map<_,_> = fields.iter().map(|&k| (k.to_owned(), if k=="key" {json!({"type":"string"})} else {json!({})})).collect();
         catalog.register(Arc::new(WorkspaceOp(op, CapabilityMeta {

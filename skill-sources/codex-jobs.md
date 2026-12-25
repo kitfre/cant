@@ -13,6 +13,9 @@ Start a long command with literal argv. The receipt contains a job ID, not the r
 ```<!--cant:or monty-->```python
 build = jobs.start(["cargo", "test", "--workspace"])
 build.id
+```<!--cant:or psychoscript-->```javascript
+const build = cant().background.start({script: "cargo", args: ["test", "--workspace"]})
+build.id
 ```<!--cant:end-->
 
 Use completion notifications where supported instead of polling. For diagnostics or the final output:
@@ -25,6 +28,15 @@ Use completion notifications where supported instead of polling. For diagnostics
 jobs.list(active_only=True)
 jobs.tail(build.id)
 jobs.output(build.id)
-```<!--cant:end-->
+```<!--cant:or psychoscript-->```javascript
+const active = cant().jobs.list({activeOnly: true})
+const tail = cant().jobs.tail({id: build.id})
+const output = cant().background.output({id: build.id});
+({active, tail, output})
+```
 
-Only if no longer needed, cancel your job with <!--cant:slot cancel janet-->`(jobs/cancel (get build :id))`<!--cant:or monty-->`jobs.cancel(build.id)`<!--cant:end-->.
+The tail is non-destructive; `background.output` advances the read cursor. Check `status`, `exitCode` and `truncated`.
+
+The managed `jobs` MCP tool lists this session’s jobs with `{"op":"list","activeOnly":true}`. For `tail` or `cancel`, include the job `id`. Omit routing fields; the launch supplies the workspace. There is no separate `background` MCP tool in this profile.<!--cant:end-->
+
+Only if no longer needed, cancel your job with <!--cant:slot cancel janet-->`(jobs/cancel (get build :id))`<!--cant:or monty-->`jobs.cancel(build.id)`<!--cant:or psychoscript-->`cant().jobs.cancel({id: build.id})`<!--cant:end-->.

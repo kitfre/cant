@@ -1,6 +1,8 @@
 # Cant workspace pools
 
-Use `workspaces/*` for exclusive checkouts of trusted repositories. A slot shares history and caches; it is **not a sandbox**. Room mounts and `workspace/pin` pins are not leases.
+Default to the mounted source checkout, even for several peers on one change. Check for existing human and peer edits first. Give peers disjoint sets of files and name one owner for integration, builds and tests.
+
+Opt into a pool only for independent work, a disposable experiment or isolation from existing edits. Use `workspaces/*` for exclusive checkouts of trusted repositories. A slot shares history and caches; it is **not a sandbox**. Room mounts and `workspace/pin` pins are not leases.
 
 ## Configure the pool
 
@@ -44,7 +46,7 @@ For both return hooks, `{branch}` and `CANT_POOL_BRANCH` name the actual checked
 
 `timeoutSecs` defaults to 120 (1–600). The lease and review steps below apply to both native and external pools.
 
-## Choose one owner
+## Choose one slot owner
 
 **Bound session (preferred).** Pass the mounted source repo, not a slot path, to `sessions/start` in an authorized room:
 
@@ -55,7 +57,7 @@ For both return hooks, `{branch}` and `CANT_POOL_BRANCH` name the actual checked
 
 For an approved child session, use `"pi"`, the canonical absolute source path, `:channel` with the room ID and `:workspace` with the task. Check that both `sessions/start` and `workspaces/acquire` are enabled.
 
-Stop the session to release its cwd; finishing a turn does not release it. The local operator or authorized room steward uses the last bound session ID (`:id`) for review actions, even after stop. Never start another session directly in the slot or detach writers.
+Stop the bound session to release the slot. An idle session still holds it. The local operator or authorized room steward uses the last bound session ID (`:id`) for review actions, even after stop. Never start another session directly in the slot or detach writers.
 
 **Standalone.** Check `(doc workspaces/acquire)` before requesting a lease. Do not print the grant or save it in a persistent binding. Acquiring a lease does not change cwd. Work in the granted path. Keep `:lease-id` private: **never log, paste or share it or the grant**. In a managed session `:lease-id` is a session-local handle; finish cleanup before the session ends.
 
@@ -65,8 +67,8 @@ Only external operators can set `:ttl-ms` or renew with `(workspaces/renew slot 
 
 - Never rebase a pooled slot off `baseRev`. In Git, make follow-up commits instead of `git commit --amend`. In jj, keep a private linear stack with a clean empty `@` on top.
 - After release, inspect `(workspaces/list)` and review the changes and exact slot version. Clean slots without pending commits (or already merged onto `baseRef`) auto-reclaim to `idle`; edits stay `dirty`. For `ready_to_land`, use `(workspaces/land slot :session-id sid :expected-version version)` — or pass `:target-ref "feat/demo"` to create or fast-forward a local feature branch without touching `baseRef`. For standalone work replace `:session-id sid` with `:lease-id lease`; never pass both.
-- To abandon reviewed work, use `(workspaces/discard slot :session-id sid :expected-version version :confirm true)` with the same owner rules. If the version changes, review again.
-- For a PR instead of local land, push the branch from the slot when authorized, verify the remote tip, then release, review and discard.
+- Discard only with explicit approval to abandon the reviewed work. Use `(workspaces/discard slot :session-id sid :expected-version version :confirm true)` with the same owner rules. If the version changes, review again.
+- For a PR instead of local land, push the branch from the slot when authorized, verify the remote tip, then release and review the slot before any approved discard.
 
 ## Recover a slot
 

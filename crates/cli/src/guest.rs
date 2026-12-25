@@ -1,7 +1,10 @@
 //! Guest selection and CLI guardrails.
 use cant_host::config::{CantConfig, GuestId};
 use cant_host::language::GuestLanguage;
+use cant_host::runner_process::RunnerExecutable;
 use cant_host::store::StateStore;
+use cant_lang_janet::JanetLanguage;
+use cant_lang_psychoscript::PsychoScriptLanguage;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -82,58 +85,56 @@ impl LaunchPlan {
     }
 }
 
+pub(super) enum Prepared {
+    Single(Arc<dyn GuestLanguage>),
+    Mixed {
+        janet: Arc<JanetLanguage>,
+        js: Arc<PsychoScriptLanguage>,
+    },
+}
+
 /// Used both inside the bind-first factory and before sending a stop request.
-pub(super) fn prepare(
-    cfg: &CantConfig,
-    socket: &Path,
-) -> Result<(GuestId, Arc<dyn GuestLanguage>), String> {
+pub(super) fn prepare(cfg: &CantConfig, socket: &Path) -> Result<Prepared, String> {
     let id = preflight(cfg, socket)?;
+    if id == GuestId::Monty && monty_override() {
+        return Ok(Prepared::Single(Arc::new(
+            cant_lang_monty::MontyLanguage::default(),
+        )));
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate Cant executable: {e}"))?;
     match id {
         GuestId::Monty => {
-            if monty_override() {
-                Ok((id, Arc::new(cant_lang_monty::MontyLanguage::default())))
-            } else {
-                let exe = std::env::current_exe()
-                    .map_err(|e| format!("Cannot locate Cant executable: {e}"))?;
-                let runner = cant_host::runner_process::RunnerExecutable::pin_sibling_monty(
-                    &exe,
-                    option_env!("CANT_BUILD_MONTY_SHA256"),
-                )?;
-                Ok((
-                    id,
-                    Arc::new(cant_lang_monty::MontyLanguage::with_runner(runner)),
-                ))
-            }
-        }
-        GuestId::PsychoScript => {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("Cannot locate Cant executable: {e}"))?;
             let runner =
-                cant_host::runner_process::RunnerExecutable::pin_sibling_psychoscript(&exe)?;
-            Ok((
-                id,
-                Arc::new(cant_lang_psychoscript::PsychoScriptLanguage::with_runner(
-                    runner,
-                )),
-            ))
+                RunnerExecutable::pin_sibling_monty(&exe, option_env!("CANT_BUILD_MONTY_SHA256"))?;
+            Ok(Prepared::Single(Arc::new(
+                cant_lang_monty::MontyLanguage::with_runner(runner),
+            )))
         }
-        GuestId::Janet => {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("Cannot locate Cant executable: {e}"))?;
-            let runner = pinned_runner(&exe, option_env!("CANT_BUILD_JANET_SHA256"))?;
-            Ok((
-                id,
-                Arc::new(cant_lang_janet::JanetLanguage::with_runner(runner)),
-            ))
-        }
+        GuestId::PsychoScript => Ok(Prepared::Single(psychoscript(&exe)?)),
+        GuestId::Janet => janet(
+            &exe,
+            option_env!("CANT_BUILD_JANET_SHA256"),
+            cfg.mixed_guests,
+        ),
     }
 }
 
-fn pinned_runner(
-    exe: &Path,
-    pin: Option<&str>,
-) -> Result<cant_host::runner_process::RunnerExecutable, String> {
-    cant_host::runner_process::RunnerExecutable::pin_sibling_janet(exe, pin)
+fn janet(exe: &Path, pin: Option<&str>, mixed: bool) -> Result<Prepared, String> {
+    let runner = RunnerExecutable::pin_sibling_janet(exe, pin)?;
+    let janet = Arc::new(JanetLanguage::with_runner(runner));
+    if mixed {
+        Ok(Prepared::Mixed {
+            janet,
+            js: psychoscript(exe)?,
+        })
+    } else {
+        Ok(Prepared::Single(janet))
+    }
+}
+
+fn psychoscript(exe: &Path) -> Result<Arc<PsychoScriptLanguage>, String> {
+    let runner = RunnerExecutable::pin_sibling_psychoscript(exe)?;
+    Ok(Arc::new(PsychoScriptLanguage::with_runner(runner)))
 }
 
 /// Reject inherited managed selectors before discovery can spawn a daemon.
@@ -298,6 +299,8 @@ mod tests {
         assert!(janet.checkpoints());
         assert!(pi(janet).is_err());
         assert!(preflight(&cfg, &socket).is_err());
+        cfg.mixed_guests = true;
+        assert!(matches!(prepare(&cfg, &socket), Err(e) if e.contains("persistent storage")));
     }
 
     #[test]
@@ -376,6 +379,29 @@ mod tests {
     }
 
     #[test]
+    fn mixed_startup_requires_both_siblings_only_on_opt_in() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("cant");
+        let fixture = |name| {
+            let path = root.path().join(name);
+            fs::write(&path, b"fixture").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        fixture("cant-janet-runner");
+        assert!(matches!(janet(&exe, None, false), Ok(Prepared::Single(_))));
+        assert!(
+            matches!(janet(&exe, None, true), Err(e) if e.contains("cant-psychoscript-runner"))
+        );
+        fixture("cant-psychoscript-runner");
+        let Prepared::Mixed { janet, js } = janet(&exe, None, true).unwrap() else {
+            panic!("expected mixed guests");
+        };
+        assert_eq!(janet.identity().id, "janet");
+        assert_eq!(js.identity().id, "psychoscript");
+    }
+
+    #[test]
     fn janet_pin_supports_baked_digest_and_runtime_sibling_pin() {
         use sha2::{Digest, Sha256};
         use std::{fs, os::unix::fs::PermissionsExt};
@@ -383,7 +409,7 @@ mod tests {
         let exe = dir.path().join("cant");
         let runner = dir.path().join("cant-janet-runner");
         let digest = format!("{:x}", Sha256::digest(b"fixture"));
-        let pin = |raw: Option<&str>| pinned_runner(&exe, raw);
+        let pin = |raw: Option<&str>| janet(&exe, raw, false);
 
         // Missing sibling runner fails for both baked-pin and runtime-pin paths.
         assert!(pin(Some(&digest)).is_err());

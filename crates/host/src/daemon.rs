@@ -618,6 +618,25 @@ pub(crate) async fn handle_client(
                 languages: vec![manager.language().identity().id.into()],
                 drivers: manager.jobs().drivers.ids(),
             },
+            DaemonRequest::CheckManagedLaunchV1 {
+                driver,
+                session_id,
+                cwd,
+                launch,
+            } => {
+                if matches!(driver.as_str(), "agy" | "codex")
+                    && manager
+                        .sessions()
+                        .managed_launch_language(&session_id, &cwd, &driver, &launch)
+                        .is_ok_and(|language| language.is_psychoscript())
+                {
+                    DaemonResponse::Ok
+                } else {
+                    DaemonResponse::Error {
+                        message: "Stale managed REPL launch".into(),
+                    }
+                }
+            }
             DaemonRequest::CheckAgyLaunchV1 {
                 session_id,
                 cwd,
@@ -660,16 +679,12 @@ pub(crate) async fn handle_client(
                         message: "Conflicting REPL selectors.".into(),
                     };
                 }
-                // A stale client can still name a restored session. Reject it
-                // before emitting or persisting activity for that session.
-                if let Err(message) = manager.require_language(&key.language) {
-                    break 'repl DaemonResponse::Error { message };
-                }
+
                 repl_response = Arc::new(std::sync::OnceLock::new());
                 let is_eval = matches!(request, cant_protocol::daemon::ReplRequest::Eval { .. });
-                let language = manager.language().identity();
-                let run = manager.run_target(key, request, target, |admission, request| {
-                    let (tool_name, summary, code, lang) = describe_repl_request(request, language);
+                let run = manager.run_target(key, request, target, |admission, call| {
+                    let (tool_name, summary, code, lang) =
+                        describe_repl_request(call.request, call.language);
                     manager.sessions().begin_managed_repl(
                         admission,
                         format!("repl-{}", uuid::Uuid::new_v4().simple()),
@@ -688,7 +703,7 @@ pub(crate) async fn handle_client(
                         if let Some(receipt) = receipt {
                             let output =
                                 truncate_repl_event_output(&reply.text, ACTIVITY_OUTPUT_BYTES);
-                            let display = activity_display(language, is_eval, &reply);
+                            let display = activity_display(receipt.pin_language, is_eval, &reply);
                             // A stale receipt loses the managed completion and preview,
                             // not the original caller's response.
                             manager
@@ -1033,6 +1048,31 @@ pub(crate) async fn handle_client(
                 Err(message) => DaemonResponse::Error { message },
             },
             // Trusted local control socket only. Never expose as a REPL/MCP capability.
+            DaemonRequest::ChannelBouncePreview { channel_id } => {
+                match manager.sessions().bounce_preview(&channel_id) {
+                    Ok((revision, agents)) => DaemonResponse::ChannelBouncePlan {
+                        channel_id,
+                        revision,
+                        agents,
+                    },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::ChannelBounce {
+                channel_id,
+                revision,
+                documents,
+            } => match crate::sessions::skills::WorkbenchSkills::try_from(documents) {
+                Ok(skills) => match manager
+                    .sessions()
+                    .bounce(&channel_id, &revision, skills)
+                    .await
+                {
+                    Ok(agents) => DaemonResponse::ChannelBounced { channel_id, agents },
+                    Err(message) => DaemonResponse::Error { message },
+                },
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::ChannelSetWorkbenchSkills {
                 channel_id,
                 documents,
@@ -1586,6 +1626,15 @@ pub(crate) async fn handle_client(
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
+            // Local administration only; these are not registered agent capabilities.
+            DaemonRequest::BackendSettings { channel_id } => {
+                backend_settings(&manager, channel_id, None).await
+            }
+            DaemonRequest::SetBackend {
+                channel_id,
+                revision,
+                change,
+            } => backend_settings(&manager, channel_id, Some((revision, change))).await,
             DaemonRequest::SetGuestLanguage {
                 session_id,
                 language,
@@ -2103,7 +2152,7 @@ impl<'a> AdapterConnection<'a> {
         frame: &[u8],
         outbound: mpsc::Sender<DaemonResponse>,
     ) -> Option<(Self, DaemonResponse)> {
-        if manager.language().identity().standalone_only() || !frame.ends_with(b"\n") {
+        if manager.language().identity().is_psychoscript() || !frame.ends_with(b"\n") {
             return None;
         }
         let (session, rejected_capabilities, revision) = match request {
@@ -2688,7 +2737,9 @@ const STRIPPED_DAEMON_ENV_KEYS: &[&str] = &[
     "CANT_WORKER_SESSION_ID",
     "CANT_ROOM_CHANNEL",
     "CANT_AGY_CWD",
+    "CANT_MCP_CWD",
     "CANT_REPL_LAUNCH",
+    "CANT_REPL_GUEST",
 ];
 
 const STRIPPED_DAEMON_ENV_PREFIXES: &[&str] = &["BEAVER_", "CARGO_PKG_", "CARGO_BIN_EXE_"];
@@ -2887,6 +2938,31 @@ fn preflight_guest_switch(
     }
 }
 
+async fn backend_settings(
+    manager: &ReplManager,
+    channel_id: Option<String>,
+    update: Option<(String, cant_protocol::daemon::BackendChange)>,
+) -> DaemonResponse {
+    // Reads and writes both serialize with session admission and store commits.
+    let sessions = manager.sessions().clone();
+    match tokio::task::spawn_blocking(move || {
+        sessions.backend_settings(
+            channel_id.as_deref(),
+            update
+                .as_ref()
+                .map(|(revision, change)| (revision.as_str(), *change)),
+        )
+    })
+    .await
+    {
+        Ok(Ok(settings)) => DaemonResponse::BackendSettings { settings },
+        Ok(Err(message)) => DaemonResponse::Error { message },
+        Err(e) => DaemonResponse::Error {
+            message: format!("Backend request interrupted: {e}"),
+        },
+    }
+}
+
 async fn set_guest_language(
     manager: &Arc<ReplManager>,
     session_id: Option<String>,
@@ -2918,6 +2994,9 @@ async fn set_guest_language_with(
     resolve_exe: impl FnOnce() -> Result<PathBuf, String>,
     monty_runner_env: Option<std::ffi::OsString>,
 ) -> Result<DaemonResponse, String> {
+    if manager.mixed_guests() {
+        return Err("Cannot switch the daemon primary in mixed mode; choose a room or default backend instead.".into());
+    }
     let target: GuestId = language.parse().map_err(str::to_owned)?;
     check_language_override(target, lang_override.as_deref())?;
 
@@ -4686,6 +4765,8 @@ pub(crate) mod tests {
             "VIRTUAL_ENV",
             "CANT_WORKER",
             "CANT_AGY_CWD",
+            "CANT_MCP_CWD",
+            "CANT_REPL_GUEST",
             "CANT_WORKER_SESSION_ID",
         ] {
             assert!(
@@ -4973,6 +5054,7 @@ pub(crate) mod tests {
         {
             let (store, _) = StateStore::open(&cfg).unwrap();
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                repl_guest: Some(language.identity().id.parse().unwrap()),
                 summary: SessionSummary {
                     id: "sess_dead".into(),
                     channel_id: None,

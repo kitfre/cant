@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import type { ReplRequest } from "./client.ts";
-import { takeJanet } from "./janet-client.ts";
+import { takeManaged, type ManagedGuest } from "./managed-client.ts";
 
 const launch = "12345678-1234-4123-a456-123456789abc";
 const sessionId = "sess_demo";
@@ -38,7 +38,7 @@ function environment(path: string): NodeJS.ProcessEnv {
 const line = (value: unknown) => `${JSON.stringify(value)}\n`;
 
 // The fake peer never sends anything implicitly: tests control each barrier.
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, guest?: ManagedGuest) {
 	const dir = mkdtempSync(join(tmpdir(), "cj-"));
 	const path = join(dir, "peer");
 	const sockets = new Set<Socket>();
@@ -64,7 +64,10 @@ async function fixture(t: TestContext) {
 	server.listen(path);
 	await once(server, "listening");
 	const env = environment(path);
-	const client = takeJanet(env, cwd)!;
+	if (guest) env.CANT_REPL_GUEST = guest;
+	const client = takeManaged(env, cwd)!;
+	assert.equal(client.guest, guest ?? "janet");
+	assert(!Object.hasOwn(env, "CANT_REPL_GUEST"));
 	t.after(async () => {
 		client.close();
 		for (const socket of sockets) socket.destroy();
@@ -73,7 +76,7 @@ async function fixture(t: TestContext) {
 		rmSync(dir, { recursive: true, force: true });
 	});
 	assert(!Object.hasOwn(env, "CANT_REPL_LAUNCH"));
-	Object.assign(env, { CANT_SOCKET: "/wrong", CANT_WORKER_SESSION_ID: "wrong", CANT_REPL_LAUNCH: "wrong" });
+	Object.assign(env, { CANT_REPL_GUEST: "wrong", CANT_SOCKET: "/wrong", CANT_WORKER_SESSION_ID: "wrong", CANT_REPL_LAUNCH: "wrong" });
 	async function next(type: string) {
 		const { socket, message }: { socket: Socket; message: Record<string, unknown> } = (await frames.next()).value;
 		assert.equal(message.type, type);
@@ -86,8 +89,10 @@ async function fixture(t: TestContext) {
 		first.socket.write(line(pong));
 		const tool = await next("tool_info");
 		assert.equal(tool.socket, first.socket);
-		assert.deepEqual(tool.message, { type: "tool_info", language: "janet", disabled_namespaces: [] });
-		tool.socket.write(line(info));
+		assert.deepEqual(tool.message, { type: "tool_info", language: guest ?? "janet", disabled_namespaces: [] });
+		const metadata = structuredClone(info);
+		metadata.input_schema.properties.language.enum = [guest ?? "janet"];
+		tool.socket.write(line(metadata));
 		const last = await next("ping");
 		assert.equal(last.socket, first.socket);
 		last.socket.write(line(pong));
@@ -112,18 +117,21 @@ async function fixture(t: TestContext) {
 }
 
 test("only absence selects legacy; malformed stamps are consumed synchronously", () => {
-	assert.equal(takeJanet({ CANT_WORKER: "1" }, cwd), undefined);
+	assert.equal(takeManaged({ CANT_WORKER: "1" }, cwd), undefined);
+	assert.throws(() => takeManaged({ CANT_REPL_GUEST: "psychoscript" }, cwd), /Invalid managed/);
 	for (const invalid of [
+		{ CANT_REPL_GUEST: "" }, { CANT_REPL_GUEST: "monty" }, { CANT_REPL_GUEST: "js" }, { CANT_REPL_GUEST: "janet " },
 		{ CANT_REPL_LAUNCH: "" }, { CANT_REPL_LAUNCH: "bad" }, { CANT_REPL_LAUNCH: launch.replace("4123", "1123") },
 		{ CANT_WORKER_SESSION_ID: " " }, { CANT_WORKER_SESSION_ID: " visitor" }, { CANT_WORKER_TURNS: "" },
 		{ CANT_WORKER: "0" }, { CANT_SOCKET: "" }, { CANT_SOCKET: "peer" }, { CANT_SOCKET: "/a/../b" },
 		{ CANT_SOCKET: "/" + "x".repeat(107) }, { CANT_SOCKET: "/a\0b" },
 	]) {
 		const env = { ...environment("/demo.sock"), ...invalid };
-		assert.throws(() => takeJanet(env, cwd), /Invalid managed Janet/);
+		assert.throws(() => takeManaged(env, cwd), /Invalid managed/);
+		assert(!Object.hasOwn(env, "CANT_REPL_GUEST"));
 		assert(!Object.hasOwn(env, "CANT_REPL_LAUNCH"));
 	}
-	assert.throws(() => takeJanet(environment("/demo.sock"), "relative"));
+	assert.throws(() => takeManaged(environment("/demo.sock"), "relative"));
 });
 
 test("bounded startup, private metadata, all operations stamped, split UTF-8 and absent optionals", async t => {
@@ -157,6 +165,39 @@ test("bounded startup, private metadata, all operations stamped, split UTF-8 and
 	client.close();
 	assert(client.closed.aborted);
 	assert.deepEqual(seen, ["ping", "tool_info", "ping", "attach_managed_v1", ...requests.map(() => "repl_managed_v1")]);
+});
+
+test("PsychoScript uses primary ping, static guest metadata, and a pinned key after attach", async t => {
+	const { client, attach, next } = await fixture(t, "psychoscript");
+	const { socket, ack, done } = await attach();
+	socket.write(line(ack));
+	await done;
+	const request = { op: "eval", code: "cant().files.read({path: 'README.md'}).text" } as const;
+	const pending = client.repl(request, signal);
+	const call = await next("repl_managed_v1");
+	assert.deepEqual(call.message, {
+		type: "repl_managed_v1", launch, key: { sessionId, cwd, language: "psychoscript", workerDriver: "pi" }, request,
+	});
+	call.socket.write(line(response));
+	await pending;
+});
+
+test("a guest mismatch or ambiguous schema retires the launch before attachment", async t => {
+	for (const guest of ["janet", "psychoscript"] as const) {
+		const other = guest === "janet" ? "psychoscript" : "janet";
+		for (const advertised of [[other], [guest, other], [guest, guest]]) {
+			const { client, next, seen } = await fixture(t, guest);
+			const failed = assert.rejects(client.negotiate(signal));
+			(await next("ping")).socket.write(line(pong));
+			const wrong = structuredClone(info);
+			wrong.input_schema.properties.language.enum = advertised;
+			(await next("tool_info")).socket.write(line(wrong));
+			await failed;
+			assert(client.closed.aborted);
+			await assert.rejects(client.attach(signal));
+			assert.deepEqual(seen, ["ping", "tool_info"]);
+		}
+	}
 });
 
 test("bad guest, unsafe driver, wrong schema or changed daemon cannot negotiate or retry", async t => {

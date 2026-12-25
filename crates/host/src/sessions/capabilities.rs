@@ -264,7 +264,7 @@ impl Capability for SkillsList {
     async fn call(&self, ctx: &CallContext, _args: Value) -> Result<Value, CapabilityError> {
         let skills = ctx
             .sessions
-            .session_enabled_skills(&ctx.session_id, &ctx.cwd)
+            .session_enabled_skills(&ctx.session_id, &ctx.cwd, ctx.workspace.language)
             .map_err(|e| CapabilityError::exec("SkillError", e))?;
         Ok(Value::Array(
             skills
@@ -294,7 +294,7 @@ impl Capability for SkillsRead {
         let name = req_str(&args, "name", "skills/read")?;
         let skill = ctx
             .sessions
-            .read_session_skill(&ctx.session_id, &ctx.cwd, name)
+            .read_session_skill(&ctx.session_id, &ctx.cwd, name, ctx.workspace.language)
             .map_err(|e| CapabilityError::exec("SkillError", e))?;
         Ok(json!({
             "name": skill.name,
@@ -590,7 +590,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_sessions_prompt".into(),
             api_path: vec!["sessions".into(), "prompt".into()],
-            description: "Send a prompt to an interactive session (e.g. steering a headless child worker).".into(),
+            description: "Send a prompt to a managed session.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,

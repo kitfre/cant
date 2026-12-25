@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The one guest selected at daemon startup, independent of the worker driver.
+/// A guest identity, independent of the worker driver.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GuestId {
@@ -74,6 +74,9 @@ pub struct CantConfig {
     /// Default to Janet when the setting is absent.
     #[serde(default)]
     pub language: GuestId,
+    /// Also pin PsychoScript for room REPLs and managed sessions on a Janet host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mixed_guests: bool,
     #[serde(skip)]
     pub language_parse_error: bool,
     #[serde(skip)]
@@ -969,17 +972,20 @@ impl CantConfig {
         let Some(fields) = value.as_object_mut() else {
             return Self::invalid();
         };
-        // Recheck the original bytes: Value alone would collapse duplicate language keys.
+        // Recheck the original bytes: Value alone would collapse duplicate guest selectors.
         #[derive(Deserialize)]
         struct Selector {
             #[serde(default, rename = "language")]
             _language: GuestId,
+            #[serde(default, rename = "mixedGuests")]
+            _mixed_guests: bool,
         }
         let language_bad = serde_json::from_str::<Selector>(text).is_err();
         let language_steel = language_bad
             && fields.get("language").and_then(serde_json::Value::as_str) == Some("steel");
         if language_bad {
             fields.remove("language");
+            fields.remove("mixedGuests");
         }
         let pool_bad = fields
             .get("pool")
@@ -1082,9 +1088,12 @@ impl CantConfig {
         }
         if self.language_parse_error {
             return Err(format!(
-                "Cant config is unreadable or invalid; for 'language' {}.",
+                "Cant config is unreadable or invalid; for 'language' {}, 'mixedGuests' must be a boolean.",
                 GuestId::EXPECTED
             ));
+        }
+        if self.mixed_guests && self.language != GuestId::Janet {
+            return Err("'mixedGuests' requires a Janet primary (language: janet).".into());
         }
         if self.language.requires_checkpoints() {
             self.require_full_config(self.language)?;
@@ -1290,8 +1299,15 @@ impl CantConfig {
                         target_path.display()
                     ));
                 };
-                let existing = Self::from_json_str(&text).validated_language().ok();
-                (map, existing)
+                // A single-host daemon may still be running after a manual config
+                // edit. Its legacy switch cannot preflight a second runner.
+                let existing = Self::from_json_str(&text);
+                if existing.mixed_guests
+                    || (existing.language_parse_error && map.contains_key("mixedGuests"))
+                {
+                    return Err("Cannot switch the primary with 'mixedGuests' enabled or invalid; check the config and restart Cant.".into());
+                }
+                (map, existing.validated_language().ok())
             }
         };
 
@@ -1375,6 +1391,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_guests_are_explicit_and_require_a_janet_primary() {
+        assert!(!CantConfig::default().mixed_guests);
+        let mixed = CantConfig::from_json_str(r#"{"mixedGuests":true}"#);
+        assert!(mixed.mixed_guests);
+        assert_eq!(mixed.validated_language().unwrap(), GuestId::Janet);
+        assert_eq!(serde_json::to_value(mixed).unwrap()["mixedGuests"], true);
+        for language in ["monty", "psychoscript"] {
+            let mut config = serde_json::json!({"language": language, "mixedGuests": false});
+            let parse = |v: &serde_json::Value| {
+                CantConfig::from_json_str(&v.to_string()).validated_language()
+            };
+            assert_eq!(parse(&config).unwrap().as_str(), language);
+            config["mixedGuests"] = true.into();
+            assert!(parse(&config).unwrap_err().contains("mixedGuests"));
+        }
+    }
+
+    #[test]
     fn guest_selection_is_strict_and_survives_config_edits() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
@@ -1393,6 +1427,9 @@ mod tests {
             r#"{"language":{"monty":null}}"#,
             r#"{"language":"monty","language":"janet"}"#,
             r#"{"language":"janet","langu\u0061ge":"monty"}"#,
+            r#"{"mixedGuests":"true"}"#,
+            r#"{"mixedGuests":null}"#,
+            r#"{"mixedGuests":true,"mixedGuests":false}"#,
             r#"{"language":"Janet"}"#,
             r#"{"language":" janet"}"#,
             r#"{"language":"janet","pool":{"sccache":"bad"}}"#,
@@ -1845,6 +1882,16 @@ mod tests {
         // Non-object JSON is rejected.
         std::fs::write(&path, "[1, 2, 3]").unwrap();
         assert!(CantConfig::prepare_language_update(&path, GuestId::Monty).is_err());
+
+        // Never let a legacy switch activate mixed mode or collapse duplicate selectors.
+        for mixed in [
+            r#"{"mixedGuests":true}"#,
+            r#"{"mixedGuests":true,"mixedGuests":false}"#,
+        ] {
+            std::fs::write(&path, mixed).unwrap();
+            assert!(CantConfig::prepare_language_update(&path, GuestId::Janet).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), mixed);
+        }
 
         // Broken pool section fails validation when switching to Janet.
         let bad_pool = r#"{"language":"monty","pool":{"sccache":"bad"}}"#;

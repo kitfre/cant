@@ -141,11 +141,10 @@ read -r frame
     }
 
     fn manager() -> (ReplManager, WorkspaceKey) {
-        let mut manager = ReplManager::for_test();
+        let mut manager = ReplManager::for_test_monty();
         manager.language = Arc::new(Scripted {
             submission_ids: true,
         });
-        Arc::get_mut(&mut manager.sessions).unwrap().language = TEST_MONTY;
         let key = serde_json::from_value(
             json!({"sessionId":"demo", "cwd":"/workspace/demo", "language":"monty"}),
         )
@@ -234,7 +233,7 @@ read -r frame
         assert_eq!(reply.submission_id, Some(1));
         assert!(reply.raw_value.unwrap().get("display").is_none());
 
-        let mut ws = ReplWorkspace::new(key, &manager);
+        let mut ws = ReplWorkspace::new(key, &manager, manager.language.clone());
         let (plan, contracts) = ws.snapshot_catalog(&Default::default()).ok().unwrap();
         let execution = RunnerExecution {
             program: Program {
@@ -339,7 +338,7 @@ read -r frame
     #[test]
     fn drop_on_any_clipping_or_redaction_even_outside_the_value() {
         let (manager, key) = manager();
-        let mut ws = ReplWorkspace::new(key, &manager);
+        let mut ws = ReplWorkspace::new(key, &manager, manager.language.clone());
         let mut render = |mut raw: Value, console: String| {
             let display = take(TEST_MONTY, Some(1), &mut raw).unwrap();
             let mut reply = ws.format_ok_reply(

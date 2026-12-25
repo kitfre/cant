@@ -276,7 +276,7 @@ impl RunnerExecutor {
             let id = &child.identity;
             let id_ok = id.id == expected_language.id
                 || (expected_language.id == "monty" && id.id == "monty-repl");
-            let mounts_ok = if expected_language.standalone_only() {
+            let mounts_ok = if expected_language.is_psychoscript() {
                 mounts.pairs.is_empty()
             } else {
                 id.mounted_preludes

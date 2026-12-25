@@ -304,6 +304,60 @@ struct DeferredState {
     _cancel: CancelOnDrop,
 }
 
+/// The session supervisor must not keep the manager or its own workspaces alive.
+#[derive(Default)]
+pub(crate) struct ManagedWorkspaces(std::sync::Weak<Slots>);
+
+impl ManagedWorkspaces {
+    /// Revoking a process launch also retires its REPL epoch. A deferred save
+    /// still owns an open flight, and live-only bindings cannot survive retirement.
+    /// Fence new admissions before releasing the workspace (or empty slot map).
+    pub(crate) async fn retire_when_saved(
+        &self,
+        sid: &str,
+        launch: &tokio_util::sync::CancellationToken,
+        retire: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let slots = self.0.upgrade().ok_or("REPL manager unavailable")?;
+        let mut ws = {
+            let map = slots.lock().await;
+            let mut owned = map.values().filter(|slot| {
+                slot.watch.as_ref().is_some_and(|w| {
+                    w.scope.scope().owner.as_deref() == Some(sid) && !w.scope.is_revoked()
+                })
+            });
+            let Some(slot) = owned.next() else {
+                return retire();
+            };
+            if owned.next().is_some() {
+                return Err("Multiple active REPL workspaces; cannot safely restart".into());
+            }
+            slot.workspace
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| "REPL busy; review again")?
+        };
+        // A reset during preflight could have installed a new workspace for
+        // the same SID. Do not force a save on behalf of the wrong launch.
+        if launch.is_cancelled() {
+            return Err(STALE.into());
+        }
+        // No slot-map or session lock spans checkpoint I/O. The bounce ticket
+        // itself protects this flush from a concurrent graceful daemon drain.
+        if ws.durable.as_ref().is_some_and(Durable::is_deferred) && !ws.flush_deferred().await {
+            return Err("Unable to save REPL checkpoint".into());
+        }
+        let durable = ws.durable.as_ref().ok_or(STALE)?;
+        if durable.lost() || durable.is_live_only() {
+            return Err("REPL state cannot be restored; leaving agent running".into());
+        }
+        if durable.scope.is_revoked() {
+            return Err(STALE.into());
+        }
+        retire()
+    }
+}
+
 pub(super) struct Durable {
     pub scope: ScopeGuard,
     phase: Phase,
@@ -352,6 +406,17 @@ impl Durable {
             Phase::Idle { live_only, .. } => live_only.is_some(),
             Phase::Deferred(state) => state.live_only.is_some(),
             Phase::Cold(_) | Phase::Reaped { .. } | Phase::Lost => false,
+        }
+    }
+    // Only eval allocates a submission ID. Both successful and guest-error
+    // completions advance this frontier; restore resumes at its submission ID.
+    pub fn completed_evaluations(&self) -> u64 {
+        match &self.phase {
+            Phase::Idle { frontier, .. }
+            | Phase::Reaped { frontier, .. }
+            | Phase::Cold(Some((frontier, _))) => frontier.submission,
+            Phase::Deferred(state) => state.frontier.submission,
+            Phase::Cold(None) | Phase::Lost => 0,
         }
     }
     pub fn durability_label(&self) -> &'static str {
@@ -418,12 +483,13 @@ impl Durable {
 pub(super) struct Selection {
     pub scope: ScopeGuard,
     pub original: Option<Arc<Mutex<ReplWorkspace>>>,
-    observation: JanetObservation,
+    pub(super) observation: JanetObservation,
 }
 
 impl ReplManager {
     pub(super) async fn select_janet(
         &self,
+        language: Language,
         key: &mut WorkspaceKey,
         alias: Option<&str>,
         writer: &crate::pool::runtime::Writer,
@@ -437,12 +503,9 @@ impl ReplManager {
             ReplTarget::Managed(launch) => (JanetObservation::Managed(launch.clone()), None, None),
             ReplTarget::Attached(id) => {
                 let slots = self.workspaces.lock().await;
-                let mut matches = slots.iter().filter(|(k, s)| {
-                    s.visible()
-                        && k.sid == key.session_id
-                        && k.cwd == key.cwd
-                        && s.meta.workspace_id == id
-                });
+                let mut matches = slots
+                    .iter()
+                    .filter(|(k, s)| s.visible() && k.matches(key) && s.meta.workspace_id == id);
                 let (_, slot) = matches.next().ok_or(STALE)?;
                 let watch = slot.watch.as_ref().ok_or(STALE)?;
                 if matches.next().is_some() || watch.scope.is_revoked() {
@@ -458,7 +521,7 @@ impl ReplManager {
         let scope = self
             .sessions
             .checkpoint_scope(
-                self.language.identity().id,
+                language.id,
                 &key.session_id,
                 &key.cwd,
                 alias,
@@ -493,10 +556,32 @@ impl ReplManager {
     /// private persistent store.
     #[doc(hidden)]
     pub fn with_durable_checkpoints(mut self) -> Result<Self, String> {
-        let id = self.language.identity();
-        let command = self.language.runner_command()?;
-        if !matches!(self.language.durability(), DurabilitySupport::Supported(_))
-            || !self.language.live_namespaces()
+        self.validate_durable_guest(self.language())?;
+        if let Some(guest) = &self.additional_guest {
+            self.validate_durable_guest(guest.as_ref())?;
+        }
+        self.store.enable_checkpoints().map_err(|e| e.to_string())?;
+        if self.mixed_guests() {
+            if !self.store.is_persistent() {
+                return Err("Mixed guests require a persistent checkpoint store".into());
+            }
+            self.comms
+                .enable_mixed_backends(self.store.backend_policy()?);
+        }
+        if !self.language.identity().is_psychoscript() {
+            self.comms.enable_repl_routes();
+            self.sessions
+                .enable_durable_launches(ManagedWorkspaces(Arc::downgrade(&self.workspaces)));
+        }
+        self.checkpoints = true;
+        Ok(self)
+    }
+
+    fn validate_durable_guest(&self, language: &dyn GuestLanguage) -> Result<(), String> {
+        let id = language.identity();
+        let command = language.runner_command()?;
+        if !matches!(language.durability(), DurabilitySupport::Supported(_))
+            || !language.live_namespaces()
             || !command.args.is_empty()
             || !command.executable.is_direct()
             || !self.workspaces.try_lock().is_ok_and(|m| m.is_empty())
@@ -506,15 +591,8 @@ impl ReplManager {
                 id.name
             ));
         }
-        let rows = self.sessions.preludes.snapshot()?;
-        GenerationContracts::check_builtins(&self.catalog, self.language.as_ref(), &rows)?;
-        self.store.enable_checkpoints().map_err(|e| e.to_string())?;
-        if !id.standalone_only() {
-            self.comms.enable_repl_routes();
-            self.sessions.enable_durable_launches();
-        }
-        self.checkpoints = true;
-        Ok(self)
+        let rows = self.sessions.preludes.snapshot_for(id)?;
+        GenerationContracts::check_builtins(&self.catalog, language, &rows)
     }
 
     /// Override resolved REPL durability budgets (for integration tests).
@@ -536,7 +614,7 @@ impl ReplManager {
         }
         let mut set = tokio::task::JoinSet::new();
         for ws in list {
-            set.spawn(async move { ws.lock().await.flush_deferred_for_shutdown().await });
+            set.spawn(async move { ws.lock().await.flush_deferred().await });
         }
         let mut flushed = 0usize;
         let _ = tokio::time::timeout(budget, async {
@@ -613,13 +691,7 @@ impl ReplManager {
         &self,
         key: &WorkspaceKey,
     ) -> Option<WorkspaceCheckpointStats> {
-        let ws = {
-            let guard = self.workspaces.lock().await;
-            guard
-                .iter()
-                .find(|(k, _)| k.sid == key.session_id && k.cwd == key.cwd)
-                .map(|(_, v)| Arc::clone(&v.workspace))
-        }?;
+        let ws = self.workspace_mutex_for_test(key).await?;
         let guard = ws.lock().await;
         let d = guard.durable.as_ref()?;
         Some(WorkspaceCheckpointStats {
@@ -637,14 +709,7 @@ impl ReplManager {
     /// deferred checkpoints (for crash-safety tests).
     #[doc(hidden)]
     pub async fn kill_workspace_runner_for_test(&self, key: &WorkspaceKey) -> bool {
-        let ws = {
-            let guard = self.workspaces.lock().await;
-            guard
-                .iter()
-                .find(|(k, _)| k.sid == key.session_id && k.cwd == key.cwd)
-                .map(|(_, v)| Arc::clone(&v.workspace))
-        };
-        let Some(ws) = ws else {
+        let Some(ws) = self.workspace_mutex_for_test(key).await else {
             return false;
         };
         let mut guard = ws.lock().await;
@@ -754,7 +819,7 @@ impl ReplWorkspace {
                 self.session_id.clone(),
                 &self.cwd,
                 self.workspace_id.clone(),
-                self.language.identity().id,
+                self.language.identity(),
             )
         });
         self.outputs = Default::default();
@@ -1054,7 +1119,7 @@ impl ReplWorkspace {
         self.flush_deferred_inner().await
     }
 
-    pub(super) async fn flush_deferred_for_shutdown(&mut self) -> bool {
+    async fn flush_deferred(&mut self) -> bool {
         let ready = self.durable.as_ref().is_some_and(|d| {
             !d.scope.is_revoked()
                 && self.catalog.version() == d.version
@@ -1163,6 +1228,18 @@ pub(super) struct Attempt<T> {
     _ticket: T,
 }
 
+// Dropping the dispatch future bypasses the normal post-execution sync.
+// Once the fence is in place, cancellation really does mean lost.
+struct DispatchGuard<'a>(&'a mut ReplWorkspace);
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.durable.as_ref().is_some_and(Durable::lost) {
+            self.0.sync_meta();
+        }
+    }
+}
+
 impl<T> Attempt<T> {
     pub async fn execute(
         self,
@@ -1171,6 +1248,8 @@ impl<T> Attempt<T> {
         run: PreparedRun,
         dispatch: Dispatch,
     ) -> Result<ExecutionOutput, ExecutorError> {
+        let guard = DispatchGuard(ws);
+        let ws = &mut *guard.0;
         let scope = ws.durable.as_ref().unwrap().scope.clone();
         let complete = tokio::select! {
             biased;

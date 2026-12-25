@@ -149,9 +149,17 @@ pub(super) struct CallCatalog {
 
 // Only the visible builtin copies, before adapters and reply routes join them.
 // Native doc and capability discovery must describe the same launch constraints.
-fn describe_janet_builtin(meta: &mut CapabilityMeta) {
+fn describe_launch_builtin(meta: &mut CapabilityMeta, language: Language) {
     let [namespace, method] = meta.api_path.as_slice() else {
         return;
+    };
+    let (channel, drivers) = if language.is_psychoscript() {
+        (
+            "channel",
+            r#"Use "pi" or "agy"; "codex" requires a PsychoScript destination room."#,
+        )
+    } else {
+        (":channel", r#"Use "pi" or "agy"."#)
     };
     let mut field = |name: &str, text: &str| {
         if let Some(Value::String(description)) = meta
@@ -165,11 +173,8 @@ fn describe_janet_builtin(meta: &mut CapabilityMeta) {
     };
     match (namespace.as_str(), method.as_str()) {
         ("sessions", "start") => {
-            meta.description = "Start a managed interactive session. Pass \"pi\" or \"agy\" and an accessible, absolute, canonical cwd. Child sessions require an explicit room via :channel.".into();
-            field(
-                "driver",
-                "Use \"pi\" or \"agy\" for managed Janet sessions.",
-            );
+            meta.description = format!("Start a managed interactive session. {drivers} Supply an accessible, absolute, canonical cwd. Child sessions require an explicit room via {channel}.");
+            field("driver", drivers);
             field("cwd", "Accessible, absolute, canonical working directory.");
             field(
                 "channel",
@@ -177,10 +182,10 @@ fn describe_janet_builtin(meta: &mut CapabilityMeta) {
             );
         }
         ("ctx", "branch") => {
-            meta.description = "Start a managed child from your context checkpoint. Use :driver \"pi\" or \"agy\" and an accessible, absolute, canonical :cwd. Pass :channel for the required room unless inheriting the current room.".into();
+            meta.description = format!("Start a managed child from your context checkpoint. {drivers} Pass {channel} unless inheriting the current session's room.");
             field(
                 "driver",
-                "Only \"pi\" or \"agy\". Defaults to the current session or worker driver.",
+                &format!("{drivers} Defaults to the current session or worker driver."),
             );
             field(
                 "cwd",
@@ -191,17 +196,14 @@ fn describe_janet_builtin(meta: &mut CapabilityMeta) {
                 "Required room. Defaults to the current room if present.",
             );
         }
-        ("sessions", "prompt") => {
-            meta.description = "Send a prompt to a managed Pi or Antigravity session.".into();
-        }
-        ("sessions", "setModel") => {
+        ("sessions", "setModel") if !language.is_psychoscript() => {
             meta.description =
                 "Switch the model of a managed Pi or Antigravity session. A live session resumes with the new model; a detached session changes on wake.".into();
             field("sessionId", "Session ID whose model to switch.");
             field("driver", "Omit or use \"pi\" or \"agy\".");
         }
         ("agents", "start" | "run") => {
-            meta.description.push_str(" Requires a one-shot worker driver. Pi workers are unavailable with Janet checkpoints.");
+            meta.description.push_str(" Requires a one-shot worker driver. Pi workers are unavailable with durable REPL checkpoints.");
             field(
                 "driver",
                 "One-shot worker driver ID. Defaults to the workspace driver. Pi is not available.",
@@ -282,10 +284,11 @@ impl CallCatalog {
             }
         }
         metas.retain(|m| !is_path_disabled(&m.api_path, disabled));
-        let janet = language.identity().id == "janet";
-        if janet {
+        let guest = language.identity();
+        let janet = guest.id == "janet";
+        if janet || guest.is_psychoscript() {
             for meta in &mut metas {
-                describe_janet_builtin(meta);
+                describe_launch_builtin(meta, guest);
             }
         }
         let installed = WorkspaceCatalog {
@@ -397,7 +400,7 @@ mod tests {
         let mut changed = Vec::new();
         for mut meta in catalog.metas() {
             let mut expected = meta.clone();
-            describe_janet_builtin(&mut meta);
+            describe_launch_builtin(&mut meta, crate::language::TEST_JANET);
             if meta == expected {
                 continue;
             }
@@ -442,7 +445,6 @@ mod tests {
                 "agents.run",
                 "agents.start",
                 "ctx.branch",
-                "sessions.prompt",
                 "sessions.setModel",
                 "sessions.start"
             ]

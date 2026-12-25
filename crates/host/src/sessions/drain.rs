@@ -98,6 +98,14 @@ impl Drop for Ticket {
 }
 
 impl Drain {
+    // A command is still busy between dequeue and dispatch, including while
+    // the retired writer shuts down. Inbox capacity cannot detect this window.
+    pub(super) fn has_work(&self, session: &str, except: Option<&Ticket>) -> bool {
+        self.work.lock().unwrap().iter().any(|(&id, work)| {
+            work.session == session && except.is_none_or(|ticket| ticket.id != id)
+        })
+    }
+
     pub(super) fn ticket(self: &Arc<Self>, session: &str, phase: DrainPhase) -> Ticket {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.work.lock().unwrap().insert(

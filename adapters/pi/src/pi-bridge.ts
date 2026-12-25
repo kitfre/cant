@@ -11,8 +11,8 @@ import {
 	type ToolDefinition,
 	type ToolLoadout,
 } from "@earendil-works/pi-coding-agent";
-import { CantClient, type AdapterHandle, type ExternalCapabilitySpec, type ExternalWorkerSpec, type ReplRequest, type WorkspaceKey } from "./client.ts";
-import { GUESTS, workerParameters, type GuestId } from "./guest.ts";
+import { CantClient, type AdapterHandle, type ExternalCapabilitySpec, type ExternalWorkerSpec, type GuestId, type ReplRequest, type WorkspaceKey } from "./client.ts";
+import { GUESTS, workerParameters } from "./guest.ts";
 
 import type { ReplCapability } from "./repl-providers.ts";
 

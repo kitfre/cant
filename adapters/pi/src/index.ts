@@ -11,6 +11,7 @@ import { Text, type Component } from "@earendil-works/pi-tui";
 import { GUESTS, replParameters } from "./guest.ts";
 import { CantClient, resolveCantBinary, type GuestId, type ReplRequest } from "./client.ts";
 import { registerJobsUi } from "./jobs-overlay.ts";
+import { discardManagedLaunch, hasManagedLaunch } from "./managed-client.ts";
 import { installManaged, managedClient } from "./managed.ts";
 import { PiBridge } from "./pi-bridge.ts";
 import { collectReplCapabilities } from "./repl-providers.ts";
@@ -50,7 +51,7 @@ export function collectForwardedEnv(source: NodeJS.ProcessEnv = process.env): Re
 			if (value === "" || value !== source.CANT_POOL_RUSTC_WRAPPER) forwarded[key] = value;
 			continue;
 		}
-		if (!value || key === "CANT_POOL_RUSTC_WRAPPER" || key === "CANT_REPL_LAUNCH") continue;
+		if (!value || key === "CANT_POOL_RUSTC_WRAPPER" || key === "CANT_REPL_LAUNCH" || key === "CANT_REPL_GUEST") continue;
 		if (
 			FORWARDED_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)) ||
 			FORWARDED_ENV_KEYS.has(key) ||
@@ -83,22 +84,25 @@ export function resolveSessionIdentity(source: NodeJS.ProcessEnv = process.env):
 
 // Reload may replace the whole extension module. Never reuse a consumed stamp,
 // even if negotiation failed, and never turn that process into a legacy client.
+// Keep the original symbol across adapter upgrades, including pre-pin Janet.
 const consumed = Symbol.for("cant.pi.managedJanet.consumed");
 
 export function createCantPiExtension(options: CantPiOptions = {}) {
 	return (pi: ExtensionAPI) => {
 		const envSource = options.env ?? process.env;
 		if (Object.hasOwn(process, consumed)) {
-			delete process.env.CANT_REPL_LAUNCH;
-			delete envSource.CANT_REPL_LAUNCH;
-			throw new Error("Managed Janet requires a fresh process.");
+			discardManagedLaunch(process.env);
+			discardManagedLaunch(envSource);
+			throw new Error("Managed REPL requires a fresh process.");
 		}
-		if (Object.hasOwn(process.env, "CANT_REPL_LAUNCH") || Object.hasOwn(envSource, "CANT_REPL_LAUNCH")) {
+		if (hasManagedLaunch(process.env) || hasManagedLaunch(envSource)) {
 			Object.defineProperty(process, consumed, { value: true });
 			const client = managedClient(options);
 			return installManaged(pi, client, fileURLToPath(import.meta.url));
 		}
-		if (options.defaultLanguage === "janet") throw new Error("Janet requires a managed launch.");
+		if (options.defaultLanguage === "janet" || options.defaultLanguage === "psychoscript") {
+			throw new Error("This guest requires a managed launch.");
+		}
 		const descriptionWaitMs = options.descriptionWaitMs ?? 1_500;
 		const { sessionId, isWorker } = resolveSessionIdentity(envSource);
 		const client = new CantClient({

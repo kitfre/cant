@@ -1,8 +1,29 @@
 # Cant for Codex
 
-This plugin connects Codex CLI to the [Cant workbench](../../README.md). The daemon selects the REPL language: Janet by default or Monty (a Python subset).
+This plugin connects Codex CLI to the [Cant workbench](../../README.md).
+Use only the `cant-repl` guide matching the live tool.
 
-- **`repl` MCP tool** (`cant mcp --disable agents --driver codex` over stdio) with persistent per-thread workspaces (`codex-<thread-id>`). Delegation stays on Codex's native subagents — each subagent thread automatically gets its own isolated Cant REPL workspace.
+## Managed JavaScript
+
+On a [mixed host](../../docs/psychoscript.md#managed-javascript-sessions),
+Cant launches Codex with a private `cant_managed` MCP server. It disables the
+ordinary `cant` server for that launch, not the plugin hooks. The managed
+workspace belongs to the launch, not the Codex thread. Omit `sessionId`,
+`cwd` and `language`; don't configure `cant_managed` or try to attach to it.
+
+Use the [PsychoScript guide](skills/cant-repl/references/psychoscript/index.md)
+for `repl` and [jobs](skills/cant-repl/references/psychoscript/jobs.md).
+Start commands inside the REPL with `cant().background.start({script, args})`;
+use the `jobs` MCP tool to list, tail or cancel your own jobs. Use live
+`search` and `describe` for client tools. Cant one-shot delegates are disabled.
+
+## Standalone plugin
+
+The bundled `.mcp.json` requires [Monty](skills/cant-repl/references/monty/index.md).
+The default Janet daemon requires an explicit `--session` for direct MCP;
+that is a different configuration from the thread-based plugin below.
+
+- **`repl` and `jobs` MCP tools** (`cant mcp --disable agents --driver codex` over stdio) with persistent per-thread workspaces (`codex-<thread-id>`). Delegation stays on Codex's native subagents — each subagent thread automatically gets its own isolated Cant REPL workspace.
 - **Custom Codex TUI statusline** (`ui://cant/statusline`) showing model, context usage, cwd, live Cant workspace generation (`repl gN`), and Pi-style running jobs badge (`▶ N jobs`).
 - **Plugin-bundled lifecycle hooks** (`hooks/hooks.json`):
   - `PreToolUse`: enforces strict Cant mode (denying `Bash` and `apply_patch` with redirects to `repl`; toggle off via `CANT_STRICT=0` or `"strict": false` in `~/.config/cant/config.json`) and injects `cwd`/`sessionId` into `repl` calls (including Git worktrees and subagent threads).
@@ -23,7 +44,7 @@ Start a new Codex session with `cant` still on `PATH`:
 
 1. **Approve the bundled hooks once:** open `/hooks` in Codex CLI and trust the Cant plugin hooks. (To run in hybrid mode where `Bash` and `apply_patch` remain allowed, set `CANT_STRICT=0` or `"strict": false` in `~/.config/cant/config.json`.)
 2. **Enable the Cant statusline:** open `/experimental` and enable **Custom status line** (or set `tui_extensions_statusline = true` under `[features]` in `~/.codex/config.toml`), restart Codex, then open `/statusline` → **Choose a status line provider** → **Cant**.
-3. **Verify:** ask Codex to evaluate `(+ 2 3)` for Janet or `2 + 3` for Monty in `repl`. Expect `5`. The footer shows the workspace generation and running jobs.
+3. **Verify:** ask Codex to evaluate `2 + 3` in the Monty `repl`. Expect `5`. The footer shows the workspace generation and running jobs.
 
 After [switching languages](../../docs/operations.md#switching-languages), restart Codex and its MCP server. Refresh the cached plugin from the current checkout after upgrades. An already running bridge is pinned to its original language, not the latest config file.
 
@@ -44,7 +65,7 @@ Then start Codex with:
 codex -p cant
 ```
 
-## Companion terminal workflows (replacing Pi's modal overlays)
+## Companion terminal workflows (standalone plugin)
 
 Because Codex CLI does not currently expose modal TUI overlays, use a split pane or Codex's integrated terminal to attach straight to the active Codex thread's live workspace and jobs:
 

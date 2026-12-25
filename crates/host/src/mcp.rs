@@ -98,6 +98,7 @@ mod agy;
 mod janet;
 pub use janet::Direct;
 mod legacy;
+mod managed;
 use legacy::Endpoint;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -153,21 +154,32 @@ fn check_launch(launch: Option<std::ffi::OsString>) -> Result<(), String> {
     Ok(())
 }
 
+fn reject_managed_hints() -> Result<(), String> {
+    if std::env::var_os("CANT_MCP_CWD").is_some() || std::env::var_os("CANT_REPL_GUEST").is_some() {
+        return Err("Managed PsychoScript MCP requires its own launch binding.".into());
+    }
+    Ok(())
+}
+
 fn check_mcp_guest(guest: GuestId) -> Result<(), String> {
     match guest {
         GuestId::Janet | GuestId::Monty => Ok(()),
-        GuestId::PsychoScript => {
-            Err("PsychoScript supports standalone CLI access only, not MCP.".into())
-        }
+        GuestId::PsychoScript => Err("PsychoScript MCP requires a managed launch.".into()),
     }
 }
 
 impl McpTarget {
+    pub fn managed_psychoscript(driver: &str, socket: &Path) -> Result<Self, String> {
+        let target = managed::Target::from_env(driver, socket)?;
+        Ok(Self(Route::Janet(janet::Client::managed(target))))
+    }
+
     pub fn agy() -> Result<Self, String> {
         Self::agy_for(GuestId::Janet)
     }
 
     pub fn agy_for(guest: GuestId) -> Result<Self, String> {
+        reject_managed_hints()?;
         check_mcp_guest(guest)?;
         Ok(Self(Route::Janet(janet::Client::agy(guest)?)))
     }
@@ -177,6 +189,7 @@ impl McpTarget {
         language: Option<GuestId>,
         session: Option<String>,
     ) -> Result<Self, String> {
+        reject_managed_hints()?;
         check_launch(std::env::var_os("CANT_REPL_LAUNCH"))?;
         check_mcp_guest(configured)?;
         if let Some(guest) = language {
@@ -284,8 +297,11 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     match &options.target.0 {
-        Route::Janet(client) if client.is_agy() => client.check_agy(&options.worker_driver)?,
-        _ => check_launch(std::env::var_os("CANT_REPL_LAUNCH"))?,
+        Route::Janet(client) => client.check_environment(&options.worker_driver, socket_path)?,
+        Route::Legacy { .. } => {
+            reject_managed_hints()?;
+            check_launch(std::env::var_os("CANT_REPL_LAUNCH"))?;
+        }
     }
     let mut reader = BufReader::new(input);
     let mut line = String::new();
@@ -341,7 +357,7 @@ where
 
         if matches!(&options.target.0, Route::Janet(client)
             if matches!(msg["method"].as_str(), Some("tools/call" | "tools/list"))
-            && !janet::valid_envelope(trimmed, &msg, client.is_agy()))
+            && !client.valid_envelope(trimmed, &msg))
         {
             let id = msg
                 .get("id")
@@ -351,7 +367,7 @@ where
             let mut out = output.lock().await;
             write_json_line(
                 &mut *out,
-                &jsonrpc_error(id, -32602, "Invalid Janet MCP envelope."),
+                &jsonrpc_error(id, -32602, "Invalid MCP envelope."),
             )
             .await?;
             continue;

@@ -164,8 +164,7 @@ impl CommsHub {
         Ok(summary)
     }
 
-    /// Only an immutable ID is an invitation target. Never convert an authorization
-    /// or handle conflict into a request to create a public room.
+    #[cfg(test)]
     pub(crate) fn bind_new_session(
         &self,
         id: &str,
@@ -175,6 +174,23 @@ impl CommsHub {
         channel: &str,
         admission: SessionAdmission,
     ) -> Result<(String, String), String> {
+        self.bind_new_session_checked(id, cwd, harness, handle, channel, admission, |_, _| Ok(()))
+            .map(|(room, handle, ())| (room, handle))
+    }
+
+    /// Only an immutable ID is an invitation target. Never convert an authorization
+    /// or handle conflict into a request to create a public room.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_new_session_checked<T>(
+        &self,
+        id: &str,
+        cwd: &Path,
+        harness: HarnessKind,
+        handle: Option<&str>,
+        channel: &str,
+        admission: SessionAdmission,
+        check: impl FnOnce(Option<&str>, Option<cant_protocol::daemon::Backend>) -> Result<T, String>,
+    ) -> Result<(String, String, T), String> {
         let mut inner = self.inner.lock().unwrap();
         let existing = lookup_channel_locked(&inner, channel);
         if let Some(ch_id) = &existing {
@@ -188,6 +204,10 @@ impl CommsHub {
         } else if !channel.starts_with('#') {
             return Err("Unknown room.".into());
         }
+        // Check the exact room under the same lock as name resolution, before
+        // claiming a handle, inviting a member, or creating a missing #name.
+        let room = existing.as_deref();
+        let pin = check(room, inner.new_session_backend(room)?)?;
         let now = now_ms();
         ensure_peer_locked(&mut inner, id, cwd, harness, now);
         if let Some(handle) = handle {
@@ -204,7 +224,7 @@ impl CommsHub {
         };
         let handle = inner.peers[id].handle.clone();
         self.publish_locked(&mut inner, ch_id.clone());
-        Ok((ch_id, handle))
+        Ok((ch_id, handle, pin))
     }
 
     pub(crate) fn is_private_room(&self, id: &str) -> bool {

@@ -478,7 +478,58 @@ impl std::fmt::Debug for ReplLaunchId {
     }
 }
 
+/// Backends selectable on an opt-in mixed host, not daemon primary languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    Janet,
+    PsychoScript,
+}
+
+impl Backend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Janet => "janet",
+            Self::PsychoScript => "psychoscript",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BackendChange {
+    Default {
+        guest: Backend,
+    },
+    Channel {
+        /// Explicit null means inherit; an omitted choice is not confirmation.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        guest: Option<Backend>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendPin {
+    pub session_id: String,
+    /// May predate mixed support or refer to an unavailable guest.
+    pub guest: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendSettings {
+    pub channel_id: Option<String>,
+    pub revision: String,
+    pub available: Vec<Backend>,
+    pub default: Backend,
+    pub channel_override: Option<Backend>,
+    pub route: Option<ReplRouteEpoch>,
+    pub pins: Vec<BackendPin>,
+}
+
 /// Observed channel incarnation for REPL dispatch, not a credential or a durable key.
+/// Mixed room epochs carry a dispatch hint (mixed:v1:backend:base:nonce).
+/// Only backend switches preserve the base while replacing the nonce.
+/// Clients must return the entire observation; the daemon resolves the provider.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ReplRouteEpoch(pub String);
@@ -693,6 +744,29 @@ pub enum SessionStatus {
     Interrupted,
     Stopped,
     Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BounceAgent {
+    pub session_id: String,
+    pub handle: Option<String>,
+    pub role: AgentRole,
+    pub action: BounceAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BounceAction {
+    Restart,
+    OnWake,
+    Skip {
+        reason: String,
+    },
+    /// The replacement process was launched; normal session events report initialization.
+    Restarting,
+    Failed {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1330,6 +1404,13 @@ pub enum DaemonRequest {
         cwd: String,
         launch: ReplLaunchId,
     },
+    /// Same-stream preflight only for managed PsychoScript MCP auxiliary requests.
+    CheckManagedLaunchV1 {
+        driver: String,
+        session_id: String,
+        cwd: String,
+        launch: ReplLaunchId,
+    },
     /// Use the selected live workspace's policy without creating a new workspace.
     ReplAttached {
         key: WorkspaceKey,
@@ -1492,6 +1573,16 @@ pub enum DaemonRequest {
         expected_workspaces_rev: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+    },
+    /// Local workbench only. Review the exact writers eligible for refresh.
+    ChannelBouncePreview {
+        channel_id: String,
+    },
+    /// Register the workbench snapshot and renew only the reviewed idle writers.
+    ChannelBounce {
+        channel_id: String,
+        revision: String,
+        documents: Vec<String>,
     },
     /// Local workbench only. Refresh an open room's workbench skill snapshot without starting a session.
     ChannelSetWorkbenchSkills {
@@ -1796,6 +1887,15 @@ pub enum DaemonRequest {
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         drain_timeout_secs: Option<u64>,
+    },
+    /// Trusted local control socket only. No channel selects the default alone.
+    BackendSettings {
+        channel_id: Option<String>,
+    },
+    SetBackend {
+        channel_id: Option<String>,
+        revision: String,
+        change: BackendChange,
     },
     /// Persist a new default REPL guest language in `config.json` and optionally
     /// schedule a graceful daemon restart to adopt it.
@@ -2146,6 +2246,9 @@ pub enum DaemonResponse {
         already_scheduled: bool,
         active_turns: usize,
     },
+    BackendSettings {
+        settings: BackendSettings,
+    },
     GuestLanguageSet {
         language: String,
         previous: String,
@@ -2258,6 +2361,15 @@ pub enum DaemonResponse {
         message: Option<ChannelMessage>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         deliveries: Vec<DeliveryReport>,
+    },
+    ChannelBouncePlan {
+        channel_id: String,
+        revision: String,
+        agents: Vec<BounceAgent>,
+    },
+    ChannelBounced {
+        channel_id: String,
+        agents: Vec<BounceAgent>,
     },
     ChannelUpdatedResp {
         channel: ChannelSummary,
@@ -3102,6 +3214,25 @@ mod tests {
         .unwrap();
         assert_eq!(unclamped.effective_window().get(), 200_000);
         assert!((unclamped.percent() - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn backend_inheritance_requires_an_explicit_choice() {
+        use super::{Backend, BackendChange};
+        let parse = serde_json::from_str::<BackendChange>;
+        assert_eq!(
+            parse(r#"{"kind":"channel","guest":null}"#).unwrap(),
+            BackendChange::Channel { guest: None }
+        );
+        assert_eq!(
+            parse(r#"{"kind":"default","guest":"psychoscript"}"#).unwrap(),
+            BackendChange::Default {
+                guest: Backend::PsychoScript
+            }
+        );
+        assert!(parse(r#"{"kind":"channel"}"#).is_err());
+        assert!(parse(r#"{"kind":"default","guest":null}"#).is_err());
+        assert!(parse(r#"{"kind":"channel","guest":"monty"}"#).is_err());
     }
 
     #[test]

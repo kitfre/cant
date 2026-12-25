@@ -1,6 +1,8 @@
 # Cant workspace pools
 
-Use `workspaces.*` for exclusive checkouts of trusted repositories. A slot shares history and caches; it is **not a sandbox**. Room mounts and `workspace.pin` pins are not leases.
+Default to the mounted source checkout, even for several peers on one change. Check for existing human and peer edits first. Give peers disjoint sets of files and name one owner for integration, builds and tests.
+
+Opt into a pool only for independent work, a disposable experiment or isolation from existing edits. Use `workspaces.*` for exclusive checkouts of trusted repositories. A slot shares history and caches; it is **not a sandbox**. Room mounts and `workspace.pin` pins are not leases.
 
 ## Configure the pool
 
@@ -44,19 +46,19 @@ For both return hooks, `{branch}` and `CANT_POOL_BRANCH` name the actual checked
 
 `timeoutSecs` defaults to 120 (1–600). The lease and review steps below apply to both native and external pools.
 
-## Choose one owner
+## Choose one slot owner
 
 **Bound session (preferred).** Pass the mounted source repo, not a slot path, to `sessions.start` in an authorized room:
 
 ```python
 workspaces.list(repo="/workspace/demo")
-session = sessions.start(driver, "/workspace/demo", channel=channel_id, handle="review",
-                         workspace={"task": "review", "baseRef": "main"})
+session = sessions.start(driver, "/workspace/demo", channel=channel_id, handle="prototype",
+                         workspace={"task": "Try a new parser", "baseRef": "main"})
 ```
 
-Stop the session to release its cwd; finishing a turn does not release it. The local operator or authorized room steward uses the last bound session ID (`session.id`) for review actions, even after stop. Never start another session directly in the slot or detach writers.
+Stop the bound session to release the slot. An idle session still holds it. The local operator or authorized room steward uses the last bound session ID (`session.id`) for review actions, even after stop. Never start another session directly in the slot or detach writers.
 
-**Standalone.** `grant = workspaces.acquire("/workspace/demo", task="review")` does not change cwd. Work in the granted path. Keep `grant.lease_id` private: **never log, paste or share it or the grant**. In a managed session the lease ID is a session-local handle; finish cleanup before the session ends.
+**Standalone.** `grant = workspaces.acquire("/workspace/demo", task="Try a new parser")` does not change cwd. Work in the granted path. Keep `grant.lease_id` private: **never log, paste or share it or the grant**. In a managed session the lease ID is a session-local handle; finish cleanup before the session ends.
 
 Only external operators can set `ttl_ms` or renew with `workspaces.renew(slot, lease_id=lease, ttl_ms=300000)` before expiry. Stop all writers before expiry or release. Call `workspaces.release(slot, lease_id=lease)` with the granted `grant.slot_id` and `grant.lease_id`. Keep the handle for review actions.
 
@@ -64,8 +66,8 @@ Only external operators can set `ttl_ms` or renew with `workspaces.renew(slot, l
 
 - Never rebase a pooled slot off `baseRev`. In Git, make follow-up commits instead of `git commit --amend`. In jj, keep a private linear stack with a clean empty `@` on top.
 - After release, inspect `workspaces.list()` and review the changes and exact slot version. Clean slots without pending commits (or already merged onto `baseRef`) auto-reclaim to `idle`; edits stay `dirty`. For `ready_to_land`, use `workspaces.land(slot, session_id=sid, expected_version=version)` — or pass `target_ref="feat/demo"` to create or fast-forward a local feature branch without touching `baseRef`. For standalone work replace `session_id=sid` with `lease_id=lease`; never pass both.
-- To abandon reviewed work, use `workspaces.discard(slot, session_id=sid, expected_version=version, confirm=True)` with the same owner rules. If the version changes, review again.
-- For a PR instead of local land, push the branch from the slot when authorized, verify the remote tip, then release, review and discard.
+- Discard only with explicit approval to abandon the reviewed work. Use `workspaces.discard(slot, session_id=sid, expected_version=version, confirm=True)` with the same owner rules. If the version changes, review again.
+- For a PR instead of local land, push the branch from the slot when authorized, verify the remote tip, then release and review the slot before any approved discard.
 
 ## Recover a slot
 

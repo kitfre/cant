@@ -1348,8 +1348,8 @@ async fn pooled_peer_resumes_dirty_edits_across_restart_and_rejects_foreign_or_q
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO sessions(id,driver,cwd,role,status,created_at,updated_at,next_turn_seq)
-             VALUES ('sess_foreign','pi',?1,'peer','hibernated',1,1,0)",
+            "INSERT INTO sessions(id,driver,cwd,role,status,created_at,updated_at,next_turn_seq,repl_guest)
+             VALUES ('sess_foreign','pi',?1,'peer','hibernated',1,1,0,'janet')",
             [&s.cwd],
         )
         .unwrap();

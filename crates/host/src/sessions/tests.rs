@@ -99,6 +99,7 @@ async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
     for driver in ["agy", "pi", "codex"] {
         let dir = tempfile::tempdir().unwrap();
         let env = InteractiveSpawnEnv {
+            repl_guest: crate::config::GuestId::Janet,
             launch: None,
             session_id: "demo".into(),
             daemon_socket: Some(dir.path().join("daemon.sock")),
@@ -1086,6 +1087,7 @@ read -r init
 echo '{"type":"response","id":"init-1","success":true,"data":{}}'
 for outcome in recovered exhausted cancelled aborted; do
     read -r prompt
+    echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial from failed attempt"}}'
     echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"temporarily busy"}}'
     echo '{"type":"agent_end","willRetry":true}'
     echo '{"type":"auto_retry_start","attempt":1,"maxAttempts":1,"delayMs":0,"errorMessage":"temporarily busy"}'
@@ -1161,6 +1163,7 @@ echo '{"type":"extension_ui_request","id":"ui-1","method":"confirm","title":"App
 read -r ui_reply
 printf '%s' "$ui_reply" > ui_reply.json
 echo '{"type":"tool_execution_end","toolCallId":"tc-1","toolName":"cant_repl","result":"ok","isError":false}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"Private progress"}]}}'
 echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Done "}}'
 echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"via pi"}}'
 [ "$CANT_WORKER_TURNS" = managed ]
@@ -1244,7 +1247,7 @@ exec sleep 30
 
     let (_, turns) = mgr.session_history(&summary.id).unwrap();
     assert_eq!(turns.len(), 4);
-    assert_eq!(turns[1].text, "Done via pi");
+    assert_eq!(turns[1].text, "Private progress\n\nDone via pi");
     assert_eq!(turns[3].text, "Answer");
     let mut streamed = String::new();
     let mut tools = 0;
@@ -2819,13 +2822,15 @@ done
 #[tokio::test]
 async fn native_room_resume_refreshes_repl_once_without_bridged_skills() {
     use crate::language::{TEST_JANET, TEST_MONTY};
-    check_native_refresh(true, &[TEST_MONTY, TEST_JANET, TEST_MONTY]).await;
-    check_native_refresh(false, &[TEST_MONTY, TEST_JANET]).await;
+    check_native_refresh(true, TEST_MONTY, TEST_JANET).await;
+    check_native_refresh(true, TEST_JANET, TEST_MONTY).await;
+    check_native_refresh(false, TEST_JANET, TEST_MONTY).await;
 }
 
-async fn check_native_refresh(room: bool, languages: &[crate::language::Language]) {
-    let fixture = MockAcpFixture::new(
-        r#"read -r init
+fn native_acp_fixture() -> MockAcpFixture {
+    MockAcpFixture::new(
+        r#"echo started >> launches
+read -r init
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
 read -r session
 printf '%s' "$session" > session.json
@@ -2835,13 +2840,21 @@ for id in 10 11; do
     printf '%s' "$prompt" > "$id.json"
     printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
 done"#,
-    );
+    )
+}
+
+async fn check_native_refresh(
+    room: bool,
+    pinned: crate::language::Language,
+    other: crate::language::Language,
+) {
+    let fixture = native_acp_fixture();
     let cfg = crate::config::PersistenceConfig {
         data_dir: Some(fixture.dir.path().to_path_buf()),
         ..Default::default()
     };
     let mut session_id = String::new();
-    for &language in languages {
+    for language in [pinned, other, pinned] {
         let store = Arc::new(StateStore::open(&cfg).unwrap().0);
         let mgr = Arc::new(SessionManager::build(
             Arc::new(CommsHub::with_store(store.clone())),
@@ -2853,6 +2866,20 @@ done"#,
             Arc::new(JobManager::new(Default::default())),
             language,
         ));
+        // A different primary must refuse before spawning or recording activity.
+        if language.id != pinned.id {
+            let error = mgr.wake_session(&session_id, false).await.unwrap_err();
+            assert!(error.contains(pinned.id), "{error}");
+            assert!(mgr.prompt(&session_id, "blocked".into()).await.is_err());
+            assert!(begin_eval(&mgr, &session_id, "blocked").is_none());
+            mgr.shutdown_all();
+            store.shutdown();
+            assert_eq!(
+                fs::read_to_string(fixture.dir.path().join("launches")).unwrap(),
+                "started\n"
+            );
+            continue;
+        }
         let mut events = mgr.subscribe_events();
         let fresh = session_id.is_empty();
         if fresh {
@@ -2861,6 +2888,7 @@ done"#,
                     driver: "agy".into(),
                     cwd: fixture.dir.path().display().to_string(),
                     channel: room.then(|| "#demo".into()),
+                    role: AgentRole::Steward,
                     system_prompt: Some("Keep replies short.".into()),
                     ..Default::default()
                 })
@@ -2892,7 +2920,10 @@ done"#,
         );
         if language.id == "janet" {
             assert_eq!(first.matches("Active REPL: Janet").count(), 1);
-            assert_eq!(first.matches(r#"(ctx/frame "<id>")"#).count(), 1);
+            assert_eq!(
+                first.matches(r#"(ctx/frame "<id>")"#).count(),
+                usize::from(!fresh)
+            );
             assert!(first.contains("(doc skills/read)") && first.contains("(skills/list)"));
             assert!(first.contains("(get (skills/read \"<name>\") :markdown)"));
             assert!(first.contains("explicitly enabled package") && first.contains(":text)"));
@@ -2946,6 +2977,7 @@ fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset
     // Without RoomPrompts configured, cant provides only thin mechanics + minimal role hint.
     let default_steward = mgr
         .build_room_primer(
+            mgr.language,
             "s-st",
             &opened.channel.id,
             Some("steward"),
@@ -2959,6 +2991,7 @@ fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset
 
     let default_peer = mgr
         .build_room_primer(
+            mgr.language,
             "s-pr",
             &opened.channel.id,
             Some("cant"),
@@ -2984,6 +3017,7 @@ fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset
 
     let custom_steward = mgr
         .build_room_primer(
+            mgr.language,
             "s-st",
             &opened.channel.id,
             Some("steward"),
@@ -3000,6 +3034,7 @@ fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset
 
     let custom_peer = mgr
         .build_room_primer(
+            mgr.language,
             "s-pr",
             &opened.channel.id,
             Some("cant"),
@@ -3026,6 +3061,7 @@ fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset
     let supplied = "Keep this example verbatim: room.set_fn and (peer/status! ...).";
     let text = janet
         .build_room_primer(
+            janet.language,
             "human",
             &opened.channel.id,
             None,
@@ -3060,7 +3096,14 @@ fn build_room_primer_omits_workbench_ui_and_brief_drawer_guidance() {
         ("s-pr", "peer", AgentRole::Peer),
     ] {
         let primer = mgr
-            .build_room_primer(session_id, &opened.channel.id, Some(handle), role, None)
+            .build_room_primer(
+                mgr.language,
+                session_id,
+                &opened.channel.id,
+                Some(handle),
+                role,
+                None,
+            )
             .unwrap();
         assert!(primer.contains("[workbench-context]"));
         assert!(primer.contains("Room mechanics:"));
@@ -3442,7 +3485,7 @@ async fn room_env_primer_filters_before_capping_and_keeps_full_list_available() 
     let peer = room_agent(&ctx, &room, "alpha", AgentRole::Peer).await;
     let mgr = &ctx.sessions;
     let primer = || {
-        mgr.build_room_primer("cli", &room, None, AgentRole::Peer, None)
+        mgr.build_room_primer(mgr.language, "cli", &room, None, AgentRole::Peer, None)
             .unwrap()
     };
     publish_binding(hub, &room, &peer, "status");
@@ -3608,8 +3651,8 @@ fn startup_repairs_only_resumable_sessions_bound_to_open_public_rooms() {
             ("sess_dm", &dm, "hibernated"),
         ] {
             conn.execute(
-                "INSERT INTO sessions(id, channel_id, driver, cwd, role, status, created_at, updated_at)
-                 VALUES (?1, ?2, 'agy', '/workspace/demo', 'steward', ?3, 1, 1)",
+                "INSERT INTO sessions(id, channel_id, driver, cwd, role, status, created_at, updated_at, repl_guest)
+                 VALUES (?1, ?2, 'agy', '/workspace/demo', 'steward', ?3, 1, 1, 'janet')",
                 (sid, channel, status),
             )
             .unwrap();
@@ -3708,6 +3751,7 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
             ),
         ] {
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                repl_guest: Some(crate::config::GuestId::Janet),
                 summary: SessionSummary {
                     id: sid.into(),
                     channel_id: Some(ch_id.clone()),
@@ -4215,6 +4259,7 @@ exec sleep 30
             ("sess_err", SessionStatus::Error, Some("fatal 429".into())),
         ] {
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                repl_guest: Some(crate::config::GuestId::Janet),
                 summary: SessionSummary {
                     id: sid.into(),
                     driver: "agy".into(),
@@ -4397,6 +4442,7 @@ async fn detached_model_switch_waits_for_wake_to_attach() {
         let attached = mgr
             .launch(
                 Launch {
+                    repl_guest: crate::config::GuestId::Janet,
                     driver: InteractiveDriver::Agy,
                     summary,
                     system_prompt: None,
@@ -4691,6 +4737,7 @@ async fn wake_session_rejects_missing_cwd_even_with_a_valid_mount() {
             )
             .unwrap();
         store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+            repl_guest: Some(crate::config::GuestId::Janet),
             summary: SessionSummary {
                 id: "sess_moved".into(),
                 driver: "agy".into(),
@@ -6263,6 +6310,8 @@ done
 }
 
 mod coordination {
+    mod backends;
+    mod bounce;
     mod managed;
 
     use super::*;
@@ -6280,6 +6329,7 @@ mod coordination {
     }
     fn completed(text: &str) -> TurnEnd {
         TurnEnd::Complete {
+            progress: String::new(),
             renew: false,
             metrics: TurnTimingTracker::new(Instant::now()).finish(Instant::now(), 1, None),
             text: text.into(),
@@ -6312,6 +6362,13 @@ done
             store
         }
         fn new(parked: bool, interrupted_children: bool) -> Self {
+            Self::with_language(parked, interrupted_children, crate::language::TEST_JANET)
+        }
+        fn with_language(
+            parked: bool,
+            interrupted_children: bool,
+            language: crate::language::Language,
+        ) -> Self {
             let fixture = MockAcpFixture::new(&format!("{HANDSHAKE}{REPLY}"));
             let dir = fixture.dir.path().canonicalize().unwrap();
             let cfg = PersistenceConfig {
@@ -6343,8 +6400,8 @@ done
                 let role = if parent.is_some() { "peer" } else { "steward" };
                 conn.execute(
                     "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,parent_session_id,
-                        status,created_at,updated_at,next_turn_seq,in_flight_turn_seq)
-                     VALUES (?1,?2,'agy',?3,?4,?5,?6,'running',1,1,?7,?8)",
+                        status,created_at,updated_at,next_turn_seq,in_flight_turn_seq,repl_guest)
+                     VALUES (?1,?2,'agy',?3,?4,?5,?6,'running',1,1,?7,?8,?9)",
                     (
                         id,
                         &room,
@@ -6354,6 +6411,7 @@ done
                         parent,
                         interrupted,
                         interrupted.then_some(1),
+                        language.id,
                     ),
                 )
                 .unwrap();
@@ -6850,7 +6908,7 @@ done
             (TEST_JANET, true),
             (TEST_JANET, false),
         ] {
-            let w = World::new(parked, true);
+            let w = World::with_language(parked, true, language);
             let mgr = w.boot_with_language(language);
             let mut rx = mgr.subscribe_events();
             mgr.start_channel_router();
@@ -6905,6 +6963,21 @@ done
     #[tokio::test]
     async fn boot_auto_bumps_interrupted_steward_without_children_to_idle() {
         let w = World::new(true, false);
+        // An unavailable pin must leave the original interruption eligible for recovery.
+        let unavailable = w.boot_with_language(crate::language::TEST_MONTY);
+        assert!(unavailable.boot_candidates.lock().unwrap().is_empty());
+        unavailable.start_boot_recovery(CancellationToken::new());
+        w.close(unavailable);
+        let attempted: Option<u64> = w
+            .db()
+            .query_row(
+                "SELECT recovery_attempted_seq FROM sessions WHERE id=?1",
+                [CHIEF],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempted, None);
+
         let mgr = w.boot();
         let mut rx = mgr.subscribe_events();
         mgr.start_channel_router();
@@ -6959,8 +7032,8 @@ done
         let cwd = w.fixture.dir.path().to_str().unwrap();
         conn.execute(
             "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,parent_session_id,
-                status,created_at,updated_at,next_turn_seq,in_flight_turn_seq)
-             VALUES ('sess_solo',NULL,'agy',?1,'peer','solo',NULL,'running',1,1,1,1)",
+                status,created_at,updated_at,next_turn_seq,in_flight_turn_seq,repl_guest)
+             VALUES ('sess_solo',NULL,'agy',?1,'peer','solo',NULL,'running',1,1,1,1,'janet')",
             [cwd],
         )
         .unwrap();
@@ -7040,33 +7113,33 @@ done
         let cwd = w.fixture.dir.path().to_str().unwrap();
         // Stopped, Error, auto_paused-interrupted, and Idle standalone sessions.
         conn.execute(
-            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at,next_turn_seq,in_flight_turn_seq)
-             VALUES ('sess_stopped',NULL,'agy',?1,'peer','stopped','stopped',1,1,1,1)",
+            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at,next_turn_seq,in_flight_turn_seq,repl_guest)
+             VALUES ('sess_stopped',NULL,'agy',?1,'peer','stopped','stopped',1,1,1,1,'janet')",
             [cwd],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,last_error,created_at,updated_at,next_turn_seq,in_flight_turn_seq)
-             VALUES ('sess_err',NULL,'agy',?1,'peer','err','error','boom',1,1,1,1)",
+            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,last_error,created_at,updated_at,next_turn_seq,in_flight_turn_seq,repl_guest)
+             VALUES ('sess_err',NULL,'agy',?1,'peer','err','error','boom',1,1,1,1,'janet')",
             [cwd],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,last_error,created_at,updated_at,next_turn_seq,in_flight_turn_seq)
-             VALUES ('sess_quota',NULL,'agy',?1,'peer','quota','running',?2,1,1,1,1)",
+            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,last_error,created_at,updated_at,next_turn_seq,in_flight_turn_seq,repl_guest)
+             VALUES ('sess_quota',NULL,'agy',?1,'peer','quota','running',?2,1,1,1,1,'janet')",
             (cwd, crate::sessions::coordination::QUOTA_PAUSE),
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at,next_turn_seq)
-             VALUES ('sess_idle',NULL,'agy',?1,'peer','idle','idle',1,1,0)",
+            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at,next_turn_seq,repl_guest)
+             VALUES ('sess_idle',NULL,'agy',?1,'peer','idle','idle',1,1,0,'janet')",
             [cwd],
         )
         .unwrap();
         // Manually SessionCancel a running turn on a standalone session, then reboot.
         conn.execute(
-            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at,next_turn_seq)
-             VALUES ('sess_cancel',NULL,'agy',?1,'peer','cancel','hibernated',1,1,0)",
+            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at,next_turn_seq,repl_guest)
+             VALUES ('sess_cancel',NULL,'agy',?1,'peer','cancel','hibernated',1,1,0,'janet')",
             [cwd],
         )
         .unwrap();
@@ -7370,8 +7443,8 @@ done
     async fn boot_cas_rejects_stale_set_and_selects_oldest_parent() {
         let w = World::new(false, true);
         let conn = rusqlite::Connection::open(w.fixture.dir.path().join("cant.db")).unwrap();
-        conn.execute("INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at)
-            SELECT 'sess_sage',channel_id,driver,cwd,role,'sage','hibernated',0,0 FROM sessions WHERE id=?1",[CHIEF]).unwrap();
+        conn.execute("INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at,repl_guest)
+            SELECT 'sess_sage',channel_id,driver,cwd,role,'sage','hibernated',0,0,repl_guest FROM sessions WHERE id=?1",[CHIEF]).unwrap();
         conn.execute(
             "UPDATE sessions SET parent_session_id='sess_sage' WHERE id=?1",
             [CHILD],
@@ -7470,6 +7543,7 @@ done
         let socket = dir.path().join("fixture.sock");
         let id = ReplLaunchId(Uuid::new_v4().to_string());
         let mut env = InteractiveSpawnEnv {
+            repl_guest: crate::config::GuestId::Janet,
             launch: Some(id.clone()),
             session_id: CHIEF.into(),
             daemon_socket: Some(socket.clone()),
@@ -7477,6 +7551,8 @@ done
                 "CANT_SOCKET",
                 "CANT_REPL_LAUNCH",
                 "CANT_AGY_CWD",
+                "CANT_MCP_CWD",
+                "CANT_REPL_GUEST",
                 "CANT_ROOM_CHANNEL",
                 "CANT_WORKER_SESSION_ID",
             ]
@@ -7492,11 +7568,20 @@ done
             strict_native: false,
         };
         assert!(!format!("{env:?}").contains(&id.0));
-        for room in [None, Some("ch-demo")] {
+        let room = Some("ch-demo");
+        for (guest, stamped, room, js_mcp) in [
+            (GuestId::Janet, true, None, false),
+            (GuestId::Janet, true, room, false),
+            (GuestId::PsychoScript, false, room, false),
+            (GuestId::PsychoScript, true, room, true),
+        ] {
+            env.repl_guest = guest;
+            env.launch = stamped.then(|| id.clone());
             env.room_channel = room.map(str::to_string);
             let mut cmd = tokio::process::Command::new("fixture");
             cmd.env("CANT_ROOM_CHANNEL", "inherited");
             env.apply_to(&mut cmd);
+            env.apply_js_mcp(&mut cmd, dir.path());
             let read = |key: &str| {
                 cmd.as_std()
                     .get_envs()
@@ -7509,7 +7594,12 @@ done
             assert_eq!(read("CANT_WORKER_SESSION_ID"), Some(CHIEF));
             assert_eq!(read("CANT_ROOM_CHANNEL"), room);
             assert_eq!(read("CANT_AGY_CWD"), None);
-            assert_eq!(read("CANT_REPL_LAUNCH"), Some(id.0.as_str()));
+            assert_eq!(read("CANT_REPL_LAUNCH"), stamped.then_some(id.0.as_str()));
+            assert_eq!(
+                read("CANT_MCP_CWD"),
+                js_mcp.then(|| dir.path().to_str().unwrap())
+            );
+            assert_eq!(read("CANT_REPL_GUEST"), js_mcp.then_some("psychoscript"));
         }
     }
 
@@ -7632,7 +7722,7 @@ done
         {
             let mut inner = mgr.inner.lock().unwrap();
             let entry = inner.sessions.get_mut(CHIEF).unwrap();
-            mgr.check_janet_entry(&entry.summary, None).unwrap();
+            mgr.check_janet_entry(entry, None).unwrap();
             entry.runtime.janet_launch = Some(janet::Published::new(launch.clone(), &writer.stop));
         }
         assert!(matches!(rpc(&repl, &request).await, DaemonResponse::Ok));
@@ -7711,6 +7801,136 @@ done
         assert_eq!(members(), original);
         assert!(!mgr.router_started.load(Ordering::Acquire));
         assert_eq!(mgr.list_sessions().0, before);
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn pi_room_progress_is_a_message_not_a_turn_or_peer_prompt() {
+        let w = World::new(false, false);
+        let mut mgr = w.boot();
+        let script = r#"read -r init
+echo '{"type":"response","id":"init-1","success":true,"data":{"version":"fixture"}}'
+read -r prompt
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Amber "}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"@scout"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"Amber @scout"}]}}'
+echo '{"type":"tool_execution_start","toolName":"repl","toolCallId":"one"}'
+echo '{"type":"extension_ui_request","id":"approval","method":"confirm","title":"Continue?"}'
+read -r approval
+echo '{"type":"tool_execution_end","toolName":"repl","toolCallId":"one","isError":false}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Discard this attempt"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"try again"}}'
+echo '{"type":"auto_retry_start","attempt":1}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Cedar"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Cedar"}]}}'
+echo '{"type":"auto_retry_end","success":true,"attempt":1}'
+echo '{"type":"agent_settled"}'
+read -r prompt
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"Dawn cant_lease_demo"},{"type":"toolCall"}]}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall"}]}}'
+echo '{"type":"tool_execution_start","toolName":"repl","toolCallId":"two"}'
+read -r abort
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"late"}]}}'
+echo '{"type":"agent_settled"}'
+exec sleep 30"#;
+        Arc::get_mut(&mut mgr).unwrap().launch.pi = pi_rpc::PiLaunchConfig {
+            program: "/bin/sh".into(),
+            prefix_args: vec!["-ec".into(), script.into()],
+        };
+        let mut events = mgr.subscribe_events();
+        let sid = mgr
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: w.dir.to_str().unwrap().into(),
+                handle: Some("maple".into()),
+                channel: Some(w.room.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id;
+        wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+        let mut peer = attach(&mgr, CHILD);
+        let mut updates = mgr.comms.subscribe_channel_updates();
+        post(&mgr, &w.room, "@maple check").unwrap();
+        let mut positions = vec![];
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.unwrap().1 {
+                    DaemonEvent::SessionDelta { reply_position, .. } => {
+                        positions.push(reply_position.unwrap())
+                    }
+                    DaemonEvent::SessionPermissionRequested { request } => {
+                        // Progress must already be durable; the peer speaks before the final answer.
+                        assert_eq!(stored(&mgr, &w.room).messages[1].body, "Amber @scout");
+                        mgr.publish(|recipients| {
+                            mgr.comms.send_message_with_position(
+                                CHILD,
+                                &w.dir,
+                                &w.room,
+                                "Birch".into(),
+                                None,
+                                recipients,
+                            )
+                        })
+                        .unwrap();
+                        mgr.respond_permission(&sid, &request.request_id, Some("allow".into()))
+                            .unwrap();
+                    }
+                    DaemonEvent::SessionUpdated { session }
+                        if session.id == sid && session.status == SessionStatus::Idle =>
+                    {
+                        break
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(positions.len(), 4);
+        assert_eq!(positions[0], positions[1]);
+        // Retrying the final answer must neither reuse its failed anchor nor replay progress.
+        assert_ne!(positions[2], positions[3]);
+        assert_eq!((positions[0].after_seq, positions[3].after_seq), (1, 3));
+        let messages = stored(&mgr, &w.room).messages;
+        assert_eq!(
+            messages.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            ["@maple check", "Amber @scout", "Birch", "Cedar"]
+        );
+        assert_eq!(messages[1].reply_position, Some(positions[0]));
+        assert_eq!(messages[3].reply_position, Some(positions[3]));
+        let mut live = vec![];
+        while let Ok((_, msg)) = updates.try_recv() {
+            live.extend(msg);
+        }
+        assert_eq!(json!(live), json!(messages));
+        assert!(peer.cmd_rx.try_recv().is_err() && w.pending(&mgr).is_empty());
+        let (_, turns) = mgr.session_history(&sid).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].text, "Amber @scout\n\nCedar");
+        assert!(turns[1].metrics.is_some());
+
+        // No deltas, then an empty tool call and cancellation: do not lose or replay the fallback.
+        post(&mgr, &w.room, "@maple next").unwrap();
+        timeout(Duration::from_secs(5), async {
+            while !matches!(
+                events.recv().await.unwrap().1,
+                DaemonEvent::SessionActivity { active: true, .. }
+            ) {}
+        })
+        .await
+        .unwrap();
+        mgr.cancel_turn(&sid).unwrap();
+        wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+        let messages = stored(&mgr, &w.room).messages;
+        assert_eq!(messages.len(), 6);
+        assert_eq!(messages[5].body, "Dawn [redacted]");
+        assert_eq!(
+            mgr.session_history(&sid).unwrap().1[3].text,
+            "Dawn [redacted]"
+        );
+        mgr.stop_session(&sid).unwrap();
         w.close(mgr);
     }
 
@@ -8166,6 +8386,39 @@ cat >/dev/null"#;
             assert!(mgr.complete_managed_repl(receipt, true, &reply, reply.text.clone(), None));
             assert_eq!(views().len(), 1);
             assert_eq!(rows()[0].call_id.as_deref(), Some("fresh"));
+
+            // REPL reset/close retires only the workspace. Its own activity
+            // must still finish under the current launch.
+            let reset = mgr
+                .begin_managed_repl(
+                    ReplAdmission::Janet(&fresh),
+                    "reset".into(),
+                    "repl reset".into(),
+                    "reset".into(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            repl.store().forget(&fresh).await.unwrap();
+            assert!(fresh.is_revoked());
+            let cleared = repl_reply("reset".into());
+            assert!(mgr.complete_managed_repl(reset, false, &cleared, cleared.text.clone(), None));
+            assert_eq!(rows().len(), 2);
+
+            // Pi renewal retires the launch before the live writer detaches.
+            let fresh = w.managed(mgr, CHIEF, &next).unwrap();
+            let late = begin_admitted_eval(mgr, ReplAdmission::Janet(&fresh), "late").unwrap();
+            let events = mgr.subscribe_events();
+            {
+                let mut inner = mgr.inner.lock().unwrap();
+                let runtime = &mut inner.sessions.get_mut(CHIEF).unwrap().runtime;
+                runtime.janet_launch = None;
+                assert!(runtime.active());
+            }
+            assert!(!mgr.complete_managed_repl(late, true, &reply, reply.text.clone(), None));
+            assert!(events.is_empty());
+            assert_eq!(rows().len(), 2);
+            assert_eq!(views()[0].revision, 1);
             repl.shutdown().await;
         }
     }
@@ -8227,12 +8480,12 @@ cat >/dev/null"#;
 
     #[tokio::test]
     async fn managed_repl_restored_stopped_and_reused_ids_do_not_alias() {
-        let w = World::new(false, false);
-        let mgr = w.boot();
+        let language = crate::language::TEST_MONTY;
+        let w = World::with_language(false, false, language);
+        let mgr = w.boot_with_language(language);
         mgr.stop_session(CHIEF).unwrap();
         w.close(mgr);
-        let mut mgr = w.boot();
-        Arc::get_mut(&mut mgr).unwrap().language = crate::language::TEST_MONTY;
+        let mgr = w.boot_with_language(language);
         let stale = begin_eval(&mgr, CHIEF, "repl-demo").unwrap();
         let row = mgr.inner.lock().unwrap().sessions[CHIEF].to_store_row(None);
         assert_eq!(row.summary.status, SessionStatus::Stopped);
@@ -8246,8 +8499,7 @@ cat >/dev/null"#;
         w.close(mgr);
 
         // Same sid, generation, call ID and status. Only the incarnation changed.
-        let mut mgr = w.boot();
-        Arc::get_mut(&mut mgr).unwrap().language = crate::language::TEST_MONTY;
+        let mgr = w.boot_with_language(language);
         let mut events = mgr.subscribe_events();
         let new = begin_eval(&mgr, CHIEF, "repl-demo").unwrap();
         assert_eq!(new.generation, stale.generation);
@@ -8525,6 +8777,12 @@ cat >/dev/null"#;
         w.close(mgr);
     }
 
+    fn assert_internal_job_guidance(prompt: &str) {
+        assert!(prompt.contains("watched status"));
+        assert!(!prompt.contains("channels/send") && !prompt.contains("channels.send"));
+        assert!(!prompt.contains('@'));
+    }
+
     #[tokio::test]
     async fn staggered_job_replies_stay_local_but_errors_and_ordinary_finals_reach_parent() {
         for busy in [false, true] {
@@ -8551,9 +8809,8 @@ cat >/dev/null"#;
             for code in [0, 2, 0] {
                 let key = queued_key(&mgr, &mut child);
                 let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
-                assert!(
-                    claim.prompt.contains(&job.job_id) && claim.prompt.contains("channels/send")
-                );
+                assert!(claim.prompt.contains(&job.job_id));
+                assert_internal_job_guidance(&claim.prompt);
                 let turn = TurnStamp {
                     origin: claim.kind,
                     before: mgr.snapshot_child_room_rev(CHILD, &w.room),
@@ -8674,7 +8931,8 @@ cat >/dev/null"#;
         mgr.scan_pending();
         let turns = mgr.session_history(CHILD).unwrap().1;
         assert_eq!(turns.len(), 2);
-        assert!(turns[0].text.contains(&job.id) && turns[0].text.contains("channels/send"));
+        assert!(turns[0].text.contains(&job.id));
+        assert_internal_job_guidance(&turns[0].text);
         assert_eq!(turns[1].text, "ack");
         assert_eq!(
             mgr.session_history(CHIEF).unwrap().0.status,
@@ -8832,9 +9090,8 @@ cat >/dev/null"#;
                 let key = queued_key(&mgr, &mut inbox);
                 let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
                 assert!(claim.prompt.contains("lost when the daemon restarted"));
-                assert!(
-                    claim.kind == NoticeKind::LostJobs && claim.prompt.contains("channels/send")
-                );
+                assert!(claim.kind == NoticeKind::LostJobs);
+                assert_internal_job_guidance(&claim.prompt);
             }
             mgr.scan_pending();
             assert!(w.pending(&mgr).is_empty());
@@ -8868,14 +9125,44 @@ cat >/dev/null"#;
         assert!(
             turns[0].text.contains(&fresh.job_id)
                 && turns[0].text.contains("lost when the daemon restarted")
-                && turns[0].text.contains("channels/send")
         );
+        assert_internal_job_guidance(&turns[0].text);
         assert_eq!(turns[1].text, "ack");
         assert!(w.pending(&mgr).is_empty() && !mgr.jobs.has_active_notice(CHILD));
         assert_eq!(
             mgr.session_history(CHIEF).unwrap().0.status,
             SessionStatus::Hibernated
         );
+        w.close(mgr);
+    }
+
+    #[test]
+    fn codex_thread_alias_only_resolves_non_js_job_owners() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        for (sid, guest, owner) in [
+            (CHIEF, GuestId::Janet, Some(CHIEF)),
+            (CHILD, GuestId::Monty, Some(CHILD)),
+            ("sess_fern", GuestId::PsychoScript, None),
+        ] {
+            let _writer = attach(&mgr, sid);
+            let alias = format!("codex-{sid}");
+            {
+                let mut inner = mgr.inner.lock().unwrap();
+                let entry = inner.sessions.get_mut(sid).unwrap();
+                entry.summary.driver = "codex".into();
+                entry.repl_guest = Some(guest);
+                entry.set_driver_handle(Some(
+                    serde_json::to_string(&DriverSessionHandle::Codex {
+                        thread_id: sid.into(),
+                    })
+                    .unwrap(),
+                ));
+            }
+            assert_eq!(mgr.resolve_live_codex_session(&alias).as_deref(), owner);
+            assert_eq!(mgr.job_owner(&alias), owner.unwrap_or(&alias));
+            assert_eq!(mgr.job_owner(sid), sid);
+        }
         w.close(mgr);
     }
 
@@ -9845,7 +10132,7 @@ exec sleep 10"#;
         let w = World::new(false, false);
         let conn = w.db();
         for n in 0..6 {
-            conn.execute("INSERT INTO sessions(id,driver,cwd,status,created_at,updated_at) VALUES (?1,'agy',?2,'hibernated',1,1)", (format!("worker{n}"), w.fixture.dir.path().join("missing").to_str().unwrap())).unwrap();
+            conn.execute("INSERT INTO sessions(id,driver,cwd,status,created_at,updated_at,repl_guest) VALUES (?1,'agy',?2,'hibernated',1,1,'janet')", (format!("worker{n}"), w.fixture.dir.path().join("missing").to_str().unwrap())).unwrap();
         }
         let mgr = w.boot();
         for n in 0..6 {
@@ -10897,7 +11184,23 @@ exec sleep 10"#;
                 .unwrap_err()
                 .contains("busy"));
         }
+        let room = |stamp| TurnStamp {
+            audience: TurnAudience::Room,
+            ..stamp
+        };
+        let current = stamp(1, claim.seq);
+        mgr.publish_progress(CHIEF, room(current), " (no reply) ".into(), None);
+        mgr.publish_progress(
+            CHIEF,
+            TurnStamp {
+                audience: TurnAudience::Direct,
+                ..current
+            },
+            "private".into(),
+            None,
+        );
         for stale in [stamp(0, claim.seq), stamp(1, claim.seq + 1)] {
+            mgr.publish_progress(CHIEF, room(stale), "stale".into(), None);
             assert!(mgr
                 .finalize_turn(CHIEF, stale, completed("stale"), |_, _| panic!(
                     "stale post"
@@ -10918,6 +11221,8 @@ exec sleep 10"#;
         })
         .unwrap();
         mgr.reset_session(CHIEF).unwrap();
+        mgr.publish_progress(CHIEF, room(current), "late".into(), None);
+        w.no_chat(&mgr);
         w.close(mgr);
     }
 
@@ -11814,6 +12119,64 @@ exec sleep 10"#;
         mgr.shutdown_all();
     }
 
+    #[test]
+    fn psychoscript_pi_quota_accepts_agy_failover_only_with_managed_launches() {
+        let w = World::new(true, false);
+        w.db()
+            .execute(
+                "UPDATE sessions SET driver='pi', repl_guest='psychoscript' WHERE id=?1",
+                [CHIEF],
+            )
+            .unwrap();
+        let store = Arc::new(World::open(&w.cfg, &w.dir));
+        let mgr = Arc::new(SessionManager::build_with_languages(
+            Arc::new(CommsHub::with_store(store.clone())),
+            Default::default(),
+            Some(store),
+            Arc::new(JobManager::new(Default::default())),
+            crate::language::TEST_JANET,
+            Some(crate::language::TEST_PSYCHOSCRIPT),
+        ));
+        mgr.daemon_socket.set(w.dir.join("fixture.sock")).unwrap();
+        assert!(matches!(
+            mgr.boot_candidates.lock().unwrap().as_slice(),
+            [BootCandidate::SelfTurn(turn)] if turn.id == CHIEF && turn.seq == 1
+        ));
+        let config = w.dir.join("config.json");
+        fs::write(
+            &config,
+            r#"{"sessions":{"fallback":{"driver":"agy","model":"fixture-backup"}}}"#,
+        )
+        .unwrap();
+        mgr.set_config_path_override(Some(config));
+        let _inbox = attach(&mgr, CHIEF);
+        let seq = mgr
+            .begin_prompt(CHIEF, 1, "continue", TurnAudience::Coordination)
+            .unwrap()
+            .unwrap();
+        assert!(!mgr.coordination_paused(CHIEF));
+        let Err(err) = mgr.resolve_quota_failover(CHIEF, InteractiveDriver::Pi, None) else {
+            panic!("expected unstamped agy backup to be rejected");
+        };
+        assert!(err.contains("launch-bound"), "{err}");
+        mgr.finalize_turn_with_note(
+            CHIEF,
+            stamp(1, seq),
+            completed("Error: quota exceeded"),
+            Some(&err),
+            |_, _| vec![],
+        )
+        .unwrap();
+        assert!(mgr.coordination_paused(CHIEF));
+        assert_eq!(mgr.session_history(CHIEF).unwrap().0.driver, "pi");
+        mgr.enable_janet_launches();
+        assert!(matches!(
+            mgr.resolve_quota_failover(CHIEF, InteractiveDriver::Pi, None),
+            Ok(Some((InteractiveDriver::Agy, model))) if model == "fixture-backup"
+        ));
+        w.close(mgr);
+    }
+
     #[tokio::test]
     async fn quota_pauses_reserved_wakes_until_resume_or_model_switch() {
         for (index, message) in [
@@ -11840,6 +12203,7 @@ exec sleep 10"#;
             let reserved = [queued_key(&mgr, &mut parent), queued_key(&mgr, &mut parent)];
             let end = match index {
                 2 => TurnEnd::Complete {
+                    progress: String::new(),
                     renew: false,
                     metrics: TurnTimingTracker::new(Instant::now()).finish(
                         Instant::now(),
@@ -12073,8 +12437,8 @@ exec sleep 10"#;
                 [&room],
             )
             .unwrap();
-            db.execute("INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at) VALUES (?1,?2,'agy',?3,'steward','guide','hibernated',1,1)", (format!("guide{n}"),&room,cwd.to_str().unwrap())).unwrap();
-            db.execute("INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,parent_session_id,status,created_at,updated_at,in_flight_turn_seq,next_turn_seq) VALUES (?1,?2,'agy',?3,'peer','reviewer',?4,'running',1,1,1,1)", (format!("peer{n}"),&room,cwd.to_str().unwrap(),format!("guide{n}"))).unwrap();
+            db.execute("INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at,repl_guest) VALUES (?1,?2,'agy',?3,'steward','guide','hibernated',1,1,'janet')", (format!("guide{n}"),&room,cwd.to_str().unwrap())).unwrap();
+            db.execute("INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,parent_session_id,status,created_at,updated_at,in_flight_turn_seq,next_turn_seq,repl_guest) VALUES (?1,?2,'agy',?3,'peer','reviewer',?4,'running',1,1,1,1,'janet')", (format!("peer{n}"),&room,cwd.to_str().unwrap(),format!("guide{n}"))).unwrap();
         }
         fs::write(
             &w.fixture.script,
@@ -12408,7 +12772,7 @@ exec sleep 10"#;
         let cwd = w.fixture.dir.path();
         db.execute("INSERT INTO channels(id,kind,name,created_at,updated_at) VALUES ('ch-2','room','grove',1,1)", []).unwrap();
         for n in 1..=4 {
-            db.execute("INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at) VALUES (?1,'ch-2','agy',?2,'peer',?1,'hibernated',1,1)", (format!("guide{n}"),cwd.to_str().unwrap())).unwrap();
+            db.execute("INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at,repl_guest) VALUES (?1,'ch-2','agy',?2,'peer',?1,'hibernated',1,1,'janet')", (format!("guide{n}"),cwd.to_str().unwrap())).unwrap();
         }
         fs::write(
             &w.fixture.script,
@@ -14476,6 +14840,7 @@ done
                 .channel
                 .id;
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                repl_guest: Some(crate::config::GuestId::Janet),
                 summary: SessionSummary {
                     id: sid.into(),
                     driver: "agy".into(),
@@ -14671,13 +15036,15 @@ done
             let (store, _) = StateStore::open(&cfg).unwrap();
             let store = Arc::new(store);
             let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
-            let mgr = Arc::new(SessionManager::with_store(
+            let mgr = Arc::new(SessionManager::build(
                 comms,
                 InteractiveLaunchConfig {
                     agy: agy_fixture.launch_config(),
                     ..Default::default()
                 },
-                Arc::clone(&store),
+                Some(Arc::clone(&store)),
+                Arc::new(JobManager::new(Default::default())),
+                language,
             ));
             store
                 .append_context_frame(NewContextFrame {
@@ -15134,6 +15501,7 @@ done
         {
             let (store, _) = StateStore::open(&cfg).unwrap();
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                repl_guest: Some(crate::config::GuestId::Janet),
                 summary: SessionSummary {
                     id: sid.into(),
                     driver: "agy".into(),
@@ -15252,6 +15620,7 @@ done
         {
             let (store, _) = StateStore::open(&cfg).unwrap();
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                repl_guest: Some(crate::config::GuestId::Janet),
                 summary: SessionSummary {
                     id: sid.into(),
                     driver: "agy".into(),
@@ -15521,13 +15890,15 @@ done
             let (store, _) = StateStore::open(&cfg).unwrap();
             let store = Arc::new(store);
             let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
-            let mgr = Arc::new(SessionManager::with_store(
+            let mgr = Arc::new(SessionManager::build(
                 comms,
                 InteractiveLaunchConfig {
                     agy: agy_fixture.launch_config(),
                     ..Default::default()
                 },
-                Arc::clone(&store),
+                Some(Arc::clone(&store)),
+                Arc::new(JobManager::new(Default::default())),
+                crate::language::TEST_MONTY,
             ));
             let mut events = mgr.subscribe_events();
             let parent = mgr
@@ -16661,7 +17032,7 @@ read -r s1
 echo '{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":175000,"contextWindow":200000}}}'
 read -r p2
 echo '{"id":"prompt-4","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
-echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"pi-model","stopReason":"error","errorMessage":"context overflow"}}'
+echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"pi-model","stopReason":"error","errorMessage":"context overflow","content":[{"type":"text","text":"discard overflow fallback"}]}}'
 echo '{"type":"compaction_end","reason":"overflow","willRetry":true,"result":{"summary":"auto overflow summary"}}'
 echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"retried ok"}}'
 echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"pi-model","stopReason":"stop","usage":{"totalTokens":35000}}}'

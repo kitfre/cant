@@ -50,6 +50,18 @@ A `"persisted"` or `"queued"` report isn't a reply. Check for `"notAddressed"`,
 `"deferred"` or `"failed"` per recipient. If delivery is uncertain, check the
 channel rather than resending to everyone.
 
+## Delegate work
+
+Default to the mounted source checkout, even for several peers on one change.
+Check for existing human and peer edits first. Give peers disjoint sets of
+files and name one owner for integration, builds and tests. Omit `:workspace`
+when starting a peer in the shared checkout.
+
+Opt into a pool only for independent work, a disposable experiment or isolation
+from existing edits. A slot isolates the checkout, not the process. Stop the
+bound session to release it; an idle session still holds it. Review dirty work
+and get approval before discarding it. See the enabled `cant-pools` skill.
+
 ## Take a session snapshot
 
 If enabled and authorized, inspect visible interactive sessions without

@@ -185,16 +185,24 @@ impl ExternalAdapterCapability {
         name: &str,
     ) -> Result<Value, CapabilityError> {
         let unavailable = || CapabilityError::NotFound(self.meta.public_name());
+        let guest = ctx.workspace.language;
+        if scope.language() != guest.id
+            || scope.sid() != ctx.session_id
+            || scope.scope().owner.as_deref() != Some(ctx.session_id.as_str())
+        {
+            return Err(unavailable());
+        }
         let hub = self.adapter.hub.upgrade().ok_or_else(unavailable)?;
-        // Includes global winners: authority belongs to the caller, not the target.
+        let target = if self.adapter.managed.is_some() {
+            AdapterScope::Session
+        } else {
+            AdapterScope::Global
+        };
         let (pending, closed) = ctx
             .sessions
-            .with_pi(&ctx.session_id, launch, |stop| {
+            .with_adapter_caller(&ctx.session_id, launch, guest, target, |stop| {
                 let guard = hub.read().unwrap();
                 let closed = self.adapter.managed_closed().unwrap_or(stop);
-                if !scope.is_managed() || scope.sid() != ctx.session_id {
-                    return Err(unavailable());
-                }
                 let pending = self.enqueue(
                     guard.managed_registrations(launch),
                     &ctx.session_id,

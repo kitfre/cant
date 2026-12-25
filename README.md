@@ -77,23 +77,25 @@ Discover operations live with `(doc "files/")` / `(doc files/read)` in Janet, or
 
 ## Runtimes
 
-For persistent JavaScript bindings, try the optional [PsychoScript CLI guest](docs/psychoscript.md). Build it separately with `just build-psychoscript`; the standalone runner bundles Bun.
+By default, a daemon serves one guest runtime at a time, chosen via `"language"` in config (omission defaults to `janet`). See [switching languages](docs/operations.md#switching-languages) to switch daemons or try Monty in an isolated temp directory.
 
-A daemon serves one guest runtime at a time, chosen via `"language"` in config (omission defaults to `janet`). See [switching languages](docs/operations.md#switching-languages) to switch daemons or try Monty in an isolated temp directory.
+For persistent JavaScript bindings, try the optional [PsychoScript guest](docs/psychoscript.md). Build it separately with `just build-psychoscript`; the runner bundles Bun. Use the standalone CLI or [enable mixed mode](docs/psychoscript.md#opt-into-a-mixed-host) on a Janet host for room REPLs and new managed sessions.
 
-- **Janet (default, Linux & macOS):** Embedded Janet 1.43.1 with slash/kebab names, keyword options, macros, and native `(doc)`. Compatible definitions serialize into checkpoints and restore across restarts without replaying side effects. Supported by the CLI, managed interactive Pi, [Antigravity over MCP](#antigravity), and direct stdio `cant mcp --session demo` (standalone Pi, Pi one-shot workers, reverse Pi tools, and the bundled Codex adapter currently require Monty). See the [Janet guide](skills/repl/references/janet/index.md).
+- **Janet (default, Linux & macOS):** Embedded Janet 1.43.1 with slash/kebab names, keyword options, macros, and native `(doc)`. Compatible definitions serialize into checkpoints and restore across restarts without replaying side effects. Supported by the CLI, managed interactive Pi, [Antigravity over MCP](#antigravity), and direct stdio `cant mcp --session demo` (standalone Pi, Pi one-shot workers, reverse Pi tools, and the standalone Codex plugin currently require Monty). See the [Janet guide](skills/repl/references/janet/index.md).
 - **Monty (Python subset):** Embedded Monty 1.7.0 with prebound namespaces (`files`, `system`, …) and explicit `from cant import …` support. Known results are frozen records (`page.total_lines`, `cant.to_wire(page)` for raw wire JSON); open dicts keep exact keys. Monty is not CPython — use host operations for files, processes, and HTTP. See the [Monty guide](skills/repl/references/monty/index.md) and [capability bindings](docs/capability-bindings.md).
 
 ### What survives?
 
 - **Next submission:** bindings and definitions persist in the same session and directory. Recent results and captured output are bounded; use `output/*` to search large captured logs.
-- **Runner or daemon restart:** Janet requires checkpoint storage. Monty uses checkpoints when the daemon pins the bundled runner and storage passes preflight. A nonempty `CANT_MONTY_RUNNER` override or a failed checkpoint preflight disables Monty checkpoints; the workspace starts fresh on restart.
+- **Runner or daemon restart:** Janet and PsychoScript require checkpoint storage. Monty uses checkpoints when the daemon pins the bundled runner and storage passes preflight. A nonempty `CANT_MONTY_RUNNER` override or a failed checkpoint preflight disables Monty checkpoints; the workspace starts fresh on restart.
 - **What a checkpoint restores:** compatible bindings and definitions, not permissions, history, result IDs, or captured output. If a saved helper reports a retired binding, check the current tools and redefine it. Failed evaluations never roll back or replay external side effects.
-- **Reset or close:** live state, history, and pins are cleared. With persistence enabled, room data, published documents, `ctx/*` frames, and context briefs live separately in SQLite under retention limits.
+- **Reset or close:** live state, history, and workspace pins are cleared. With persistence enabled, room data, published documents, `ctx/*` frames, and context briefs live separately in SQLite under retention limits.
 
 ## Connect an agent
 
-For any generic MCP client, configure `cant mcp` as a stdio server with `cant` on `PATH` (for Janet, pass `--session <name>` and include `"language": "janet"` on each `repl` call).
+For Janet or Monty, configure `cant mcp` as a stdio server with `cant` on `PATH` (for Janet, pass `--session <name>` and include `"language": "janet"` on each `repl` call).
+
+For [managed JavaScript](docs/psychoscript.md#managed-javascript-sessions), Pi uses its native adapter, Antigravity uses the installed plugin, and Codex uses a private app-server configuration. Both JavaScript MCP bridges expose `repl` and session-scoped `jobs`; Antigravity also exposes `background`. Use live REPL discovery for tools provided by connected clients.
 
 ### Pi
 
@@ -116,13 +118,17 @@ Start the Janet daemon first and restart Antigravity after switching languages. 
 
 ### Codex
 
-See the [Codex plugin](adapters/codex/) for installation, hooks, statusline, and `cant repl --attach` workflows. For Cant delegates, the daemon starts a private `codex app-server` (`CANT_CODEX_BIN` overrides `codex`).
+See the [Codex plugin](adapters/codex/) for managed JavaScript and the standalone Monty plugin’s hooks, statusline and `cant repl --attach` workflows. For Cant delegates, the daemon starts a private `codex app-server` (`CANT_CODEX_BIN` overrides `codex`).
 
 ## Background work & rooms
 
-Run async commands with `(jobs/start ["cargo" "check"])` or `jobs.start(["cargo", "check"])` and inspect via `cant jobs` or `jobs/output` — rely on completion notifications rather than polling.
+Use completion notifications instead of polling. Where enabled, start an async command in your live guest:
 
-Sessions on the same daemon can discover peers (`peers/list`), open channels (`channels/*`), and share reactive room bindings (`room/*`). Plain JSON values remain readable across language switches; published room functions belong to the guest that published them. See the [Janet](skills/repl/references/janet/channels.md) or [Monty](skills/repl/references/monty/channels.md) channel guides and the [workspace pool guide](docs/workspace-pool.md).
+- Janet: `(jobs/start ["cargo" "check"])`. Monty: `jobs.start(["cargo", "check"])`. Inspect with `cant jobs`.
+- PsychoScript in [Pi](skills/repl/references/psychoscript/jobs.md) or [Codex](adapters/codex/skills/cant-repl/references/psychoscript/jobs.md): `cant().background.start({script: "cargo", args: ["check"]})`.
+- [PsychoScript in Antigravity](adapters/antigravity/skills/cant-repl/references/psychoscript/jobs.md): use the `background` MCP tool instead of starting commands in the REPL.
+
+Sessions on the same daemon can discover peers (`peers/list`), open channels (`channels/*`), and share reactive room bindings (`room/*`). Plain JSON values remain readable across language switches; published room functions belong to the guest that published them. See the [Janet](skills/repl/references/janet/channels.md), [Monty](skills/repl/references/monty/channels.md) or [PsychoScript](skills/repl/references/psychoscript/channels.md) channel guides and the [workspace pool guide](docs/workspace-pool.md).
 
 ## Documentation
 
@@ -132,7 +138,7 @@ Sessions on the same daemon can discover peers (`peers/list`), open channels (`c
 - [Operations](docs/operations.md) — switching languages, isolated parallel daemons, and Janet release packaging / replay-free upgrades
 - [Workspace pools](docs/workspace-pool.md) — pooled Git/jj slots and lifecycle operations
 - [Skill projection](docs/skill-projection.md) — language-aware `SKILL.md` templates and bundle regeneration
-- Guest REPL references: [Janet](skills/repl/references/janet/index.md) · [Monty](skills/repl/references/monty/index.md)
+- Guest REPL references: [Janet](skills/repl/references/janet/index.md) · [Monty](skills/repl/references/monty/index.md) · [PsychoScript](skills/repl/references/psychoscript/index.md)
 
 ## Config
 

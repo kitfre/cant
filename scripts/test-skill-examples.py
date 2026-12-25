@@ -62,9 +62,37 @@ def exercise(cant, guest, work):
     # Use only these read-only sections. Other examples send messages or start jobs.
     guide = ROOT / "skills/repl/references" / guest
     readme = ROOT / "README.md"
+    protocol = ROOT / "docs/client-protocol.md"
     monty = guest == "monty"
     try:
         assert json.loads(run(cant, "ping"))["languages"] == [guest]
+        # Probe the profile's public spellings without invoking any of them.
+        for profile, filename in [("codex", ".mcp.json"), ("antigravity", "mcp_config.json")]:
+            mcp = json.loads((ROOT / "adapters" / profile / filename).read_text())
+            args = mcp["mcpServers"]["cant"]["args"]
+            disabled = [args[i + 1] for i, arg in enumerate(args) if arg == "--disable"]
+            names = ["agents.start", "jobs.start", "web.search", "jobs.list"]
+            if guest == "janet":
+                names = [name.replace(".", "/") for name in names]
+            elif guest == "psychoscript":
+                names[1] = "background.start"
+            for name, visible in zip(names, [False, profile == "codex", profile == "codex", True]):
+                reply = rpc(path, type="repl",
+                            key=dict(sessionId=profile, cwd=str(work), language=guest,
+                                     disabledNamespaces=disabled),
+                            request=dict(op="describe", name=name))
+                found = reply.get("status") == "ok" and reply["rawValue"]["kind"] != "missing"
+                assert found == visible, (profile, name, reply)
+
+        if guest == "psychoscript":
+            examples = fences(guide / "index.md", "json", "Start small")
+            search, describe, read = map(json.loads, examples)
+            assert "files.read" in reply_for(search)["text"]
+            assert request(describe)["capability"]["apiPath"] == "files.read"
+            assert "## Install" in request(read)["preview"]
+            assert "## Install" in evaluate('readText("README.md")')["preview"]
+            print(f"{guest}: skill examples and profile discovery passed")
+            return
         if monty:
             start, headings = fences(guide / "index.md", "python", "Start small")
             assert "## Install" in evaluate(start)["preview"]
@@ -90,36 +118,22 @@ def exercise(cant, guest, work):
             assert "(+ 1 2)" in request(json.loads(literal))["preview"]
 
         # Check the CLI examples as two guest submissions, never as a shell script.
-        janet_sh, python = fences(readme, "sh", "Working with data")
+        janet_sh, python = fences(readme, "sh", "Keeping data across turns")
         words = shlex.split(python if monty else janet_sh)
         assert len(words) == 10
         for offset, expected in [(0, "1"), (5, "## Install")]:
             assert words[offset:offset + 4] == ["cant", "repl", "--language", guest]
             assert expected in evaluate(words[offset + 4])["preview"]
-        janet_input, monty_input = fences(readme, "json", "Working with data")
-        assert request(json.loads(monty_input if monty else janet_input))["preview"] == "5"
-
-        # Probe the profile's public spellings without invoking any of them.
-        for profile, filename in [("codex", ".mcp.json"), ("antigravity", "mcp_config.json")]:
-            mcp = json.loads((ROOT / "adapters" / profile / filename).read_text())
-            args = mcp["mcpServers"]["cant"]["args"]
-            disabled = [args[i + 1] for i, arg in enumerate(args) if arg == "--disable"]
-            names = ["agents.start", "jobs.start", "web.search", "jobs.list"] if monty else [
-                "agents/start", "jobs/start", "web/search", "jobs/list"]
-            for name, visible in zip(names, [False, profile == "codex", profile == "codex", True]):
-                reply = rpc(path, type="repl",
-                            key=dict(sessionId=profile, cwd=str(work), language=guest,
-                                     disabledNamespaces=disabled),
-                            request=dict(op="describe", name=name))
-                found = reply.get("status") == "ok" and reply["rawValue"]["kind"] != "missing"
-                assert found == visible, (profile, name, reply)
+        code = "len(inputs['label'])" if monty else '(length (get inputs "label"))'
+        assert f"`{code}`" in readme.read_text()
+        assert request(dict(op="eval", code=code, inputs={"label": "hello"}))["preview"] == "5"
 
         # Use a fresh workspace after mounting. Compute separately, with no live bridge.
-        mounts = map(json.loads, fences(readme, "json", "Client-mounted helpers and previews"))
+        mounts = map(json.loads, fences(protocol, "json", "Client-mounted helpers and previews"))
         mount, = [m for m in mounts if m["language"] == guest]
         assert rpc(path, **mount)["type"] == "prelude_mounted"
         code = 'demo.card("North")' if monty else '(demo/card "North")'
-        assert f"`{code}`" in readme.read_text()
+        assert f"`{code}`" in protocol.read_text()
         card = request(dict(op="eval", code=code), "preview")
         expected = {"kind": "demo.card/v1", "text": "North"}
         assert card["view"] == expected
@@ -138,13 +152,18 @@ def exercise(cant, guest, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cant", required=True, type=Path)
-    cant = parser.parse_args().cant.resolve(strict=True)
+    parser.add_argument("--with-psychoscript", action="store_true", help="also exercise the optional JS runner")
+    args = parser.parse_args()
+    cant = args.cant.resolve(strict=True)
     if not __debug__:
         raise SystemExit("Run without Python optimization so assertions are enabled")
     with tempfile.TemporaryDirectory(prefix="cant-guide-", dir="/var/tmp") as tmp:
         subprocess.run([sys.executable, "-I", "scripts/skills.py", "--cant", cant, "--check"],
                        check=True, cwd=ROOT, env=dict(PATH=os.defpath, HOME=tmp, TMPDIR=tmp))
-        for guest in ("janet", "monty"):
+        guests = ["janet", "monty"]
+        if args.with_psychoscript:
+            guests.append("psychoscript")
+        for guest in guests:
             work = Path(tmp).resolve() / guest
             work.mkdir()
             exercise(cant, guest, work)

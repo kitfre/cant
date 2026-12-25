@@ -13,10 +13,10 @@ pub(super) enum Endpoint<'a> {
         pin: &'a GuestPin,
         autostart: bool,
     },
-    Agy {
+    Guarded {
         path: &'a Path,
-        target: &'a agy::Target,
-        guest: GuestId,
+        client: &'a janet::Client,
+        disabled: &'a [String],
     },
 }
 
@@ -31,7 +31,7 @@ impl Endpoint<'_> {
             Self::Legacy { path, .. } => UnixStream::connect(path)
                 .await
                 .map_err(|_| "Cant daemon is not running.".into()),
-            Self::Agy { path, .. } => janet::connect(path).await,
+            Self::Guarded { path, .. } => janet::connect(path).await,
         }
     }
 
@@ -43,7 +43,7 @@ impl Endpoint<'_> {
     pub async fn language(self) -> Result<&'static str, String> {
         let (path, pin) = match self {
             Self::Legacy { path, pin, .. } => (path, pin),
-            Self::Agy { .. } => return Err("Expected legacy MCP endpoint.".into()),
+            Self::Guarded { .. } => return Err("Expected legacy MCP endpoint.".into()),
         };
         let guest = *pin
             .active
@@ -70,11 +70,9 @@ impl Endpoint<'_> {
             let guest = pong_guest(exchange(&mut stream, &DaemonRequest::Ping).await?)?;
             match self {
                 Self::Legacy { path, pin, .. } => Self::check(path, pin, guest),
-                Self::Agy {
-                    target,
-                    guest: expected,
-                    ..
-                } => target.check_aux(&mut stream, expected, guest).await,
+                Self::Guarded {
+                    client, disabled, ..
+                } => client.check_aux(&mut stream, guest, disabled).await,
             }
         })
         .await
@@ -111,7 +109,7 @@ impl Endpoint<'_> {
                 Ok(stream) => stream,
                 Err(_) => return Ok(None),
             },
-            Self::Agy { .. } => self.connect().await?,
+            Self::Guarded { .. } => self.connect().await?,
         };
         let mut stream = self.checked(stream).await?;
         exchange(&mut stream, request).await.map(Some)

@@ -30,13 +30,12 @@ running = [s.handle for s in snapshot.sessions if s.status == SessionStatus.RUNN
 {"running": running, "pending": len(snapshot.pending_permissions)}
 ```
 
-## Pooled workspaces
+## Delegate work
 
-If authorized and configured, start a bound peer with the mounted **source** repository and current room ID, never an existing slot directory:
+Default to the mounted source checkout, even for several peers on one change. Check for existing human and peer edits first. Give peers disjoint sets of files and name one owner for integration, builds and tests. When authorized, start a peer with the mounted source path and current room ID:
 
 ```python
-sessions.start("pi", "/workspace/demo", channel=channel_id, handle="review",
-               workspace={"task": "review", "baseRef": "trunk"})
+sessions.start("pi", "/workspace/demo", channel=channel_id, handle="parser")
 ```
 
-Stopping the session releases its cwd; finishing a turn does not. Consult the enabled `cant-pools` skill for review and cleanup.
+Opt into a pool only for independent work, a disposable experiment or isolation from existing edits. For a slot, add `workspace` to the call above and keep the source path, never a slot directory. A slot isolates the checkout, not the process. Stop the bound session to release it; an idle session still holds it. Review dirty work and get approval before discarding it. See the enabled `cant-pools` skill.

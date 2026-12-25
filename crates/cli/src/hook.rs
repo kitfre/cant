@@ -2,7 +2,7 @@
 //! - `cant hook session-start [--host auto|agy|codex]`: zero-token daemon readiness status for
 //!   Antigravity via `systemMessage.metadata.user_markdown` (silent for workers/sub-LLMs).
 //! - `cant hook pre-tool [--strict] [--host auto|agy|codex]`: injects `sessionId` and `cwd` into
-//!   MCP `repl` tool arguments, and in strict mode denies direct workspace file/shell tools so the
+//!   hook-routed MCP arguments, and in strict mode denies direct workspace file/shell tools so the
 //!   agent routes through `cant` `repl` instead.
 //! - `cant hook pre-invocation [--host ...]`: drains active + passive completed job notices into
 //!   the turn (`systemMessage` + `metadata.user_markdown` for Antigravity, `UserPromptSubmit`
@@ -240,7 +240,9 @@ pub fn run_pre_tool(strict: bool, host: HookHost) -> Result<(), String> {
 pub fn process_pre_tool_for_host(payload: &Value, strict: bool, host: HookHost) -> Value {
     match resolve_host(host, payload) {
         HookHost::Codex => process_codex_pre_tool(payload, strict),
-        HookHost::Agy | HookHost::Auto => process_agy_pre_tool(payload, strict),
+        HookHost::Agy | HookHost::Auto => {
+            process_agy_pre_tool(payload, strict, std::env::var_os("CANT_MCP_CWD").is_some())
+        }
     }
 }
 
@@ -262,8 +264,6 @@ fn process_codex_pre_tool(payload: &Value, strict: bool) -> Value {
         .get("tool_name")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let (session_id, cwd) = extract_codex_context(payload);
-
     if strict && CODEX_STRICT_BLOCKED_TOOLS.contains(&tool_name) {
         return json!({
             "hookSpecificOutput": {
@@ -274,7 +274,16 @@ fn process_codex_pre_tool(payload: &Value, strict: bool) -> Value {
         });
     }
 
+    // Codex forwards the launch to the managed server, not necessarily to
+    // hooks. Its thread id and worktree must never replace that route.
+    if matches!(
+        tool_name,
+        "mcp__cant_managed__repl" | "mcp__cant_managed__jobs"
+    ) {
+        return json!({});
+    }
     if is_cant_mcp_tool_name(tool_name) {
+        let (session_id, cwd) = extract_codex_context(payload);
         let mut updated = payload
             .get("tool_input")
             .and_then(Value::as_object)
@@ -294,7 +303,7 @@ fn process_codex_pre_tool(payload: &Value, strict: bool) -> Value {
     json!({})
 }
 
-fn process_agy_pre_tool(payload: &Value, strict: bool) -> Value {
+fn process_agy_pre_tool(payload: &Value, strict: bool, managed_mcp: bool) -> Value {
     let tool_name = payload
         .get("toolCall")
         .and_then(|tc| tc.get("name"))
@@ -304,8 +313,6 @@ fn process_agy_pre_tool(payload: &Value, strict: bool) -> Value {
         .get("toolCall")
         .and_then(|tc| tc.get("args"))
         .and_then(Value::as_object);
-    let (conv_id, cwd) = extract_agy_context(payload);
-
     if strict && AGY_STRICT_BLOCKED_TOOLS.contains(&tool_name) {
         if let Some(path) = extract_target_path(existing_args) {
             if is_allowed_internal_or_media_path(tool_name, path) {
@@ -318,6 +325,12 @@ fn process_agy_pre_tool(payload: &Value, strict: bool) -> Value {
         });
     }
 
+    // The managed bridge already has the exact session key. ACP may
+    // normalize cwd, so do not add hook fields to either eager or lazy calls.
+    if managed_mcp {
+        return json!({ "decision": "allow" });
+    }
+    let (conv_id, cwd) = extract_agy_context(payload);
     if tool_name == "call_mcp_tool" {
         let Some(args) = existing_args else {
             return json!({ "decision": "allow" });
@@ -828,7 +841,7 @@ async fn drain_session_notices(
     harness: HarnessKind,
     include_passive: bool,
 ) -> (Vec<CompletionNotice>, Vec<ChannelNotice>) {
-    // A stamped Janet session drains through its launch-bound REPL. A late
+    // A stamped session drains through its launch-bound REPL. A late
     // hook has only an unversioned DrainNotices request and could otherwise
     // consume the replacement writer's inbox or retire its wake.
     if std::env::var_os("CANT_REPL_LAUNCH").is_some() {
@@ -1094,6 +1107,53 @@ mod tests {
             patch_denied["hookSpecificOutput"]["permissionDecision"],
             "deny"
         );
+    }
+
+    #[test]
+    fn codex_managed_tools_do_not_inject_a_thread_route_even_without_hook_env() {
+        for (name, input) in [
+            (
+                "mcp__cant_managed__repl",
+                json!({"op":"eval", "code":"1 + 2"}),
+            ),
+            ("mcp__cant_managed__jobs", json!({"op":"list"})),
+        ] {
+            let call = json!({
+                "session_id": "demo-thread",
+                "cwd": "/workspace/demo",
+                "tool_name": name,
+                "tool_input": input,
+            });
+            assert_eq!(
+                process_pre_tool_for_host(&call, true, HookHost::Codex),
+                json!({})
+            );
+        }
+    }
+
+    #[test]
+    fn agy_managed_mcp_leaves_both_repl_forms_alone_but_still_enforces_strict_mode() {
+        let mut payload = json!({
+            "conversationId": "demo-conversation",
+            "cwd": "/workspace/demo",
+        });
+        let args = json!({ "op": "eval", "code": "1 + 2" });
+        for call in [
+            json!({"name": "mcp_cant_cant_repl", "args": args}),
+            json!({"name": "call_mcp_tool", "args": {
+                "ServerName": "cant_cant", "ToolName": "repl", "Arguments": args
+            }}),
+        ] {
+            payload["toolCall"] = call;
+            assert_eq!(
+                process_agy_pre_tool(&payload, true, true),
+                json!({"decision": "allow"})
+            );
+        }
+        payload["toolCall"] = json!({"name": "run_command"});
+        let blocked = process_agy_pre_tool(&payload, true, true);
+        assert_eq!(blocked["decision"], "deny");
+        assert_eq!(blocked["reason"], strict_redirect_reason("run_command"));
     }
 
     #[test]

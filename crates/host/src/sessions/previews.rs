@@ -1,6 +1,7 @@
 //! Process-local agent views. No room publication, activity payload or durable state.
 
 use super::{SessionEntry, SessionManager, SessionStatus, SessionsInner};
+use crate::language::Language;
 use cant_protocol::daemon::{ChannelKind, ChannelSummary, ReplToolResponse, SessionPreview};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -50,15 +51,16 @@ impl Previews {
 
 fn encoded_view(
     reply: &ReplToolResponse,
-    format: &str,
+    language: Language,
     accepts: impl FnOnce(&str) -> bool,
 ) -> Option<Box<[u8]>> {
-    if reply.is_error || reply.status != "ok" {
+    // A restricted guest never borrows the primary's registered view kinds.
+    if language.is_psychoscript() || reply.is_error || reply.status != "ok" {
         return None;
     }
     let raw = reply.raw_value.as_ref()?;
     let view = raw.get("view")?;
-    if raw.get("kind")? != format || !accepts(view.get("kind")?.as_str()?) {
+    if raw.get("kind")? != language.program_format || !accepts(view.get("kind")?.as_str()?) {
         return None;
     }
     // The client owns the full schema and rendering checks.
@@ -124,10 +126,12 @@ impl SessionManager {
         Ok(())
     }
 
-    pub(super) fn encode_repl_preview(&self, reply: &ReplToolResponse) -> Option<Box<[u8]>> {
-        encoded_view(reply, self.language.program_format, |kind| {
-            self.preludes.accepts(kind)
-        })
+    pub(super) fn encode_repl_preview(
+        &self,
+        language: Language,
+        reply: &ReplToolResponse,
+    ) -> Option<Box<[u8]>> {
+        encoded_view(reply, language, |kind| self.preludes.accepts(kind))
     }
 
     pub(super) fn capture_repl_preview(
@@ -220,6 +224,7 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::language::{TEST_JANET, TEST_PSYCHOSCRIPT};
     use serde_json::json;
 
     #[test]
@@ -234,30 +239,32 @@ mod tests {
             status: "ok".into(),
             raw_value: None,
         };
-        assert!(encoded_view(&reply, "scheme", |kind| kind == "demo.card/v1").is_none());
+        assert!(encoded_view(&reply, TEST_JANET, |kind| kind == "demo.card/v1").is_none());
         for invalid in [
             json!({"kind":"other","view":view}),
-            json!({"kind":"scheme","preview":view.to_string()}),
-            json!({"kind":"scheme","view":{"kind":"demo.data/v1"}}),
+            json!({"kind":"janet","preview":view.to_string()}),
+            json!({"kind":"janet","view":{"kind":"demo.data/v1"}}),
         ] {
             reply.raw_value = Some(invalid);
-            assert!(encoded_view(&reply, "scheme", |kind| kind == "demo.card/v1").is_none());
+            assert!(encoded_view(&reply, TEST_JANET, |kind| kind == "demo.card/v1").is_none());
         }
+        reply.raw_value = Some(json!({"kind":"javascript","view":view}));
+        assert!(encoded_view(&reply, TEST_PSYCHOSCRIPT, |_| true).is_none());
         let mut exact = view.clone();
         exact["text"] = json!("x".repeat(MAX_VIEW_BYTES - view.to_string().len()));
-        reply.raw_value = Some(json!({"kind":"scheme","view":exact}));
+        reply.raw_value = Some(json!({"kind":"janet","view":exact}));
         reply.is_error = true;
-        assert!(encoded_view(&reply, "scheme", |kind| kind == "demo.card/v1").is_none());
+        assert!(encoded_view(&reply, TEST_JANET, |kind| kind == "demo.card/v1").is_none());
         reply.is_error = false;
         assert_eq!(
-            encoded_view(&reply, "scheme", |kind| kind == "demo.card/v1")
+            encoded_view(&reply, TEST_JANET, |kind| kind == "demo.card/v1")
                 .unwrap()
                 .len(),
             MAX_VIEW_BYTES
         );
         reply.raw_value.as_mut().unwrap()["view"]["text"] =
             json!(format!("{}!", exact["text"].as_str().unwrap()));
-        assert!(encoded_view(&reply, "scheme", |kind| kind == "demo.card/v1").is_none());
+        assert!(encoded_view(&reply, TEST_JANET, |kind| kind == "demo.card/v1").is_none());
     }
 
     #[test]

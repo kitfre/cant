@@ -1,4 +1,4 @@
-//! One guest provider injected at startup. Projection is per visible catalog,
+//! Guest providers are injected at startup. Projection is per visible catalog,
 //! not per lookup: names and signatures must reflect the same collision set
 //! and argument encoders as the runner descriptors.
 use crate::capability::CapabilityMeta;
@@ -52,14 +52,14 @@ pub struct Language {
 }
 
 impl Language {
-    /// Durable workspace support alone does not imply managed launches,
-    /// room execution or mounted preludes.
-    pub(crate) fn standalone_only(self) -> bool {
+    /// Restricted guest: managed launches require a mixed host, and even
+    /// there, room execution, mounted preludes and previews stay unavailable.
+    pub(crate) fn is_psychoscript(self) -> bool {
         self.id == crate::config::GuestId::PsychoScript.as_str()
     }
 
     pub(crate) fn require_integration(self, feature: &str) -> Result<(), String> {
-        if self.standalone_only() {
+        if self.is_psychoscript() {
             return Err(format!("{} does not support {feature}.", self.name));
         }
         Ok(())
@@ -77,6 +77,7 @@ impl Language {
         match self.id {
             "monty" => PromptSyntax::Monty,
             "janet" => PromptSyntax::Janet,
+            "psychoscript" => PromptSyntax::PsychoScript,
             _ => PromptSyntax::Neutral,
         }
     }
@@ -85,6 +86,9 @@ impl Language {
         let (frame, log) = match self.prompt_syntax() {
             PromptSyntax::Monty => ("ctx.frame(frame_id)", "ctx.log()"),
             PromptSyntax::Janet => ("(ctx/frame \"<id>\")", "(ctx/log)"),
+            PromptSyntax::PsychoScript => {
+                ("cant().ctx.frame({id: \"<id>\"})", "cant().ctx.log({})")
+            }
             PromptSyntax::Neutral => ("the frame reader", "the context log"),
         };
         format!(
@@ -101,6 +105,7 @@ impl Language {
 pub(crate) enum PromptSyntax {
     Monty,
     Janet,
+    PsychoScript,
     Neutral,
 }
 
@@ -109,6 +114,7 @@ impl PromptSyntax {
         match self {
             Self::Janet => "channels/send",
             Self::Monty => "channels.send",
+            Self::PsychoScript => "cant().channels.send",
             Self::Neutral => "channel messaging",
         }
     }
@@ -119,6 +125,10 @@ impl PromptSyntax {
             Self::Janet => (
                 "`(get (skills/read \"<name>\") :markdown)`",
                 "`(skills/list)`",
+            ),
+            Self::PsychoScript => (
+                "`cant().skills.read({name: \"<name>\"}).markdown`",
+                "`cant().skills.list()`",
             ),
             Self::Neutral => ("the skill reader", "the skill list"),
         }
@@ -232,6 +242,13 @@ pub trait BindingPlan: Send + Sync {
 
 #[cfg(test)]
 pub(crate) const TEST_JANET: Language = JANET;
+
+#[cfg(test)]
+pub(crate) const TEST_PSYCHOSCRIPT: Language = Language {
+    id: "psychoscript",
+    name: "PsychoScript",
+    program_format: "javascript",
+};
 
 #[cfg(test)]
 pub(crate) const TEST_MONTY: Language = Language {

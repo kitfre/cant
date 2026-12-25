@@ -23,8 +23,9 @@ use cant_protocol::daemon::{
 };
 use cant_protocol::runner::ReplOrigin;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use guest::{Destination, LaunchPlan};
+use guest::{Destination, LaunchPlan, Prepared};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,6 +43,69 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args)]
+struct DaemonArgs {
+    /// Permanently confirm the configured guest for eligible legacy sessions in $CANT_DATA_DIR
+    #[arg(long, value_name = "janet|monty", value_parser = parse_legacy_guest)]
+    adopt_legacy_guest: Option<GuestId>,
+    /// Confirm only the named sessions, even with conflicting checkpoints (repeat once per ID)
+    #[arg(long, value_name = "ID", requires = "adopt_legacy_guest", value_parser = parse_legacy_session)]
+    adopt_legacy_session: Option<Vec<String>>,
+}
+
+fn parse_legacy_guest(raw: &str) -> Result<GuestId, String> {
+    match raw.parse() {
+        Ok(guest @ (GuestId::Janet | GuestId::Monty)) => Ok(guest),
+        _ => Err("expected 'janet' or 'monty'".into()),
+    }
+}
+
+fn parse_legacy_session(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.trim() != raw {
+        return Err("expected an exact session ID without surrounding whitespace".into());
+    }
+    Ok(raw.to_owned())
+}
+
+impl DaemonArgs {
+    fn validate(
+        &self,
+        cfg: &CantConfig,
+        data_dir: Option<&OsStr>,
+        config_path: Option<&OsStr>,
+    ) -> Result<(), String> {
+        let Some(guest) = self.adopt_legacy_guest else {
+            return Ok(());
+        };
+        let configured = guest::configured(cfg)?;
+        if guest != configured {
+            return Err(format!(
+                "--adopt-legacy-guest {} does not match the configured language ({})",
+                guest.as_str(),
+                configured.as_str()
+            ));
+        }
+        // Never adopt against fallback persistence settings after a config error.
+        cfg.require_full_config(guest)?;
+        if !cfg.persistence.enabled {
+            return Err("--adopt-legacy-guest requires persistent storage".into());
+        }
+        // Normal startup tolerates missing overrides. A permanent migration must
+        // never fall through to a different database or the default language.
+        let data_dir = data_dir.and_then(OsStr::to_str).map(Path::new);
+        if data_dir.is_none_or(|dir| !dir.is_absolute() || !dir.join("cant.db").is_file()) {
+            return Err("--adopt-legacy-guest requires an absolute UTF-8 CANT_DATA_DIR containing an existing cant.db".into());
+        }
+        if config_path.is_some_and(|path| {
+            path.to_str()
+                .is_none_or(|s| s.trim().is_empty() || !Path::new(s).is_file())
+        }) {
+            return Err("--adopt-legacy-guest requires CANT_CONFIG, if set, to name an existing file using a UTF-8 path".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Args)]
@@ -85,7 +149,7 @@ enum Commands {
     #[command(subcommand)]
     Skills(SkillCommand),
     /// Start Cant on a Unix socket using config.json language (janet by default)
-    Daemon,
+    Daemon(DaemonArgs),
     /// Run the stdio MCP server bridge
     Mcp {
         /// Direct unbound Janet session on an already running daemon
@@ -97,8 +161,8 @@ enum Commands {
         /// Worker driver for agents/* (default: agy)
         #[arg(long)]
         driver: Option<String>,
-        /// Require this daemon language; to switch, edit config.json and restart Cant
-        #[arg(long, value_name = "janet|monty", value_parser = guest::parse)]
+        /// Assert the guest (PsychoScript requires a managed launch)
+        #[arg(long, value_name = guest::LANGUAGES, value_parser = guest::parse)]
         language: Option<GuestId>,
         /// Expose the MCP `background` tool (for hosts with native background MCP tools)
         #[arg(long)]
@@ -326,9 +390,13 @@ fn render_skill(language: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn build_manager(cfg: &CantConfig, socket: &Path) -> Result<Arc<ReplManager>, String> {
-    let (id, language) = guest::prepare(cfg, socket)?;
-    let plan = LaunchPlan::resolve(id, cfg, socket);
+fn build_manager(
+    cfg: &CantConfig,
+    socket: &Path,
+    args: DaemonArgs,
+) -> Result<Arc<ReplManager>, String> {
+    let guests = guest::prepare(cfg, socket)?;
+    let plan = LaunchPlan::resolve(cfg.language, cfg, socket);
     let adapters = Arc::new(AdapterHub::new());
     let mut drivers = WorkerDriverRegistry::new();
     if plan.supports_workers() {
@@ -352,16 +420,32 @@ fn build_manager(cfg: &CantConfig, socket: &Path) -> Result<Arc<ReplManager>, St
     if let Some(msg) = notice {
         eprintln!("[cantd] {msg}");
     }
+    if let Some(guest) = args.adopt_legacy_guest {
+        st.adopt_legacy_guest(guest, args.adopt_legacy_session)?;
+    }
     let store = Arc::new(st);
-    let manager = ReplManager::with_store(language, catalog, adapters, jobs, store)
-        .with_pool_config(cfg.clone())
-        .with_janet_runner_pin(option_env!("CANT_BUILD_JANET_SHA256"))
-        .with_monty_runner_pin(option_env!("CANT_BUILD_MONTY_SHA256"));
-    let manager = if plan.checkpoints() {
-        manager.with_durable_checkpoints()?
-    } else {
-        manager
-    };
+    let manager = match guests {
+        Prepared::Single(language) => {
+            let manager = ReplManager::with_store(language, catalog, adapters, jobs, store);
+            if plan.checkpoints() {
+                manager.with_durable_checkpoints()?
+            } else {
+                manager
+            }
+        }
+        Prepared::Mixed { janet, js } => ReplManager::with_mixed_guests(
+            janet,
+            js,
+            catalog,
+            adapters,
+            jobs,
+            store,
+            Default::default(),
+        )?,
+    }
+    .with_pool_config(cfg.clone())
+    .with_janet_runner_pin(option_env!("CANT_BUILD_JANET_SHA256"))
+    .with_monty_runner_pin(option_env!("CANT_BUILD_MONTY_SHA256"));
     Ok(Arc::new(manager))
 }
 
@@ -406,9 +490,14 @@ async fn run(cli: Cli) -> Result<(), String> {
             .write_all(cant_lang_monty::sdk::builtin_stub()?.as_bytes())
             .map_err(|e| e.to_string()),
         Commands::Skills(SkillCommand::Render { language }) => render_skill(&language),
-        Commands::Daemon => {
+        Commands::Daemon(args) => {
+            args.validate(
+                &cfg,
+                std::env::var_os("CANT_DATA_DIR").as_deref(),
+                std::env::var_os("CANT_CONFIG").as_deref(),
+            )?;
             guest::preflight(&cfg, &socket)?;
-            run_daemon_with(&socket, || build_manager(&cfg, &socket)).await
+            run_daemon_with(&socket, || build_manager(&cfg, &socket, args)).await
         }
         Commands::Mcp {
             session,
@@ -426,7 +515,18 @@ async fn run(cli: Cli) -> Result<(), String> {
             let use_agy = configured == GuestId::Janet
                 || std::env::var_os("CANT_REPL_LAUNCH").is_some()
                 || !guest::monty_override();
+            // A partial managed bridge must not fall through to a hook or a
+            // standalone session. Only the daemon can authorize the launch.
+            let js_bridge = std::env::var_os("CANT_MCP_CWD").is_some()
+                || std::env::var_os("CANT_REPL_GUEST").is_some();
             let target = match (configured, driver.as_deref(), session) {
+                (GuestId::Janet, Some(driver @ ("agy" | "codex")), None) if js_bridge => {
+                    if language.is_some_and(|id| id != GuestId::PsychoScript) {
+                        return Err("Managed MCP language differs from PsychoScript".into());
+                    }
+                    McpTarget::managed_psychoscript(driver, &socket)?
+                }
+                _ if js_bridge => return Err("Invalid managed PsychoScript MCP target".into()),
                 (guest @ (GuestId::Janet | GuestId::Monty), Some("agy"), None) if use_agy => {
                     if guest == GuestId::Janet {
                         cfg.require_full_config(GuestId::Janet)?;
@@ -945,11 +1045,11 @@ async fn run(cli: Cli) -> Result<(), String> {
             .map(|()| println!("Cant daemon shut down.")),
         Commands::Restart(args) => {
             // Don't stop a working daemon if its replacement cannot select a guest.
-            let (expected, _) = guest::prepare(&cfg, &socket)?;
+            guest::prepare(&cfg, &socket)?;
             restart_daemon(
                 &socket,
                 args.mode(StopMode::Drain(std::time::Duration::from_secs(30))),
-                expected,
+                cfg.language,
             )
             .await
             .map(|()| println!("Cant daemon restarted."))
@@ -1641,6 +1741,89 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(reply, Ok(DaemonResponse::Error { message }) if message == "stale"));
+    }
+
+    fn daemon_args(flags: &[&str]) -> Result<DaemonArgs, clap::Error> {
+        let cli = Cli::try_parse_from(["cant", "daemon"].into_iter().chain(flags.iter().copied()))?;
+        let Commands::Daemon(args) = cli.command else {
+            unreachable!()
+        };
+        Ok(args)
+    }
+
+    #[test]
+    fn legacy_adoption_is_explicit_and_session_scope_is_exact() {
+        let guest = "--adopt-legacy-guest";
+        let session = "--adopt-legacy-session";
+        assert!(daemon_args(&[]).unwrap().adopt_legacy_guest.is_none());
+        let bulk = daemon_args(&[guest, "janet"]).unwrap();
+        assert_eq!(bulk.adopt_legacy_guest, Some(GuestId::Janet));
+        assert!(bulk.adopt_legacy_session.is_none());
+        let one = daemon_args(&[guest, "monty", session, "sess_demo"]).unwrap();
+        assert_eq!(one.adopt_legacy_guest, Some(GuestId::Monty));
+        assert_eq!(one.adopt_legacy_session.unwrap(), ["sess_demo"]);
+        let two =
+            daemon_args(&[guest, "janet", session, "sess_demo", session, "sess_next"]).unwrap();
+        assert_eq!(
+            two.adopt_legacy_session.unwrap(),
+            ["sess_demo", "sess_next"]
+        );
+        assert!(daemon_args(&[guest, "janet", session]).is_err());
+
+        assert!(daemon_args(&[session, "sess_demo"]).is_err());
+        for id in ["", " ", " sess_demo", "sess_demo "] {
+            assert!(daemon_args(&[guest, "janet", session, id]).is_err());
+        }
+        for unsupported in ["psychoscript", "python", "Janet"] {
+            assert!(daemon_args(&[guest, unsupported]).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_adoption_requires_matching_config_and_persistent_storage() {
+        let args = daemon_args(&["--adopt-legacy-guest", "monty"]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("cant.db")).unwrap();
+        let validate = |cfg: &CantConfig| args.validate(cfg, Some(dir.path().as_os_str()), None);
+        let mut cfg = CantConfig::default();
+        assert!(validate(&cfg).is_err());
+        cfg.language = GuestId::PsychoScript;
+        assert!(validate(&cfg).is_err());
+        cfg.language = GuestId::Monty;
+        validate(&cfg).unwrap();
+        cfg.persistence.enabled = false;
+        assert!(validate(&cfg).is_err());
+        daemon_args(&[])
+            .unwrap()
+            .validate(&cfg, None, None)
+            .unwrap();
+        cfg.persistence.enabled = true;
+        cfg.persistence_parse_error = true;
+        assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn legacy_adoption_never_falls_back_to_default_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        let args = daemon_args(&["--adopt-legacy-guest", "janet"]).unwrap();
+        let cfg = CantConfig::default();
+        let dir = tempfile::tempdir().unwrap();
+        let data = Some(dir.path().as_os_str());
+        assert!(args.validate(&cfg, data, None).is_err());
+        std::fs::File::create(dir.path().join("cant.db")).unwrap();
+        assert!(args.validate(&cfg, None, None).is_err());
+        for bad in [OsStr::new(""), OsStr::new(" "), OsStr::from_bytes(b"/\xff")] {
+            assert!(args.validate(&cfg, Some(bad), None).is_err());
+            assert!(args.validate(&cfg, data, Some(bad)).is_err());
+        }
+        assert!(args
+            .validate(&cfg, Some(OsStr::new("relative")), None)
+            .is_err());
+        let path = dir.path().join("config.json");
+        let config = Some(path.as_os_str());
+        assert!(args.validate(&cfg, data, config).is_err());
+        std::fs::write(&path, "{}").unwrap();
+        args.validate(&cfg, data, config).unwrap();
     }
 
     #[test]

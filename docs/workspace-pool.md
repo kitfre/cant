@@ -1,6 +1,8 @@
 # Pooled workspaces
 
-Cant can reuse local Git worktrees or jj workspaces for **trusted repositories**. This is not a sandbox: the history, build cache, and explicitly linked paths are shared. Do not use it for untrusted changes. `workspaces/*` leases are separate from room mounts and REPL data pins (`workspace/pin` in Janet, `workspace.pin` in Monty).
+Cant can reuse local Git worktrees or jj workspaces for **trusted repositories**. This is not a sandbox: the history, build cache, and explicitly linked paths are shared. Do not use it for untrusted changes. `workspaces/*` leases are separate from room mounts and REPL data pins (`workspace/pin` in Janet, `workspace.pin` in Monty, `cant().workspace.pin` in PsychoScript).
+
+Default to the mounted source checkout for shared work. Check for existing edits, assign disjoint files and name one integration owner. Use a pool for independent work, disposable experiments or isolation from existing edits.
 
 ## Configure the daemon
 
@@ -72,7 +74,7 @@ For both return hooks, `{branch}` and `CANT_POOL_BRANCH` name the actual checked
 
 `timeoutSecs` defaults to 120 (1–600). Cant runs hooks in a sanitized environment with minimal `CANT_POOL_*` variables and bounded stdout/stderr capture. On timeout, Cant signals the process group and waits for its direct child. If the caller cancels an acquisition, Cant lets the in-flight hook finish, then compensates for any undelivered lease.
 
-Native Git `inspect`, the Slots view and safe fast-forward `land` also work with sparse checkouts and checked-out slot branches. For a PR instead of local land, push the branch from the slot, verify the remote tip, then release, review and call `workspaces/discard` with `confirm: true` to return the worktree.
+Native Git `inspect`, the Slots view and safe fast-forward `land` also work with sparse checkouts and checked-out slot branches. For a PR instead of local land, push the branch from the slot when authorized, verify the remote tip, then release and review. Discard only with explicit approval to abandon the reviewed work.
 
 ## `cant pool` CLI
 
@@ -103,7 +105,13 @@ Review the latest slot version before **either** land or discard. Use `--session
 
 ## Lease lifecycle
 
-Prefer a bound session: `sessions/start` with `:workspace` in [Janet](../skills/pools/references/janet/index.md) or `sessions.start` with `workspace=` in [Monty](../skills/pools/references/monty/index.md). A bound session owns its cwd until stop, error, reset, removal or shutdown. Switching models transfers ownership; a completed turn does not release it. After a clean daemon restart, resuming the session re-leases its own non-quarantined slot (`Dirty(Edits/Conflict)`, `ReadyToLand`, or `Idle`) without resetting edits on disk. A released session cannot wake against a foreign, reused, or quarantined cwd. Start a new session instead. Never attach another session directly to a slot path or detach child processes from supervision. Commands are trusted: Cant does not inspect arbitrary argv for writes into other slots.
+For pooled work, prefer a bound session. Pass the mounted source path, never a slot path. Follow only the guide matching your live REPL:
+
+- [Janet](../skills/pools/references/janet/index.md): `sessions/start` with `:workspace`.
+- [Monty](../skills/pools/references/monty/index.md): `sessions.start` with `workspace=`.
+- [PsychoScript](../skills/pools/references/psychoscript/index.md): `cant().sessions.start` with `workspace: {task, baseRef}` on an authorized mixed host.
+
+A bound session owns its cwd until stop, error, reset, removal or shutdown. Switching models transfers ownership; a completed turn does not release it. After a clean daemon restart, resuming the session re-leases its own non-quarantined slot (`Dirty(Edits/Conflict)`, `ReadyToLand`, or `Idle`) without resetting edits on disk. A released session cannot wake against a foreign, reused, or quarantined cwd. Start a new session instead. Never attach another session directly to a slot path or detach child processes from supervision. Commands are trusted: Cant does not inspect arbitrary argv for writes into other slots.
 
 Closing blocks new writers, stops process groups, drains the runner, then inspects the slot. Clean work with no pending commits becomes `idle`; committed work can become `ready_to_land`; edits, unsafe state and unverifiable writers stay `dirty`. No reset on exit. In jj, finish commits with a clean scratch change. Review the exact slot version before land or confirmed discard. If it changed, inspect again; never retry blindly. `refresh` can recheck manual cleanup, not clear `writer_unverified` or replay an interrupted mutation. Preserve quarantined trees for operator recovery.
 
@@ -113,11 +121,11 @@ In jj, you can rewrite your own private linear stack (including `squash`, `split
 
 For `dirty (incomplete)` or `dirty (writer_unverified)`, `refresh` returns `RecoveryRequired`. Go straight to operator review. An `acquireCmd` failure before Cant claims a path quarantines the slot until confirmed `reset`.
 
-For other released slots, preserve any work you need, then run `cant pool refresh "$slot"` (Janet: `(workspaces/refresh slot)`; Monty: `workspaces.refresh(slot)`). Refresh reports the updated state and version without resetting the checkout. If Cant can verify the history again, the slot can return to `idle`, `ready_to_land`, or ordinary edits/conflict. Otherwise it stays `dirty`, for example `unsafe` after an in-slot jj rebase or `missing` if the lease's branch or bookmark was deleted.
+For other released slots, preserve any work you need, then run `cant pool refresh "$slot"` (Janet: `(workspaces/refresh slot)`; Monty: `workspaces.refresh(slot)`; PsychoScript: `cant().workspaces.refresh({slotId})`). Refresh reports the updated state and version without resetting the checkout. If Cant can verify the history again, the slot can return to `idle`, `ready_to_land`, or ordinary edits/conflict. Otherwise it stays `dirty`, for example `unsafe` after an in-slot jj rebase or `missing` if the lease's branch or bookmark was deleted.
 
 Confirmed discard accepts ready work, edits and conflicts. It can also return a registered `unsafe` or `missing` slot to `idle` when Cant can independently verify the checkout and its contents. Built-in recovery resets to the repository’s current reviewed base; an external `discardCmd` handles the return itself. This does not authorize landing unverified history. A missing ref is **not** a missing or replaced checkout directory; Cant refuses to reset an unverified directory.
 
-Use the **new** version, `--confirm`, and the bound `--session-id` or external `--lease-id-stdin` (Janet: `:expected-version`, `:confirm true`, and one of `:session-id` or `:lease-id`; Monty: `expected_version=`, `confirm=True`, and one of `session_id=` or `lease_id=`). If the checkout or reset base changed since review, inspect again before confirming.
+Use the **new** version, `--confirm`, and the bound `--session-id` or external `--lease-id-stdin` (Janet: `:expected-version`, `:confirm true`, and one of `:session-id` or `:lease-id`; Monty: `expected_version=`, `confirm=True`, and one of `session_id=` or `lease_id=`; PsychoScript: `expectedVersion`, `confirm: true`, and one of `sessionId` or `leaseId`). If the checkout or reset base changed since review, inspect again before confirming.
 
 ### Operator reset
 
@@ -127,7 +135,7 @@ If you intend to **discard the slot's work**, stop all writers (including extern
 cant pool reset "$slot" --version "$version" --confirm
 ```
 
-Reset needs no lease token. It is available to local operators via `cant pool reset` and to authorized room stewards via `(workspaces/reset slot :expected-version version :confirm true)` (Monty: `workspaces.reset(slot, expected_version=version, confirm=True)`). Confirmation attests that external writers have stopped; expiry alone is not proof. Reset accepts released, non-busy `dirty` or `ready_to_land` slots, including those with a missing lease ref or stray untracked/ignored files outside root `target/`. Live bindings and managed writer guards block it. Genuine path-safety refusals (such as unmanaged symlinks, hardlinks, replaced directories, or shared jj scratches) report the offending relative path and still require manual recovery. If the version changes or reset fails, inspect again rather than retrying blindly.
+Reset needs no lease token. It is available to local operators via `cant pool reset` and to authorized room stewards via `(workspaces/reset slot :expected-version version :confirm true)` (Monty: `workspaces.reset(slot, expected_version=version, confirm=True)`; PsychoScript: `cant().workspaces.reset({slotId, expectedVersion: version, confirm: true})`). Confirmation attests that external writers have stopped; expiry alone is not proof. Reset accepts released, non-busy `dirty` or `ready_to_land` slots, including those with a missing lease ref or stray untracked/ignored files outside root `target/`. Live bindings and managed writer guards block it. Genuine path-safety refusals (such as unmanaged symlinks, hardlinks, replaced directories, or shared jj scratches) report the offending relative path and still require manual recovery. If the version changes or reset fails, inspect again rather than retrying blindly.
 
 For external pools, if a return has started (`returning`) or the worktree is missing, confirmed `reset` reconciles only Cant’s journal and the slot’s shared Git pin. It neither modifies the path nor replays hooks: the pool may already have reassigned the worktree in place.
 

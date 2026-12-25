@@ -194,10 +194,11 @@ mod tests {
         let path = dir.path().join("rpc");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let target = Target::select(managed).unwrap();
-        let endpoint = Endpoint::Agy {
+        let client = janet::Client::agy_for_test(target);
+        let endpoint = Endpoint::Guarded {
             path: &path,
-            target: &target,
-            guest: GuestId::Janet,
+            client: &client,
+            disabled: &[],
         };
         for accepted in [true, false] {
             let server = async {

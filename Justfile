@@ -31,4 +31,4 @@ build-psychoscript:
 
 test-psychoscript: build-psychoscript
     cd crates/lang-psychoscript/runner && bun run typecheck && bun test
-    just test --target-dir target --test psychoscript_host -- --ignored
+    just test --target-dir target --test psychoscript_host --test psychoscript_mcp -- --ignored

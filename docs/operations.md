@@ -2,7 +2,9 @@
 
 ## Switching languages
 
-A daemon runs one guest runtime at a time: `janet` (default), `monty`, or the optional [standalone `psychoscript` guest](psychoscript.md). Use lowercase IDs; `python` and `javascript` are program formats, not selectors. The managed client instructions below apply to Janet and Monty.
+In single-guest mode, the daemon runs `janet` (default), `monty`, or the optional [standalone `psychoscript` guest](psychoscript.md). Use lowercase IDs; `python` and `javascript` are program formats, not selectors. The steps below switch between Janet and Monty.
+
+For [mixed mode](psychoscript.md#opt-into-a-mixed-host), keep `"language": "janet"` and enable `"mixedGuests": true`. Select PsychoScript for room REPLs and new [managed sessions](psychoscript.md#managed-javascript-sessions) without changing the primary. Disable mixed mode before switching to Monty.
 
 1. Save anything you need from live sessions and finish running jobs first. Merge `"language": "monty"` (or `"janet"`) into the top-level config file (`$CANT_CONFIG` or `~/.config/cant/config.json`).
 2. From a terminal with the intended binary and environment, run `cant restart --drain 30`. This replaces the daemon on that socket, waiting up to 30 seconds for admitted turns (work still running can be interrupted). Editing config alone doesn't switch a running daemon.
@@ -10,6 +12,21 @@ A daemon runs one guest runtime at a time: `janet` (default), `monty`, or the op
 4. Reopen interactive terminals, restart MCP bridges and their clients, and reload Pi (`/reload`, or restart Pi for environment changes). Refresh cached plugins after upgrades. Clients pin the language for their lifetime — wait for fresh tool help and don't resend old source on a timeout or mismatch. In a managed room, refresh [skills and processes](context-and-skills.md#skills-catalog--cross-harness-delivery) too.
 
 **Roll back** by setting `"language": "janet"`, restarting and refreshing clients the same way, then checking `cant repl --language janet '(+ 2 3)'`. Use the **new binaries** in both directions.
+
+### Managed sessions and upgrades
+
+New managed sessions keep the guest they started with. Switching the daemon does **not** convert them: sessions pinned to another guest stay paused until that guest is available again. Standalone REPL workspaces are separate.
+
+**Before upgrading**, finish running work, stop clients that might auto-start Cant, and run `cant shutdown`. With Cant stopped, back up the entire private state directory, including its key. Never point old binaries at the upgraded database; restore the matching backup first if you need to downgrade.
+
+Databases from before schema v28 did not record the managed guest. Normal startup leaves those sessions unpinned and paused. Cant never guesses from config, transcripts or checkpoints. If you're unsure of the original guest, leave the session paused.
+
+With Cant stopped, check the socket and config. Enable persistence and set `language` to the guest you're confirming (`janet` or `monty`). If set, `CANT_CONFIG` must be a UTF-8 path to an existing file. **Explicitly set `CANT_DATA_DIR`** to the absolute UTF-8 path of the original state directory containing `cant.db` (not the backup), even if you normally use the default. Replace `/workspace/demo/state` below with that directory. Choose **one** foreground start:
+
+- **One or more sessions**, for example `CANT_DATA_DIR=/workspace/demo/state cant daemon --adopt-legacy-guest janet --adopt-legacy-session sess_demo --adopt-legacy-session sess_next`. Repeat `--adopt-legacy-session` once per exact ID. Only those sessions are pinned. If any ID is missing, repeated or already pinned, startup fails and none of the requested pins are applied. Explicit IDs resolve conflicting checkpoint languages in favor of the guest you name without deleting or converting checkpoints.
+- **Bulk**, for example `CANT_DATA_DIR=/workspace/demo/state cant daemon --adopt-legacy-guest monty`. Use this only if you're sure **all** eligible legacy sessions used that guest, including those with no checkpoints. Sessions that own a checkpoint for a different guest are skipped. For mixed histories, use explicit IDs instead.
+
+Confirmation is permanent and happens during startup, before session recovery. It cannot change an existing pin. Omit both flags on subsequent normal starts; don't add them to a service definition.
 
 ### Trying Monty without changing your normal daemon
 
@@ -36,7 +53,7 @@ For an interactive session, insert `cant repl` before `cant shutdown`. If the de
 
 - **Parallel daemons:** Use `--socket PATH` or `CANT_SOCKET` to target a daemon. A different socket alone does **not** isolate durable state — give each daemon its own absolute `CANT_CONFIG`, `CANT_SOCKET`, and `CANT_DATA_DIR`. Working files and user permissions are still shared.
 - **Troubleshooting:** Check `command -v cant` in the launching environment; use an absolute path if another installation shadows it. The daemon locates its sibling `cant-janet-runner` or `cant-monty-runner` beside `cant` (`CANT_MONTY_RUNNER` overrides Monty). An invalid `language` is an error, never a silent fallback. Reinstall missing or mismatched runners together. A reachable socket alone doesn't prove evaluation works; if a restart is slow, check `cant status` and the expected socket before issuing another command. Don't switch interpreters to recover a failed request.
-- **Custom clients:** Require exactly one supported ID in `Ping`'s `languages` reply. Carry it explicitly on workspace keys, including for inspection, reset, and close. If the route changes, reconnect and obtain fresh help rather than guessing a language or replaying a request.
+- **Custom clients:** Expect a single supported ID in `Ping`'s `languages` reply. It identifies the primary, which may differ from the guest in a room or managed session. For room REPLs on mixed hosts, use the [observed route](psychoscript.md#local-operator-protocol). Carry the selected guest explicitly on workspace keys, including for inspection, reset, and close. If the route changes, reconnect and obtain fresh help rather than guessing a language or replaying a request.
 
 ## Janet packaging & replay-free upgrades
 
@@ -46,5 +63,5 @@ For reproducible release packaging with a compile-time SHA-256 digest pin and re
 
 - **Build:** Run [the package builder](../scripts/package-janet.py) from an approved clean checkout with a prefetched crates.io registry in an offline sandbox, retain the printed digest separately, and run [package acceptance](../scripts/test-package-janet.py) before installing all three binaries (`cant`, `cant-janet-runner`, `cant-monty-runner`) together. Keep the license notices.
 - **Upgrade without replay:** Keep the installed release's full package directory and its independently recorded digest. For a compatible update, mount that directory read-only at `/previous`. Pass `--upgrade-from /previous --expect-previous DIGEST` to the builder and `--expect-previous DIGEST` to candidate acceptance. This carries forward the exact Janet runner and authorizes earlier releases in that package's lineage (up to 64) as checkpoint producers. Acceptance saves a definition with the old host, restores and updates it with the new one, then restarts again. Keep the new package and receipt for the next update. A fresh build does **not** import old workspaces. If compatibility checks fail, keep the old installation and backup; never reset just to try an upgrade.
-- **Switch & backup:** Finish work first. With Cant stopped, back up the entire private state directory including its key. Use a pre-existing, owned `0700` directory (absolute `CANT_DATA_DIR`), merge `"language": "janet"` into config, start the packaged daemon, and verify `cant ping` and `(doc files/read)`. To roll back, restore the previous selector on the **new** binaries, not an older reader of the v23 database.
+- **Switch & backup:** Finish work first. With Cant stopped, back up the entire private state directory including its key. Use a pre-existing, owned `0700` directory (absolute `CANT_DATA_DIR`), merge `"language": "janet"` into config, start the packaged daemon, and verify `cant ping` and `(doc files/read)`. To roll back, restore the previous selector on the **new** binaries, not an older reader of the upgraded database.
 - **Checkpoints & recovery:** Checkpoints are bounded (128 rows, at most 32 MiB). History, result IDs, and captured output are not restored. Heed live-only warnings. If state is lost, check external effects before explicitly discarding the workspace with `--op reset`. Treat definitions and backups as private data.

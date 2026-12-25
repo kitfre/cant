@@ -8,18 +8,19 @@ use crate::capability::{
     Arguments, CallContext, Capability, CapabilityCatalog, CapabilityMeta, FileCoverageLedger,
 };
 use crate::comms::CommsHub;
+use crate::config::GuestId;
 use crate::executor::{
     encode_execution, ConsoleEntry, Dispatch, ExecutorError, PrepareError, RunnerExecutor,
 };
 use crate::jobs::JobManager;
-use crate::language::{BindingPlan, GuestLanguage};
+use crate::language::{BindingPlan, GuestLanguage, Language};
 use crate::sessions::driver::InteractiveLaunchConfig;
 use crate::sessions::reply_routes::Snapshot;
-use crate::sessions::{ReplAdmission, SessionManager};
+use crate::sessions::{JanetObservation, ReplAdmission, SessionManager};
 use crate::store::{RestartEvent, StateStore};
 use cant_protocol::daemon::{
-    ReplLaunchId, ReplRequest, ReplRoomRoute, ReplToolResponse, RestartReason, WorkspaceKey,
-    WorkspaceSummary,
+    AdapterScope, ReplLaunchId, ReplRequest, ReplRoomRoute, ReplToolResponse, RestartReason,
+    WorkspaceKey, WorkspaceSummary,
 };
 use cant_protocol::display::Display;
 use cant_protocol::runner::{
@@ -27,6 +28,7 @@ use cant_protocol::runner::{
     MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
 };
 use catalog::{CallCatalog, GenerationContracts, WorkspaceCatalog};
+pub(crate) use janet::ManagedWorkspaces;
 #[doc(hidden)]
 pub use janet::WorkspaceCheckpointStats;
 use serde_json::{json, Value};
@@ -53,12 +55,13 @@ struct Submission {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct WorkspaceLiveState {
-    generation: u64,
+pub(crate) struct WorkspaceLiveState {
+    pub(crate) generation: u64,
     active: bool,
-    usage: Option<RunnerUsage>,
-    durability: Option<&'static str>,
-    approx_bytes: Option<u64>,
+    pub(crate) usage: Option<RunnerUsage>,
+    pub(crate) durable_evaluations: u64,
+    pub(crate) durability: Option<&'static str>,
+    pub(crate) approx_bytes: Option<u64>,
 }
 
 impl Default for WorkspaceLiveState {
@@ -67,6 +70,7 @@ impl Default for WorkspaceLiveState {
             generation: 1,
             active: false,
             usage: None,
+            durable_evaluations: 0,
             durability: None,
             approx_bytes: None,
         }
@@ -76,25 +80,38 @@ impl Default for WorkspaceLiveState {
 /// Synchronized snapshot view of a workspace, shared with listings and capability calls.
 /// `generation`, `active`, and `usage` update under one short lock so concurrent readers
 /// never observe a new generation paired with the prior generation's usage.
-#[derive(Default)]
 pub struct WorkspaceMeta {
     session_id: String,
     cwd: String,
     workspace_id: String,
-    language: &'static str,
+    pub(crate) language: Language,
     state: std::sync::Mutex<WorkspaceLiveState>,
     contracts: std::sync::Mutex<GenerationContracts>,
     managed: Option<(ReplLaunchId, crate::store::janet::ScopeGuard)>,
 }
 
+#[cfg(test)]
+impl Default for WorkspaceMeta {
+    fn default() -> Self {
+        Self::new(
+            String::new(),
+            Path::new(""),
+            String::new(),
+            crate::language::JANET,
+        )
+    }
+}
+
 impl WorkspaceMeta {
-    fn new(session_id: String, cwd: &Path, workspace_id: String, language: &'static str) -> Self {
+    fn new(session_id: String, cwd: &Path, workspace_id: String, language: Language) -> Self {
         Self {
             session_id,
             cwd: cwd.to_string_lossy().into_owned(),
             workspace_id,
             language,
-            ..Self::default()
+            state: Default::default(),
+            contracts: Default::default(),
+            managed: None,
         }
     }
 
@@ -104,28 +121,30 @@ impl WorkspaceMeta {
         self.managed.as_ref().map(|(id, scope)| (id, scope))
     }
 
-    fn set_state(
+    fn adapter_registrations(
         &self,
-        generation: u64,
-        active: bool,
-        usage: Option<RunnerUsage>,
-        durability: Option<&'static str>,
-        approx_bytes: Option<u64>,
-    ) {
-        let mut state = self.state.lock().unwrap();
-        state.generation = generation;
-        state.active = active;
-        state.usage = usage;
-        state.durability = durability;
-        state.approx_bytes = approx_bytes;
+        adapters: &AdapterHub,
+    ) -> Vec<(AdapterScope, Arc<dyn Capability>)> {
+        if let Some((id, _)) = self.managed_caller() {
+            adapters.managed_registrations(id)
+        } else if self.language.is_psychoscript() {
+            // Neither a plain key nor a room route proves a managed launch.
+            Vec::new()
+        } else {
+            adapters.scoped_registrations(Some(&self.session_id))
+        }
+    }
+
+    pub(crate) fn live_state(&self) -> WorkspaceLiveState {
+        *self.state.lock().unwrap()
     }
 
     pub(crate) fn snapshot(&self) -> WorkspaceSummary {
-        let state = *self.state.lock().unwrap();
+        let state = self.live_state();
         WorkspaceSummary {
             session_id: self.session_id.clone(),
             cwd: self.cwd.clone(),
-            language: self.language.into(),
+            language: self.language.id.into(),
             workspace_id: self.workspace_id.clone(),
             generation: state.generation,
             active: state.active,
@@ -221,7 +240,7 @@ impl ReplWorkspace {
         Ok(())
     }
 
-    fn new(key: WorkspaceKey, manager: &ReplManager) -> Self {
+    fn new(key: WorkspaceKey, manager: &ReplManager, language: Arc<dyn GuestLanguage>) -> Self {
         let WorkspaceKey {
             session_id,
             cwd,
@@ -235,7 +254,7 @@ impl ReplWorkspace {
             session_id.clone(),
             &cwd,
             workspace_id.clone(),
-            manager.language.identity().id,
+            language.identity(),
         ));
         Self {
             workspace_id,
@@ -243,7 +262,7 @@ impl ReplWorkspace {
             cwd,
             disabled_namespaces,
             worker_driver,
-            language: Arc::clone(&manager.language),
+            language,
             catalog: Arc::clone(&manager.catalog),
             adapters: Arc::clone(&manager.adapters),
             jobs: Arc::clone(&manager.jobs),
@@ -274,17 +293,15 @@ impl ReplWorkspace {
         if let Some(usage) = executor.and_then(RunnerExecutor::usage) {
             self.usage = Some(usage);
         }
-        let (durability, approx_bytes) = match &self.durable {
-            Some(d) => (Some(d.durability_label()), d.approx_bytes()),
-            None => (None, None),
-        };
-        self.meta.set_state(
-            self.generation,
+        let durable = self.durable.as_ref();
+        *self.meta.state.lock().unwrap() = WorkspaceLiveState {
+            generation: self.generation,
             active,
-            self.usage,
-            durability,
-            approx_bytes,
-        );
+            usage: self.usage,
+            durable_evaluations: durable.map_or(0, janet::Durable::completed_evaluations),
+            durability: durable.map(janet::Durable::durability_label),
+            approx_bytes: durable.and_then(janet::Durable::approx_bytes),
+        };
     }
 
     fn record_restart(&self, reason: RestartReason, usage: Option<RunnerUsage>) {
@@ -593,15 +610,10 @@ impl ReplWorkspace {
         rows: Vec<cant_protocol::runner::MountedPrelude>,
         contracts: &mut GenerationContracts,
     ) -> CallCatalog {
-        let legacy = || self.adapters.scoped_registrations(Some(&self.session_id));
-        let registrations = self
-            .meta
-            .managed_caller()
-            .map_or_else(legacy, |(id, _)| self.adapters.managed_registrations(id));
         CallCatalog::plan(
             &self.catalog,
             self.language.as_ref(),
-            registrations,
+            self.meta.adapter_registrations(&self.adapters),
             rows,
             reply,
             disabled,
@@ -623,7 +635,7 @@ impl ReplWorkspace {
             &self.disabled_namespaces,
             self.sessions
                 .preludes
-                .snapshot()
+                .snapshot_for(self.language.identity())
                 .map_err(|_| WorkspaceLoss::CatalogChanged)?,
             &mut contracts,
         );
@@ -658,7 +670,6 @@ impl ReplWorkspace {
         } = catalog;
         self.installed_catalog = Some(installed);
         *self.meta.contracts.lock().unwrap() = contracts;
-        self.sync_meta();
 
         let ctx = CallContext {
             cwd: self.cwd.clone(),
@@ -804,7 +815,7 @@ impl ReplWorkspace {
             .unwrap()
             .prepare_with_checkpoint(
                 execution,
-                self.sessions.language,
+                self.language.identity(),
                 std::mem::take(&mut catalog.preludes),
                 checkpoint_mode,
             )
@@ -820,6 +831,9 @@ impl ReplWorkspace {
             Err(PrepareError::Startup(error)) => Err(error),
             Ok(prepared) => Ok(prepared),
         };
+        // Publish the last completed submission before begin_durable installs
+        // its cancellation sentinel. In-cell stats must not see that as loss.
+        self.sync_meta();
         let (attempt, readonly_ticket) = if self.durable.is_some() && is_eval {
             let (Ok(run), Some(reservations)) = (&prepared, reservations) else {
                 return self.janet_loss(WorkspaceLoss::Cancelled);
@@ -1203,14 +1217,26 @@ pub(crate) enum ReplTarget<'a> {
     Managed(&'a ReplLaunchId),
 }
 
-// Language is fixed by the manager. A route epoch proves freshness at
-// admission; only the stable partition belongs in the workspace key.
+pub(crate) struct AdmittedRequest<'a> {
+    pub request: &'a ReplRequest,
+    pub language: Language,
+}
+
+// A route epoch proves freshness at admission; only the stable partition
+// belongs in the workspace key.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct SlotKey {
+    guest: &'static str,
     sid: String,
     cwd: String,
     partition: crate::store::janet::Partition,
 }
+impl SlotKey {
+    fn matches(&self, key: &WorkspaceKey) -> bool {
+        self.guest == key.language && self.sid == key.session_id && self.cwd == key.cwd
+    }
+}
+
 type Slots = Mutex<HashMap<SlotKey, WorkspaceSlot>>;
 struct WorkspaceSlot {
     watch: Option<janet::Watch>,
@@ -1227,10 +1253,11 @@ impl WorkspaceSlot {
     }
 }
 
-/// Manages isolated workspaces by original session, cwd and optional room.
+/// Manages isolated workspaces by guest, original session, cwd and optional room.
 pub struct ReplManager {
     pub(crate) pool_config: crate::config::CantConfig,
     language: Arc<dyn GuestLanguage>,
+    additional_guest: Option<Arc<dyn GuestLanguage>>,
     catalog: Arc<CapabilityCatalog>,
     adapters: Arc<AdapterHub>,
     jobs: Arc<JobManager>,
@@ -1297,18 +1324,53 @@ impl ReplManager {
         store: Arc<StateStore>,
         launch: InteractiveLaunchConfig,
     ) -> Self {
+        Self::build(language, None, catalog, adapters, jobs, store, launch)
+    }
+
+    /// Explicit mixed-host opt-in. Make both guests known during session restore,
+    /// without changing the primary guest for ordinary daemon requests.
+    #[doc(hidden)]
+    pub fn with_mixed_guests(
+        primary: Arc<dyn GuestLanguage>,
+        js: Arc<dyn GuestLanguage>,
+        catalog: Arc<CapabilityCatalog>,
+        adapters: Arc<AdapterHub>,
+        jobs: Arc<JobManager>,
+        store: Arc<StateStore>,
+        launch: InteractiveLaunchConfig,
+    ) -> Result<Self, String> {
+        if primary.identity().id != GuestId::Janet.as_str()
+            || js.identity().id != GuestId::PsychoScript.as_str()
+        {
+            return Err("Expected a Janet primary and a PsychoScript guest.".into());
+        }
+        Self::build(primary, Some(js), catalog, adapters, jobs, store, launch)
+            .with_durable_checkpoints()
+    }
+
+    fn build(
+        language: Arc<dyn GuestLanguage>,
+        additional_guest: Option<Arc<dyn GuestLanguage>>,
+        catalog: Arc<CapabilityCatalog>,
+        adapters: Arc<AdapterHub>,
+        jobs: Arc<JobManager>,
+        store: Arc<StateStore>,
+        launch: InteractiveLaunchConfig,
+    ) -> Self {
         let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
-        let sessions = Arc::new(SessionManager::build(
+        let sessions = Arc::new(SessionManager::build_with_languages(
             Arc::clone(&comms),
             launch,
             Some(Arc::clone(&store)),
             Arc::clone(&jobs),
             language.identity(),
+            additional_guest.as_ref().map(|guest| guest.identity()),
         ));
         let budgets = store.persistence_config().repl_budgets();
         Self {
             pool_config: Default::default(),
             language,
+            additional_guest,
             catalog,
             adapters,
             jobs,
@@ -1335,8 +1397,9 @@ impl ReplManager {
         if let Some(notice) = notice {
             eprintln!("[cantd] {notice}");
         }
-        let manager = Self::with_launch(
+        let manager = Self::build(
             self.language.clone(),
+            self.additional_guest.clone(),
             self.catalog.clone(),
             self.adapters.clone(),
             Arc::new(JobManager::new(self.jobs.drivers.clone())),
@@ -1352,6 +1415,7 @@ impl ReplManager {
         } else {
             manager
         };
+
         Ok(Arc::new(manager))
     }
 
@@ -1408,25 +1472,58 @@ impl ReplManager {
         &self.adapters
     }
 
-    pub(crate) fn require_language(&self, requested: &str) -> Result<(), String> {
-        let language = self.language.identity();
+    pub(crate) fn mixed_guests(&self) -> bool {
+        self.additional_guest.is_some()
+    }
+
+    fn provider(&self, id: &str) -> Result<&Arc<dyn GuestLanguage>, String> {
+        std::iter::once(&self.language)
+            .chain(&self.additional_guest)
+            .find(|p| p.identity().id == id)
+            .ok_or_else(|| {
+                format!("Requested REPL language '{id}' is not available in this manager.")
+            })
+    }
+
+    fn require_guest(&self, language: Language, requested: &str) -> Result<(), String> {
         if requested != language.id {
+            if self.additional_guest.is_some() {
+                return Err(format!(
+                    "Requested REPL language '{requested}', but this workspace requires {}.",
+                    language.name
+                ));
+            }
             return Err(format!(
                 "Requested REPL language '{requested}', but this daemon runs {}. Reload the client or restart Cant after changing the configured language.",
                 language.name
             ));
         }
-        if language.standalone_only() && !self.checkpoints {
-            return Err(format!("{} requires durable checkpoints.", language.name));
+        if language.is_psychoscript() {
+            if !self.checkpoints {
+                return Err(format!("{} requires durable checkpoints.", language.name));
+            }
+            return Ok(());
         }
         self.sessions.preludes.ready()
     }
 
-    // Use the same restrictions for discovery, execution bindings and host dispatch.
-    fn disabled_namespaces(&self, requested: &[String]) -> Vec<String> {
+    // Only a verified launch or room route exposes JS orchestration. Room callers
+    // retain their usual visibility (including public and unbound sessions), not
+    // the managed writer's adapters or replies. Plain and ToolInfo stay restricted.
+    fn disabled_namespaces(
+        language: Language,
+        requested: &[String],
+        observation: Option<&JanetObservation>,
+    ) -> Vec<String> {
         let mut disabled = requested.to_vec();
-        if self.language.identity().standalone_only() {
-            disabled.extend(["agents", "sessions", "ctx.branch", "room.setFn"].map(String::from));
+        if language.is_psychoscript() {
+            if !matches!(
+                observation,
+                Some(JanetObservation::Managed(_) | JanetObservation::Room(_))
+            ) {
+                disabled.extend(["agents", "sessions", "ctx.branch"].map(String::from));
+            }
+            disabled.push("room.setFn".into());
         }
         disabled
     }
@@ -1457,6 +1554,21 @@ impl ReplManager {
             .map(|(reply, ())| reply)
     }
 
+    /// Explicit in-process selection only. A workspace key can confirm the
+    /// caller's choice but never authorize a different provider.
+    #[doc(hidden)]
+    pub async fn run_guest(
+        &self,
+        guest: GuestId,
+        key: WorkspaceKey,
+        request: ReplRequest,
+    ) -> Result<ReplToolResponse, String> {
+        let provider = self.provider(guest.as_str())?;
+        self.run_with_provider(provider, key, request, ReplTarget::Plain, |_, _| ())
+            .await
+            .map(|(reply, ())| reply)
+    }
+
     #[doc(hidden)]
     pub async fn run_attached(
         &self,
@@ -1473,17 +1585,53 @@ impl ReplManager {
     /// lock, even a guest error returns a reply paired with the caller's receipt.
     pub(crate) async fn run_target<T>(
         &self,
+        key: WorkspaceKey,
+        request: ReplRequest,
+        target: ReplTarget<'_>,
+        on_admitted: impl FnOnce(ReplAdmission<'_>, AdmittedRequest<'_>) -> T,
+    ) -> Result<(ReplToolResponse, T), String> {
+        // Only a live launch or an observed room route selects a secondary
+        // provider. The caller's key can confirm the selection, not change it.
+        let provider = match target {
+            ReplTarget::Room(route) if self.mixed_guests() => {
+                match self.comms.room_backend(&key.session_id, route)? {
+                    Some(backend) => self.provider(backend.as_str())?,
+                    None => &self.language,
+                }
+            }
+            ReplTarget::Managed(launch) if self.checkpoints => {
+                let language = self.sessions.managed_launch_language(
+                    &key.session_id,
+                    &key.cwd,
+                    &key.worker_driver,
+                    launch,
+                )?;
+                self.provider(language.id)?
+            }
+            _ => &self.language,
+        };
+        self.run_with_provider(provider, key, request, target, on_admitted)
+            .await
+    }
+
+    async fn run_with_provider<T>(
+        &self,
+        provider: &Arc<dyn GuestLanguage>,
         mut key: WorkspaceKey,
         request: ReplRequest,
         target: ReplTarget<'_>,
-        on_admitted: impl FnOnce(ReplAdmission<'_>, &ReplRequest) -> T,
+        on_admitted: impl FnOnce(ReplAdmission<'_>, AdmittedRequest<'_>) -> T,
     ) -> Result<(ReplToolResponse, T), String> {
-        self.require_language(&key.language)?;
+        let language = provider.identity();
+        self.require_guest(language, &key.language)?;
         if key.env.contains_key("CANT_REPL_LAUNCH") {
             return Err("REPL launch must not be forwarded in the workspace environment.".into());
         }
-        if self.language.identity().standalone_only() && !matches!(target, ReplTarget::Plain) {
-            return Err("Only standalone REPL requests are supported by this guest.".into());
+        if language.is_psychoscript()
+            && (matches!(target, ReplTarget::Attached(_))
+                || (matches!(target, ReplTarget::Room(_)) && !self.mixed_guests()))
+        {
+            return Err("Room and attached REPL requests are not supported by this guest.".into());
         }
         let checkpoints = self.checkpoints;
         let attached = match target {
@@ -1498,24 +1646,32 @@ impl ReplManager {
         };
         let sid = key.session_id.clone();
         // Capture before waiting behind another submission, never borrow a later turn.
-        let reply = self.sessions.reply_routes.snapshot(&sid);
+        let reply = if language.is_psychoscript() && !matches!(target, ReplTarget::Managed(_)) {
+            Snapshot::default()
+        } else {
+            self.sessions.reply_routes.snapshot(&sid)
+        };
         let cwd_path = PathBuf::from(&key.cwd);
         // Resolve a live managed Codex thread identity (`codex-<thread>`) to its active
         // managed `sess_...` ID for pool admission and job delivery. Keep the
         // original workspace identity for MCP history and statusline keying.
         let pool_sid = self.sessions.resolve_live_codex_session(&key.session_id);
+        if !checkpoints {
+            self.sessions
+                .check_legacy_guest(pool_sid.as_deref().unwrap_or(&sid), language)?;
+        }
         let _writer = self.sessions.pool().guard_repl(
             pool_sid.as_deref().unwrap_or(&key.session_id),
             Path::new(&key.cwd),
         )?;
         let intent = if self.checkpoints {
-            janet::Intent::capture(&self.sessions, &request)?
+            janet::Intent::capture(&self.sessions, &request, language)?
         } else {
             None
         };
         let selection = if self.checkpoints {
             Some(
-                self.select_janet(&mut key, pool_sid.as_deref(), &_writer, target)
+                self.select_janet(language, &mut key, pool_sid.as_deref(), &_writer, target)
                     .await?,
             )
         } else {
@@ -1523,6 +1679,7 @@ impl ReplManager {
         };
         let scope = selection.as_ref().map(|s| &s.scope);
         let map_key = SlotKey {
+            guest: language.id,
             sid: sid.clone(),
             cwd: key.cwd.clone(),
             partition: scope.map_or(crate::store::janet::Partition::Unbound, |s| {
@@ -1531,7 +1688,11 @@ impl ReplManager {
         };
         // Forward only this caller's environment; never retain it in the workspace.
         let incoming_env = std::mem::take(&mut key.env);
-        let disabled_namespaces = self.disabled_namespaces(&key.disabled_namespaces);
+        let disabled_namespaces = Self::disabled_namespaces(
+            language,
+            &key.disabled_namespaces,
+            selection.as_ref().map(|s| &s.observation),
+        );
         let driver = key.worker_driver.clone();
         let workspace = {
             let mut guard = self.workspaces.lock().await;
@@ -1561,7 +1722,7 @@ impl ReplManager {
                         let mut watch = None;
                         let mut meta = None;
                         let workspace = Arc::new_cyclic(|weak| {
-                            let mut ws = ReplWorkspace::new(key, self);
+                            let mut ws = ReplWorkspace::new(key, self, provider.clone());
                             ws.weak_self = weak.clone();
                             watch = selection.as_ref().map(|selected| {
                                 janet::Watch::install(
@@ -1596,12 +1757,13 @@ impl ReplManager {
             } => Some((code.clone(), tool_summary.clone())),
             _ => None,
         };
-        let admitted = if let Some(owner) = scope {
+        let admitted = if let Some(selected) = &selection {
             let pending = janet::Pending {
                 slots: &self.workspaces,
                 key: &map_key,
                 workspace: &workspace,
-                owner,
+                owner: &selected.scope,
+                observation: &selected.observation,
                 attached,
                 disabled: &disabled_namespaces,
             };
@@ -1631,7 +1793,13 @@ impl ReplManager {
         }
         let admission = ReplAdmission::Plain(&sid);
         let admission = scope.map_or(admission, ReplAdmission::Janet);
-        let receipt = on_admitted(admission, &request);
+        let receipt = on_admitted(
+            admission,
+            AdmittedRequest {
+                request: &request,
+                language,
+            },
+        );
         let frame_sid = pool_sid.unwrap_or_else(|| sid.clone());
         let register = !is_close;
         let register = register
@@ -1664,7 +1832,7 @@ impl ReplManager {
             let summary = derive_repl_frame_summary(&code, tool_summary.as_deref());
             let body = format!(
                 "```{}\n{}\n```\n\n{}",
-                self.language.identity().program_format,
+                language.program_format,
                 code.trim(),
                 resp.text.trim()
             );
@@ -1719,21 +1887,16 @@ impl ReplManager {
         Ok((resp, receipt))
     }
 
-    #[cfg(test)]
     async fn workspace_mutex_for_test(
         &self,
         key: &WorkspaceKey,
     ) -> Option<Arc<Mutex<ReplWorkspace>>> {
-        let map_key = SlotKey {
-            sid: key.session_id.clone(),
-            cwd: key.cwd.clone(),
-            partition: crate::store::janet::Partition::Unbound,
-        };
         self.workspaces
             .lock()
             .await
-            .get(&map_key)
-            .map(|slot| Arc::clone(&slot.workspace))
+            .iter()
+            .find(|(k, _)| k.matches(key) && k.partition == crate::store::janet::Partition::Unbound)
+            .map(|(_, slot)| Arc::clone(&slot.workspace))
     }
 
     pub async fn list_workspaces(&self) -> Vec<WorkspaceSummary> {
@@ -1751,8 +1914,11 @@ impl ReplManager {
         disabled_namespaces: &[String],
         session_id: Option<&str>,
     ) -> Result<(String, Value), String> {
-        self.require_language(language_id)?;
-        let lang = self.language();
+        let lang = self.provider(language_id)?.as_ref();
+        self.require_guest(lang.identity(), language_id)?;
+        if lang.identity().is_psychoscript() && session_id.is_some() {
+            return Err("PsychoScript discovery does not accept a session ID.".into());
+        }
         // Discovery has neither an authenticated launch nor a checkpoint.
         // Never consult a SID's providers, reply route or reservations here.
         let external = !self.checkpoints;
@@ -1777,7 +1943,7 @@ impl ReplManager {
         } else {
             vec![]
         };
-        let rows = self.sessions.preludes.snapshot()?;
+        let rows = self.sessions.preludes.snapshot_for(lang.identity())?;
         if self.checkpoints {
             GenerationContracts::check_builtins(&self.catalog, lang, &rows)?;
         }
@@ -1787,7 +1953,7 @@ impl ReplManager {
             adapters,
             rows,
             &reply,
-            &self.disabled_namespaces(disabled_namespaces),
+            &Self::disabled_namespaces(lang.identity(), disabled_namespaces, None),
             &mut contracts,
         );
         // No source or runner handshake is available here. Don't advertise an
@@ -1797,7 +1963,7 @@ impl ReplManager {
                 "r1",
                 RunnerExecution {
                     program: Program {
-                        format: self.language.identity().program_format.into(),
+                        format: lang.identity().program_format.into(),
                         source: String::new(),
                         repl: Some(RunnerReplOp::Eval {
                             submission_id: Some(1),
@@ -2244,6 +2410,7 @@ mod tests {
                 env: BTreeMap::new(),
             },
             &mgr,
+            mgr.language.clone(),
         )
     }
 
@@ -2838,6 +3005,36 @@ mod tests {
         assert!(rows.as_array().unwrap()[2..].iter().all(Value::is_null));
     }
 
+    #[test]
+    fn psychoscript_orchestration_requires_a_routed_workspace_and_respects_disables() {
+        use crate::{capability::is_path_disabled, language::TEST_PSYCHOSCRIPT};
+        use cant_protocol::daemon::ReplRouteEpoch;
+
+        let launch = JanetObservation::Managed(ReplLaunchId("demo".into()));
+        let room = JanetObservation::Room(ReplRoomRoute {
+            channel_id: "ch-1".into(),
+            epoch: ReplRouteEpoch("current".into()),
+        });
+        let requested = ["sessions/prompt".into(), "agents.start".into()];
+        for (route, allowed) in [
+            (None, false),
+            (Some(&JanetObservation::Direct), false),
+            (Some(&launch), true),
+            (Some(&room), true),
+        ] {
+            let disabled = ReplManager::disabled_namespaces(TEST_PSYCHOSCRIPT, &requested, route);
+            let enabled =
+                |name: &str| !is_path_disabled(&crate::capability::tool_path(name), &disabled);
+            for name in ["sessions.list", "ctx.branch", "agents.run"] {
+                assert_eq!(enabled(name), allowed, "{name}");
+            }
+            for name in ["sessions.prompt", "agents.start", "room.setFn"] {
+                assert!(!enabled(name), "{name}");
+            }
+            assert!(enabled("jobs.list"));
+        }
+    }
+
     #[tokio::test]
     async fn managed_target_and_forwarded_stamp_never_downgrade_to_plain() {
         let mgr = ReplManager::for_test();
@@ -2846,7 +3043,7 @@ mod tests {
         }))
         .unwrap();
         let launch = ReplLaunchId(Uuid::new_v4().to_string());
-        let reject = |_: ReplAdmission<'_>, _: &ReplRequest| panic!("unexpected receipt");
+        let reject = |_: ReplAdmission<'_>, _: AdmittedRequest<'_>| panic!("unexpected receipt");
         let result = mgr
             .run_target(key.clone(), eval("1"), ReplTarget::Managed(&launch), reject)
             .await;

@@ -1,5 +1,7 @@
 //! Persistent interactive Codex app-server session runner (`codex app-server`).
 
+mod managed;
+
 use super::driver::{
     extract_wire_compaction_ceiling, json_u64_field, observe_model, DriverSessionHandle,
     InitOutcome, InteractiveSpawnEnv, SessionEvent, ThoughtBurstTracker,
@@ -41,6 +43,7 @@ pub struct CodexAppProcess {
     stdout: BufReader<ChildStdout>,
     stderr_task: Option<tokio::task::JoinHandle<String>>,
     frame: Vec<u8>,
+    managed_cant: Option<String>,
     thread_id: Option<String>,
     next_rpc_id: u64,
     last_context_window: Option<u64>,
@@ -76,6 +79,13 @@ impl CodexAppProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         env.apply_to(&mut cmd);
+        let managed_cant =
+            if env.launch.is_some() && env.repl_guest == crate::config::GuestId::PsychoScript {
+                env.apply_js_mcp(&mut cmd, cwd);
+                Some(managed::configure(&mut cmd)?)
+            } else {
+                None
+            };
         #[cfg(unix)]
         cmd.process_group(0);
 
@@ -96,6 +106,7 @@ impl CodexAppProcess {
             stdout,
             stderr_task: Some(stderr_task),
             frame: Vec::new(),
+            managed_cant,
             thread_id: None,
             next_rpc_id: 1,
             last_context_window: None,
@@ -197,6 +208,18 @@ impl CodexAppProcess {
         let init = self.negotiate(stop).await?;
         let driver_version = extract_codex_driver_version(&init);
         let mut early = VecDeque::new();
+        if let Some(command) = self.managed_cant.clone() {
+            let result = self
+                .request_with_early(
+                    "config/read",
+                    json!({"cwd": cwd_str, "includeLayers": false}),
+                    stop,
+                    &mut early,
+                )
+                .await
+                .map_err(|_| "Codex could not read managed MCP configuration")?;
+            managed::verify(&result["config"]["mcp_servers"], &command)?;
+        }
         let mut thread_params = json!({
             "cwd": cwd_str,
             "approvalPolicy": "on-request",

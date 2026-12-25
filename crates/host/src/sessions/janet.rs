@@ -2,9 +2,11 @@
 use super::{
     DrainPhase, InteractiveDriver, SessionEntry, SessionManager, SessionSummary, StartSessionOpts,
 };
+use crate::config::GuestId;
+use crate::language::Language;
 use crate::pool::runtime::Writer;
 use crate::store::janet::{Fault, Partition, Scope, ScopeGuard};
-use cant_protocol::daemon::{ReplLaunchId, ReplRoomRoute};
+use cant_protocol::daemon::{AdapterScope, ReplLaunchId, ReplRoomRoute};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +25,10 @@ pub(super) struct Published {
 }
 
 impl Published {
+    pub(super) fn stop_token(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+
     pub(super) fn new(id: ReplLaunchId, writer: &CancellationToken) -> Self {
         Self {
             id,
@@ -46,11 +52,48 @@ fn indirect(sid: &str) -> bool {
             .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
+// A restored session can outlive the daemon's guest configuration. Never infer
+// its language from the new default, a client key or a checkpoint.
+pub(super) fn resolve_guest(
+    primary: Language,
+    additional: Option<Language>,
+    pin: Option<GuestId>,
+) -> Result<Language, String> {
+    let guest = pin.ok_or(
+        "Session REPL guest is unknown. For an unpinned legacy session, set CANT_DATA_DIR to the \
+         existing data directory and confirm its original guest with cant daemon \
+         --adopt-legacy-guest <janet|monty> --adopt-legacy-session <id>.",
+    )?;
+    if let Some(language) = additional.filter(|l| guest.as_str() == l.id) {
+        return Ok(language);
+    }
+    if guest == GuestId::PsychoScript && guest.as_str() != primary.id {
+        return Err("Session is pinned to PsychoScript (psychoscript). Resume with a mixed host that supports managed PsychoScript.".into());
+    }
+    if guest.as_str() != primary.id {
+        return Err(format!(
+            "Session is pinned to {} but this daemon runs {}. Restart Cant with the {} guest to resume.",
+            guest.name(), primary.name, guest.as_str()
+        ));
+    }
+    primary.require_integration("managed sessions")?;
+    Ok(primary)
+}
+
+fn supports_managed_driver(language: Language, driver: &str) -> bool {
+    matches!(driver, "pi" | "agy") || (language.is_psychoscript() && driver == "codex")
+}
+
 impl SessionEntry {
-    fn janet_launch(&self, sid: &str, id: &ReplLaunchId) -> Option<&CancellationToken> {
+    fn janet_launch(
+        &self,
+        sid: &str,
+        id: &ReplLaunchId,
+        language: Language,
+    ) -> Option<&CancellationToken> {
         let launch = self.runtime.janet_launch.as_ref()?;
         (self.summary.id == sid
-            && matches!(self.summary.driver.as_str(), "pi" | "agy")
+            && supports_managed_driver(language, &self.summary.driver)
             && &launch.id == id
             && self.runtime.active()
             && !launch.stop.is_cancelled())
@@ -59,6 +102,24 @@ impl SessionEntry {
 }
 
 impl SessionManager {
+    pub(crate) fn managed_language(&self, pin: Option<GuestId>) -> Result<Language, String> {
+        resolve_guest(self.language, self.additional_guest, pin)
+    }
+
+    pub(crate) fn managed_launch_language(
+        &self,
+        sid: &str,
+        cwd: &str,
+        worker_driver: &str,
+        id: &ReplLaunchId,
+    ) -> Result<Language, String> {
+        self.with_launch(sid, id, |session, language, _| {
+            // Legacy keys can name a worker preference rather than the launch driver.
+            (session.cwd == cwd && (!language.is_psychoscript() || session.driver == worker_driver))
+                .then_some(language)
+        })
+    }
+
     pub(crate) fn janet_launches_enabled(&self) -> bool {
         self.janet_launches.get().is_some()
     }
@@ -68,6 +129,14 @@ impl SessionManager {
             && (sid.starts_with("sess_") || indirect(sid) || self.has_session(sid))
         {
             return Err("Managed sessions require a launch-bound adapter".into());
+        }
+        self.check_legacy_guest(sid, self.language)
+    }
+
+    pub(crate) fn check_legacy_guest(&self, sid: &str, language: Language) -> Result<(), String> {
+        let inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.sessions.get(sid) {
+            resolve_guest(language, None, entry.repl_guest)?;
         }
         Ok(())
     }
@@ -80,8 +149,24 @@ impl SessionManager {
         id: &ReplLaunchId,
         f: impl FnOnce(&CancellationToken) -> T,
     ) -> Result<T, String> {
-        self.with_launch(sid, id, |session, stop| {
+        self.with_launch(sid, id, |session, _, stop| {
             (session.driver == "pi").then(|| f(stop))
+        })
+    }
+
+    // Any admitted launch may call a global adapter. Session providers and
+    // their callers remain Pi-only; never use this gate for publication.
+    pub(crate) fn with_adapter_caller<T>(
+        &self,
+        sid: &str,
+        id: &ReplLaunchId,
+        guest: Language,
+        target: AdapterScope,
+        f: impl FnOnce(&CancellationToken) -> T,
+    ) -> Result<T, String> {
+        self.with_launch(sid, id, |session, language, stop| {
+            (language.id == guest.id && (target == AdapterScope::Global || session.driver == "pi"))
+                .then(|| f(stop))
         })
     }
 
@@ -92,8 +177,9 @@ impl SessionManager {
         cwd: &str,
         id: &ReplLaunchId,
     ) -> Result<(), String> {
-        self.with_launch(sid, id, |session, _| {
-            (session.driver == "agy" && session.cwd == cwd).then_some(())
+        self.with_launch(sid, id, |session, language, _| {
+            (!language.is_psychoscript() && session.driver == "agy" && session.cwd == cwd)
+                .then_some(())
         })
     }
 
@@ -101,34 +187,37 @@ impl SessionManager {
         &self,
         sid: &str,
         id: &ReplLaunchId,
-        f: impl FnOnce(&SessionSummary, &CancellationToken) -> Option<T>,
+        f: impl FnOnce(&SessionSummary, Language, &CancellationToken) -> Option<T>,
     ) -> Result<T, String> {
-        let stale = "Stale managed Janet launch";
+        let stale = "Stale managed REPL launch";
         if !self.janet_launches_enabled() || indirect(sid) {
             return Err(stale.into());
         }
         let _gate = self.admit()?;
         let inner = self.inner.lock().unwrap();
         let entry = inner.sessions.get(sid).ok_or(stale)?;
-        let stop = entry.janet_launch(sid, id).ok_or(stale)?;
-        f(&entry.summary, stop).ok_or_else(|| stale.into())
+        let language = self.managed_language(entry.repl_guest)?;
+        let stop = entry.janet_launch(sid, id, language).ok_or(stale)?;
+        f(&entry.summary, language, stop).ok_or_else(|| stale.into())
     }
 
     #[cfg(test)]
     pub(crate) fn enable_janet_launches(&self) {
-        self.enable_durable_launches();
+        self.enable_durable_launches(Default::default());
     }
 
-    pub(crate) fn enable_durable_launches(&self) {
-        self.janet_launches.get_or_init(|| ());
+    pub(crate) fn enable_durable_launches(&self, workspaces: crate::repl::ManagedWorkspaces) {
+        self.janet_launches.get_or_init(|| workspaces);
     }
 
     pub(super) fn check_janet_start(
         &self,
         opts: &StartSessionOpts,
         driver: InteractiveDriver,
+        guest: GuestId,
     ) -> Result<(), String> {
         self.check_janet_launch(
+            self.managed_language(Some(guest))?,
             driver.name(),
             opts.cwd.trim(),
             opts.parent_session_id.as_deref(),
@@ -138,15 +227,27 @@ impl SessionManager {
 
     pub(super) fn check_janet_entry(
         &self,
+        entry: &SessionEntry,
+        requested: Option<InteractiveDriver>,
+    ) -> Result<GuestId, String> {
+        let language = self.managed_language(entry.repl_guest)?;
+        self.check_janet_summary(language, &entry.summary, requested)?;
+        language.id.parse().map_err(str::to_owned)
+    }
+
+    pub(super) fn check_janet_summary(
+        &self,
+        language: Language,
         summary: &SessionSummary,
         requested: Option<InteractiveDriver>,
     ) -> Result<(), String> {
         if self.janet_launches_enabled()
             && (summary.id.is_empty() || summary.id.trim() != summary.id || summary.id.len() > 512)
         {
-            return Err(format!("Invalid managed {} session ID", self.language.name));
+            return Err(format!("Invalid managed {} session ID", language.name));
         }
         self.check_janet_launch(
+            language,
             requested
                 .map(InteractiveDriver::name)
                 .unwrap_or(&summary.driver),
@@ -158,19 +259,27 @@ impl SessionManager {
 
     fn check_janet_launch(
         &self,
+        language: Language,
         driver: &str,
         cwd: &str,
         parent: Option<&str>,
         channel: Option<&str>,
     ) -> Result<(), String> {
-        self.language.require_integration("managed sessions")?;
         if !self.janet_launches_enabled() {
+            if language.is_psychoscript() {
+                return Err("Managed PsychoScript sessions require a launch-bound driver".into());
+            }
             return Ok(());
         }
-        let lang = self.language.name;
-        if !matches!(driver, "pi" | "agy") {
+        let lang = language.name;
+        if !supports_managed_driver(language, driver) {
+            let drivers = if language.is_psychoscript() {
+                "Pi, agy or codex"
+            } else {
+                "Pi or agy"
+            };
             return Err(format!(
-                "Managed {lang} sessions require the Pi or agy driver"
+                "Managed {lang} sessions require the {drivers} driver"
             ));
         }
         if parent.is_some() && channel.is_none_or(|id| id.trim().is_empty()) {
@@ -237,10 +346,18 @@ impl SessionManager {
         // could revoke zero scopes between validating a route and publishing it.
         let (partition, runtime, _permit) = match (entry, observation) {
             (Some(entry), JanetObservation::Managed(id)) => {
-                if entry.summary.cwd != cwd {
+                let guest = self
+                    .managed_language(entry.repl_guest)
+                    .map_err(|_| Fault::Stale)?;
+                if entry.summary.cwd != cwd || guest.id != language {
                     return Err(Fault::Stale);
                 }
-                let runtime = Some(entry.janet_launch(sid, id).ok_or(Fault::Stale)?.clone());
+                let runtime = Some(
+                    entry
+                        .janet_launch(sid, id, guest)
+                        .ok_or(Fault::Stale)?
+                        .clone(),
+                );
                 match &entry.summary.channel_id {
                     Some(id) => (
                         Partition::Channel(id.clone()),
@@ -312,20 +429,15 @@ impl SessionManager {
 
 #[tokio::test]
 async fn psychoscript_never_falls_back_to_unstamped_managed_launches() {
-    use crate::{config::GuestId, language::Language};
+    use crate::language::TEST_PSYCHOSCRIPT;
     use std::sync::Arc;
 
-    let guest = GuestId::PsychoScript;
     let sessions = Arc::new(SessionManager::build(
         Default::default(),
         Default::default(),
         None,
         Arc::new(crate::jobs::JobManager::new(Default::default())),
-        Language {
-            id: guest.as_str(),
-            name: guest.name(),
-            program_format: "javascript",
-        },
+        TEST_PSYCHOSCRIPT,
     ));
     assert!(!sessions.janet_launches_enabled());
     for driver in ["pi", "agy", "codex"] {

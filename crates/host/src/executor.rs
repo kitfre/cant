@@ -306,17 +306,17 @@ impl RunnerExecutor {
         execution: RunnerExecution,
         ctx: CallContext,
     ) -> Result<ExecutionOutput, ExecutorError> {
-        let preludes =
-            ctx.sessions
-                .preludes
-                .snapshot()
-                .map_err(|message| ExecutorError::Runtime {
-                    name: "PreludesUnavailable".into(),
-                    message,
-                    console: vec![],
-                })?;
+        let preludes = ctx
+            .sessions
+            .preludes
+            .snapshot_for(ctx.workspace.language)
+            .map_err(|message| ExecutorError::Runtime {
+                name: "PreludesUnavailable".into(),
+                message,
+                console: vec![],
+            })?;
         let prepared = self
-            .prepare(execution, ctx.sessions.language, preludes)
+            .prepare(execution, ctx.workspace.language, preludes)
             .await
             .map_err(|err| match err {
                 PrepareError::MountsChanged => ExecutorError::Runtime {
@@ -736,7 +736,8 @@ async fn dispatch_host_call(
     request: HostCallRequest,
 ) -> Result<(Value, PendingDelivery), CapabilityError> {
     let ctx = &dispatch.ctx;
-    if ctx.sessions.language.standalone_only() && !matches!(request, HostCallRequest::Path { .. }) {
+    if ctx.workspace.language.is_psychoscript() && !matches!(request, HostCallRequest::Path { .. })
+    {
         return Err(CapabilityError::Disabled("named tool calls".into()));
     }
     let (capability, args, raw, name) = match request {

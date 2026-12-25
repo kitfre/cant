@@ -6,6 +6,7 @@
 
 #[cfg(test)]
 mod activity_tests;
+mod backend;
 pub mod blobs;
 pub mod context;
 mod documents;
@@ -16,17 +17,18 @@ mod restarts;
 pub mod schema;
 mod skills;
 
+pub(crate) use self::backend::BackendPolicy;
 use self::blobs::BlobStore;
 use self::gc::{compute_stats, run_gc_with_options, GcOptions, GcReport, StorageStats};
 pub(crate) use self::restarts::RestartEvent;
 pub use self::schema::DbOpenError;
 use self::schema::{open_in_memory, open_or_recover_disk, DbLockGuard, DEFAULT_DB_LOCK_TIMEOUT};
 use crate::comms::coordination::{Coordination, NoticeKey, Pending, RecoveryFence};
-use crate::config::PersistenceConfig;
+use crate::config::{GuestId, PersistenceConfig};
 use crate::now_ms;
 use crate::sessions::TurnAudience;
 use cant_protocol::daemon::{
-    AgentRole, ChannelKind, ChannelMessage, ChannelVisibility, ChannelWorkspace,
+    AgentRole, Backend, ChannelKind, ChannelMessage, ChannelVisibility, ChannelWorkspace,
     CompactionCeilingSource, ContextUsage, ModelOption, ResumeMode, RoomBinding, RoomBindingKind,
     RoomBindingRevision, RoomChangeOp, RoomEnvChange, RoomPrompts, SessionStatus, SessionSummary,
     SessionTurn, TurnMetrics,
@@ -117,6 +119,8 @@ pub struct CommsSnapshot {
 #[derive(Debug, Clone)]
 pub struct SessionRow {
     pub summary: SessionSummary,
+    /// Absent or unreadable pins cannot authorize a managed launch.
+    pub repl_guest: Option<GuestId>,
     pub daemon_epoch_id: Option<String>,
     pub driver_handle_json: Option<String>,
     pub in_flight_turn_seq: Option<u64>,
@@ -205,6 +209,11 @@ pub enum StoreOp {
     ChangeChannelRoute(ChannelRow),
     /// Upsert and revoke non-member watches in the same transaction.
     PrivatizeChannel(ChannelRow),
+    SetDefaultBackend(Backend),
+    SetChannelBackend {
+        channel_id: String,
+        guest: Option<Backend>,
+    },
     SetWorkbenchSkills {
         channel_id: String,
         documents: Vec<String>,
@@ -340,8 +349,14 @@ enum StoreCmd {
         reply: Sender<Result<(), String>>,
     },
     LoadPreludes(&'static str, Sender<Result<Vec<MountedPrelude>, String>>),
+    LoadBackendPolicy(Sender<Result<BackendPolicy, String>>),
     LoadComms(Sender<Result<CommsSnapshot, String>>),
     LoadSessions(Sender<Result<SessionsSnapshot, String>>),
+    AdoptLegacyGuest {
+        guest: GuestId,
+        session_ids: Option<Vec<String>>,
+        reply: Sender<Result<(), String>>,
+    },
     LoadCompactionCeilings(Sender<Result<Vec<CompactionCeilingRow>, String>>),
     LoadActivities {
         session_id: String,
@@ -600,6 +615,27 @@ impl StateStore {
 
     pub fn load_sessions_snapshot(&self) -> Result<SessionsSnapshot, String> {
         self.ask(StoreCmd::LoadSessions)
+    }
+
+    /// Apply an operator-confirmed guest before hydrating managed sessions.
+    /// None selects bulk adoption. Only an explicit, nonempty list can resolve
+    /// conflicting checkpoints; all named sessions must be unpinned.
+    pub fn adopt_legacy_guest(
+        &self,
+        guest: GuestId,
+        session_ids: Option<Vec<String>>,
+    ) -> Result<(), String> {
+        if !self.is_persistent() {
+            return Err("legacy guest adoption requires a persistent store".into());
+        }
+        if !matches!(guest, GuestId::Janet | GuestId::Monty) {
+            return Err("legacy managed sessions can only adopt janet or monty".into());
+        }
+        self.ask(|reply| StoreCmd::AdoptLegacyGuest {
+            guest,
+            session_ids,
+            reply,
+        })
     }
 
     pub fn load_compaction_ceilings(&self) -> Result<Vec<CompactionCeilingRow>, String> {
@@ -1038,12 +1074,24 @@ fn handle_control(
             let _ = reply.send(load_preludes(conn, language));
             false
         }
+        StoreCmd::LoadBackendPolicy(reply) => {
+            let _ = reply.send(backend::load(conn));
+            false
+        }
         StoreCmd::LoadComms(reply) => {
             let _ = reply.send(load_comms(conn, blobs));
             false
         }
         StoreCmd::LoadSessions(reply) => {
             let _ = reply.send(load_sessions(conn, blobs));
+            false
+        }
+        StoreCmd::AdoptLegacyGuest {
+            guest,
+            session_ids,
+            reply,
+        } => {
+            let _ = reply.send(adopt_legacy_guest(conn, guest, session_ids.as_deref()));
             false
         }
         StoreCmd::LoadCompactionCeilings(reply) => {
@@ -1693,6 +1741,10 @@ fn apply_op_collecting(
                 )?;
             }
         }
+        StoreOp::SetDefaultBackend(guest) => backend::set_default(conn, *guest)?,
+        StoreOp::SetChannelBackend { channel_id, guest } => {
+            backend::set_channel(conn, channel_id, *guest)?;
+        }
         StoreOp::SetWorkbenchSkills {
             channel_id,
             documents,
@@ -1894,8 +1946,8 @@ fn apply_op_collecting(
                     handle, role, status,
                     daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
                     resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at,
-                    context_usage_json, active_checkpoint_id, checkpoint_seed_pending
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+                    context_usage_json, active_checkpoint_id, checkpoint_seed_pending, repl_guest
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
                  ON CONFLICT(id) DO UPDATE SET
                     channel_id=excluded.channel_id,
                     parent_session_id=excluded.parent_session_id,
@@ -1938,6 +1990,7 @@ fn apply_op_collecting(
                     context_usage_json,
                     row.summary.active_checkpoint_id,
                     if row.checkpoint_seed_pending { 1i64 } else { 0i64 },
+                    row.repl_guest.map(GuestId::as_str),
                 ],
             )
             .map_err(|e| format!("upsert session {}: {e}", row.summary.id))?;
@@ -2603,6 +2656,44 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
     })
 }
 
+fn adopt_legacy_guest(
+    conn: &mut Connection,
+    guest: GuestId,
+    session_ids: Option<&[String]>,
+) -> Result<(), String> {
+    // Only SQL NULL is legacy. Unknown or malformed non-NULL pins must survive
+    // both adoption and routine upserts, even when hydrated as None.
+    let err = |e| format!("adopt legacy guest: {e}");
+    let Some(ids) = session_ids else {
+        conn.execute(
+            "UPDATE sessions SET repl_guest = ?1 WHERE repl_guest IS NULL
+             AND NOT EXISTS (SELECT 1 FROM repl_checkpoints
+                             WHERE owner = sessions.id AND language IS NOT ?1)",
+            [guest.as_str()],
+        )
+        .map_err(err)?;
+        return Ok(());
+    };
+    if ids.is_empty() {
+        return Err("explicit legacy adoption requires at least one session ID".into());
+    }
+    let tx = conn.transaction().map_err(err)?;
+    for id in ids {
+        let updated = tx
+            .execute(
+                "UPDATE sessions SET repl_guest = ?1 WHERE id = ?2 AND repl_guest IS NULL",
+                params![guest.as_str(), id],
+            )
+            .map_err(err)?;
+        if updated != 1 {
+            return Err(format!(
+                "cannot adopt session {id}: not found, repeated or already pinned"
+            ));
+        }
+    }
+    tx.commit().map_err(err)
+}
+
 fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapshot, String> {
     let mut stmt = conn
         .prepare(
@@ -2610,7 +2701,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                     handle, role, status,
                     daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
                     resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at,
-                    left_room, recovery_attempted_seq, context_usage_json, active_checkpoint_id, checkpoint_seed_pending
+                    left_room, recovery_attempted_seq, context_usage_json, active_checkpoint_id, checkpoint_seed_pending, repl_guest
              FROM sessions ORDER BY created_at ASC",
         )
         .map_err(|e| format!("prepare load sessions: {e}"))?;
@@ -2656,6 +2747,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                         auto_rotate_percent: None,
                         last_checkpoint_stats: None,
                     },
+                    repl_guest: r.get_ref(25)?.as_str().ok().and_then(|id| id.parse().ok()),
                     daemon_epoch_id: r.get(10)?,
                     driver_handle_json: r.get(11)?,
                     in_flight_turn_seq: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
@@ -3094,6 +3186,131 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn legacy_session_list_is_exact_and_atomic() {
+        let mut db = open_in_memory().unwrap();
+        db.execute_batch(
+            "INSERT INTO sessions(id,driver,cwd,created_at,updated_at,repl_guest) VALUES
+                ('first','pi','/workspace/demo',1,1,NULL),
+                ('second','pi','/workspace/demo',1,1,NULL),
+                ('other','pi','/workspace/demo',1,1,NULL),
+                ('pinned','pi','/workspace/demo',1,1,'janet');",
+        )
+        .unwrap();
+        let adopt = |db: &mut Connection, ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            adopt_legacy_guest(db, GuestId::Janet, Some(&ids))
+        };
+        assert!(adopt(&mut db, &[]).is_err());
+        for invalid in ["missing", "first", "pinned"] {
+            assert!(adopt(&mut db, &["first", invalid]).is_err(), "{invalid}");
+        }
+        // The same first ID must still be available after each failed transaction.
+        adopt(&mut db, &["first", "second"]).unwrap();
+        let unpinned: String = db
+            .query_row(
+                "SELECT group_concat(id) FROM sessions WHERE repl_guest IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unpinned, "other");
+    }
+
+    #[test]
+    fn only_explicit_adoption_pins_legacy_sessions_and_never_repins() {
+        use GuestId::{Janet, Monty};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let path = dir.path().join("cant.db");
+        assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
+        StateStore::open(&cfg).unwrap().0.shutdown();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO sessions(id,driver,cwd,created_at,updated_at,repl_guest) VALUES
+                ('legacy','pi','/workspace/demo',1,1,NULL),
+                ('matched','pi','/workspace/demo',1,1,NULL),
+                ('mixed','pi','/workspace/demo',1,1,NULL),
+                ('other','pi','/workspace/demo',1,1,NULL),
+                ('unknown','pi','/workspace/demo',1,1,'future'),
+                ('corrupt','pi','/workspace/demo',1,1,CAST(x'ff' AS TEXT)),
+                ('blob','pi','/workspace/demo',1,1,CAST('janet' AS BLOB));
+             INSERT INTO repl_checkpoints(language,sid,cwd,owner) VALUES
+                ('monty','legacy','/workspace/demo',NULL),
+                ('janet','matched','/workspace/demo','matched'),
+                ('janet','mixed','/workspace/demo','mixed'),
+                ('monty','mixed','/workspace/demo','mixed'),
+                ('future','alias','/workspace/demo','other');",
+            )
+            .unwrap();
+        let (store, _) = StateStore::open(&cfg).unwrap();
+        let rows = || {
+            store
+                .load_sessions_snapshot()
+                .unwrap()
+                .sessions
+                .into_iter()
+                .map(|s| (s.row.summary.id.clone(), s.row))
+                .collect::<HashMap<_, _>>()
+        };
+        assert!(store
+            .adopt_legacy_guest(GuestId::PsychoScript, None)
+            .is_err());
+        let initial = rows();
+        assert_eq!(initial.len(), 7);
+        assert!(initial.values().all(|row| row.repl_guest.is_none()));
+
+        // A fresh insert sets its pin. An upsert can update other fields but
+        // must not fill a legacy NULL, repair a bad pin or replace a valid one.
+        let mut row = initial["legacy"].clone();
+        row.repl_guest = Some(Monty);
+        for id in ["legacy", "unknown", "fresh"] {
+            row.summary.id = id.into();
+            store
+                .commit(StoreOp::UpsertSession(Box::new(row.clone())))
+                .unwrap();
+        }
+        row.repl_guest = Some(Janet);
+        row.updated_at = 2;
+        store.commit(StoreOp::UpsertSession(Box::new(row))).unwrap();
+        assert_eq!(rows()["fresh"].updated_at, 2);
+        store.adopt_legacy_guest(Janet, None).unwrap();
+        store.adopt_legacy_guest(Janet, None).unwrap();
+        let bulk = rows();
+        assert_eq!(bulk["legacy"].repl_guest, Some(Janet));
+        assert_eq!(bulk["matched"].repl_guest, Some(Janet));
+        assert_eq!(bulk["fresh"].repl_guest, Some(Monty));
+        for id in ["mixed", "other", "unknown", "corrupt", "blob"] {
+            assert_eq!(bulk[id].repl_guest, None, "{id}");
+        }
+        store
+            .adopt_legacy_guest(Monty, Some(vec!["mixed".into()]))
+            .unwrap();
+        for id in ["mixed", "missing", "unknown", "corrupt", "blob"] {
+            assert!(
+                store
+                    .adopt_legacy_guest(Janet, Some(vec![id.into()]))
+                    .is_err(),
+                "{id}"
+            );
+        }
+        let scoped = rows();
+        assert_eq!(scoped["mixed"].repl_guest, Some(Monty));
+        assert_eq!(scoped["other"].repl_guest, None);
+        store.shutdown();
+        let db = Connection::open(path).unwrap();
+        let checkpoints: i64 = db
+            .query_row("SELECT count(*) FROM repl_checkpoints", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(checkpoints, 5);
+    }
+
+    #[test]
     fn janet_cold_access_loss_is_atomic_even_without_image_support() {
         let mut db = open_in_memory().unwrap();
         let blobs = BlobStore::new(None, 1024, 4096);
@@ -3256,6 +3473,7 @@ mod tests {
                 },
             });
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                repl_guest: Some(GuestId::Janet),
                 summary: SessionSummary {
                     id: "sess_abc".into(),
                     channel_id: Some("ch-3".into()),
@@ -3359,6 +3577,7 @@ mod tests {
                 ("sess_stop", SessionStatus::Stopped, None),
             ] {
                 store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                    repl_guest: Some(GuestId::Janet),
                     summary: SessionSummary {
                         id: sid.into(),
                         channel_id: Some("ch-1".into()),
@@ -4048,6 +4267,7 @@ mod tests {
         };
         let make_session =
             |sid: &str, cid: &str, status: SessionStatus, interrupted: Option<u64>| SessionRow {
+                repl_guest: Some(GuestId::Janet),
                 summary: SessionSummary {
                     id: sid.into(),
                     channel_id: Some(cid.into()),
@@ -4674,6 +4894,7 @@ mod tests {
             assert!(notice.is_none());
             store
                 .commit(StoreOp::UpsertSession(Box::new(SessionRow {
+                    repl_guest: Some(GuestId::Janet),
                     summary: SessionSummary {
                         id: "sess-metrics".into(),
                         channel_id: None,
