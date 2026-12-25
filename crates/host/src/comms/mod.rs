@@ -838,6 +838,26 @@ impl CommsHub {
         self.read_repl_channel(viewer, channel_id, |ch| ch.members.contains(owner))
     }
 
+    // A detached writer can have durable inputs without a live drain ticket.
+    // Keep the inbox and the reviewed home stable through the store CAS.
+    pub(crate) fn repl_upgrade_room(
+        &self,
+        sid: &str,
+        channel_id: &str,
+    ) -> Result<(ReplRouteRead<'_>, ChannelSummary), String> {
+        let inner = self.inner.lock().unwrap();
+        let channel = inner
+            .channels
+            .get(channel_id)
+            .filter(|ch| ch.active_member(sid))
+            .ok_or("Agent is not a member of an open room")?;
+        if inner.pending_tail(sid).is_some() {
+            return Err("Agent has queued work".into());
+        }
+        let room = channel.summary(None, &inner.peers, self.ephemeral_ttl_ms);
+        Ok((ReplRouteRead { inner }, room))
+    }
+
     fn read_repl_channel(
         &self,
         viewer: &str,

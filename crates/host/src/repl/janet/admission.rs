@@ -1,9 +1,12 @@
 //! An idle child stays owned by the workspace until final admission. A cold
 //! candidate, its restored locks and a proposed catalog are disposable until then.
 use super::*;
-use crate::executor::janet::{EncodedMounts, OpenError, Opened, RestoreError};
+use crate::executor::janet::{
+    verify_upgrade_candidate, EncodedMounts, OpenError, Opened, RestoreError,
+};
 use crate::language::Language;
-use cant_protocol::runner::MountedPrelude;
+use crate::store::janet::Verified;
+use cant_protocol::runner::{checkpoint::Offer, MountedPrelude};
 
 pub(super) const MISMATCH: &str = "Mounted preludes changed. Restore the exact prelude set and retry, or explicitly reset the workspace.";
 pub(super) const OVERFLOW: &str = "Janet catalog reservations exceed the checkpoint limit.";
@@ -122,11 +125,92 @@ impl<'w> Pending<'_, 'w> {
     }
 }
 
-type Candidate = Opened<(
-    u64,
-    Option<cant_protocol::runner::RunnerUsage>,
-    GenerationContracts,
-)>;
+type Restored = (u64, Option<RunnerUsage>, GenerationContracts);
+type Candidate = Opened<Restored>;
+
+fn restore_generation(
+    meta: ResumeMeta,
+    catalog: &CapabilityCatalog,
+    language: &dyn GuestLanguage,
+    id: MountId,
+    rows: &[MountedPrelude],
+) -> Result<Restored, RestoreError> {
+    if meta.generation == 0
+        || meta.generation == u64::MAX
+        || (language.identity().guest() == Some(GuestId::Janet) && meta.usage.is_some())
+    {
+        return Err(RestoreError::Invalid);
+    }
+    let locks = GenerationContracts::unpack(&meta.reservations, catalog, language, id, rows)?;
+    Ok((meta.generation, meta.usage, locks))
+}
+
+fn check_upgrade_generation(
+    meta: Option<ResumeMeta>,
+    primary: bool,
+    catalog: &CapabilityCatalog,
+    language: &dyn GuestLanguage,
+    id: MountId,
+    rows: &[MountedPrelude],
+) -> Result<(), RestoreError> {
+    let locks = if let Some(meta) = meta {
+        restore_generation(meta, catalog, language, id, rows)?.2
+    } else {
+        GenerationContracts::check_builtins(catalog, language, rows)
+            .map_err(|_| RestoreError::Invalid)?;
+        let mut locks = GenerationContracts::default();
+        if !locks.reserve_exports(rows, language) {
+            return Err(RestoreError::Invalid);
+        }
+        locks
+    };
+    // Older workers may share the current builtin fingerprint, but a
+    // primary must never adopt a restricted historical generation.
+    if (primary && !locks.uses_current_builtins()) || locks.pack(catalog, id).is_none() {
+        return Err(RestoreError::Invalid);
+    }
+    Ok(())
+}
+
+/// Check one side against the same frozen prelude snapshot as its counterpart.
+/// The caller rechecks that snapshot before committing the switch.
+pub(in crate::repl) async fn verify_upgrade_side(
+    language: &dyn GuestLanguage,
+    catalog: &CapabilityCatalog,
+    budgets: &ReplBudgets,
+    expected: Offer,
+    saved: Option<Verified>,
+    current: bool,
+    rows: &[MountedPrelude],
+) -> Result<MountId, String> {
+    let identity = language.identity();
+    if identity.guest() != Some(GuestId::Janet) {
+        return Err("REPL upgrades require Janet.".into());
+    }
+    crate::sessions::validate_mounts(identity, rows)?;
+    let encoded = EncodedMounts::new(rows)?;
+    let id = encoded.id;
+    verify_upgrade_candidate(
+        language.runner_command()?,
+        identity,
+        *budgets,
+        expected,
+        saved,
+        encoded,
+        |primary, meta| {
+            if primary != current {
+                return Err(RestoreError::Invalid);
+            }
+            check_upgrade_generation(meta, primary, catalog, language, id, rows)
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        OpenError::Mismatch => "Mounted preludes differ from the saved Janet workspace.",
+        OpenError::Lost(_) => "Cannot validate the Janet workspace with its exact runner.",
+    })?;
+    Ok(id)
+}
 
 pub(super) enum Stage {
     Lost(Option<String>),
@@ -199,23 +283,10 @@ impl ReplWorkspace {
                 &d.scope,
                 encoded,
                 |meta| {
-                    let usage_invalid = self.language.identity().guest() == Some(GuestId::Janet)
-                        && meta.usage.is_some();
-                    if meta.generation == 0
-                        || meta.generation == u64::MAX
-                        || usage_invalid
-                        || self.catalog.version() != d.version
-                    {
+                    if self.catalog.version() != d.version {
                         return Err(RestoreError::Invalid);
                     }
-                    let locks = GenerationContracts::unpack(
-                        &meta.reservations,
-                        &self.catalog,
-                        self.language.as_ref(),
-                        id,
-                        &rows,
-                    )?;
-                    Ok((meta.generation, meta.usage, locks))
+                    restore_generation(meta, &self.catalog, self.language.as_ref(), id, &rows)
                 },
             );
             let result = tokio::select! {
@@ -333,6 +404,33 @@ impl Stage {
         }
         Ok(Some(plan))
     }
+}
+
+#[test]
+fn upgrade_worker_identity_is_not_a_catalog_fingerprint() {
+    use crate::language::StubLang;
+
+    let catalog = CapabilityCatalog::new();
+    crate::capabilities::register_builtin_capabilities(&catalog);
+    let id = EncodedMounts::new(&[]).unwrap().id;
+    let check = |primary, locks: &GenerationContracts, saved_mounts| {
+        let meta = ResumeMeta {
+            generation: 1,
+            usage: None,
+            reservations: locks.pack(&catalog, saved_mounts).unwrap(),
+        };
+        check_upgrade_generation(Some(meta), primary, &catalog, &StubLang, id, &[])
+    };
+    let current = GenerationContracts::default();
+    let legacy = GenerationContracts::unscoped_janet();
+    assert!(check(true, &current, id).is_ok());
+    assert!(check(false, &current, id).is_ok());
+    assert!(check(false, &legacy, id).is_ok());
+    assert_eq!(check(true, &legacy, id), Err(RestoreError::Invalid));
+    assert_eq!(
+        check(false, &current, MountId([0; 32])),
+        Err(RestoreError::Mismatch)
+    );
 }
 
 #[tokio::test]

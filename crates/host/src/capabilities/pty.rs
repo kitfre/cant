@@ -38,6 +38,10 @@ struct Terminal {
 pub(crate) struct Terminals(Arc<Mutex<HashMap<String, Terminal>>>);
 
 impl Terminals {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+
     fn take_all(&self) -> HashMap<String, Terminal> {
         std::mem::take(&mut *self.0.lock().unwrap())
     }

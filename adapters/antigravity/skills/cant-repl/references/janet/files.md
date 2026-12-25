@@ -1,6 +1,6 @@
 # Files and commands in Janet
 
-After an upgrade, restored Janet images keep their original catalog. Use a fresh workspace for newly added tools such as `json/`, `sqlite/` and `pty/`. Check live help for availability.
+Restored Janet images keep their original catalog. Check [live help](repl.md) for newer tools such as `json/`, `sqlite/`, `pty/` and `unix/`.
 
 ## Read by line
 
@@ -78,4 +78,23 @@ For an approved program that needs a terminal, check `(doc "pty/")`. Wait for a 
 
 For one chunk, use `(pty/read tty)`; empty output with `:eof` false isn't completion. Keep the ID in the same live workspace and close it when done, even after EOF. A restored ID won't reconnect to a terminal.
 
-Unix sockets: `net/connect` with `:unix` can connect, but `net/write`, `net/read` or `net/accept` can raise an uncaught Janet signal when they yield in Cant.
+## Request JSON over a Unix socket
+
+Use only a trusted, authorized filesystem socket, never the Cant daemon. Paths
+can be absolute or relative to the working directory. The host must allow
+`unix.request`, `system.exec` and `http.request`.
+
+```janet
+(unix/request "demo.sock" {"op" "status"} :timeout-ms 1000 :max-bytes 4096)
+```
+
+Pass a value, not pre-encoded text. Cant sends one compact JSON line and
+returns the decoded JSON value of the first LF-terminated reply line.
+Object keys keep their exact spelling; JSON null is `cant/null`, not `nil`.
+
+Optional integer limits: `:timeout-ms` covers the whole call (default 5000 ms,
+range 1–30000); `:max-bytes` applies separately to each direction, excluding
+LF (default 262144, range 1–262144). Cant never retries. If a timeout follows
+a write, the peer may have acted. Check before repeating the request.
+
+Prefer `unix/request` for this protocol. Raw `net/write`, `net/read` or `net/accept` can raise an uncaught Janet signal when they yield in Cant.

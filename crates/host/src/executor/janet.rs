@@ -5,7 +5,7 @@ use crate::config::ReplBudgets;
 use crate::language::Language;
 use crate::runner_process::RunnerExecutable;
 use crate::store::{
-    janet::{Cursor, Load, Reason, ResumeMeta, ScopeGuard},
+    janet::{Cursor, Load, Reason, ResumeMeta, ScopeGuard, Verified},
     StateStore,
 };
 use cant_protocol::runner::{checkpoint::*, MountedPrelude};
@@ -362,6 +362,76 @@ pub async fn checkpoint_offers(
     .map_err(|_| format!("Timed out identifying {} checkpoint runners", language.name))?
 }
 
+fn checked_parts(
+    verified: Verified,
+    expected: Offer,
+) -> Result<(Frontier, ResumeMeta, Vec<u8>), OpenError> {
+    // Both the checkpoint's authenticated offer and the direct child's offer
+    // must match. A matching executable digest alone is not an ABI check.
+    if verified.offer() != expected {
+        return Err(INVALID);
+    }
+    let (frontier, meta, body) = verified.into_parts();
+    if frontier.attempt == 0
+        || frontier.serial > i32::MAX as u32
+        || !(1..=MAX_BODY_HARD).contains(&body.len())
+    {
+        return Err(INVALID);
+    }
+    Ok((frontier, meta, body))
+}
+
+fn max_body(budgets: ReplBudgets) -> Option<u32> {
+    u32::try_from(budgets.max_snapshot_bytes.clamp(1, MAX_BODY_HARD)).ok()
+}
+
+/// Validate one side in a disposable cold worker. Never open a workspace,
+/// select a fallback on failure, or send a program on the execution channel.
+pub(crate) async fn verify_upgrade_candidate(
+    command: RunnerCommand,
+    language: Language,
+    budgets: ReplBudgets,
+    expected: Offer,
+    saved: Option<Verified>,
+    mounts: EncodedMounts,
+    validate: impl FnOnce(bool, Option<ResumeMeta>) -> Result<(), RestoreError>,
+) -> Result<(), OpenError> {
+    let (index, command) = std::iter::successors(Some(command), RunnerCommand::previous_checkpoint)
+        .enumerate()
+        .find(|(_, cmd)| {
+            matches!(&cmd.executable, RunnerExecutable::Pinned(pin) if pin.digest() == expected.executable)
+        })
+        .ok_or(INVALID)?;
+    let (frontier, meta, body) = match saved {
+        Some(verified) => {
+            let (frontier, meta, body) = checked_parts(verified, expected)?;
+            (frontier, Some(meta), body)
+        }
+        None if index == 0 => (Frontier::default(), None, Vec::new()),
+        None => return Err(INVALID),
+    };
+    validate(index == 0, meta)?;
+    let deadline = Instant::now() + OPEN_TIMEOUT;
+    timeout_at(deadline, async {
+        let Candidate {
+            mut child, link, ..
+        } = Candidate::probe(command, language, budgets, &mounts, deadline).await?;
+        if link.offer != expected {
+            return Err(INVALID);
+        }
+        let admission = tokio::task::spawn_blocking(move || {
+            link.admit(frontier, &body, mounts, max_body(budgets), deadline)
+                .map(|_| ())
+                .map_err(|_| INVALID)
+        })
+        .await;
+        child.process.terminate().await;
+        admission.map_err(|_| INVALID)?
+    })
+    .await
+    .unwrap_or(Err(INVALID))
+}
+
 impl RunnerExecutor {
     pub(crate) async fn open_checkpoint<T>(
         command: RunnerCommand,
@@ -406,13 +476,7 @@ impl RunnerExecutor {
                     vec![],
                 ),
                 Load::Clean(cursor, verified) => {
-                    let (frontier, meta, body) = verified.into_parts();
-                    if frontier.attempt == 0
-                        || frontier.serial > i32::MAX as u32
-                        || !(1..=MAX_BODY_HARD).contains(&body.len())
-                    {
-                        return Err(INVALID);
-                    }
+                    let (frontier, meta, body) = checked_parts(verified, link.offer)?;
                     let raw = body.len() as u64;
                     // Check the authenticated reservations (including mount identity)
                     // before handing the link or the original body to the writer.
@@ -427,8 +491,7 @@ impl RunnerExecutor {
                 }
                 Load::Lost(reason) => return Err(OpenError::Lost(reason)),
             };
-            let max_body_u32 =
-                u32::try_from(budgets.max_snapshot_bytes.clamp(1, MAX_BODY_HARD)).ok();
+            let max_body_u32 = max_body(budgets);
             let guard = scope.clone();
             let admitted = tokio::task::spawn_blocking(move || {
                 // The blocking pool may have queued us after validation.

@@ -27,11 +27,12 @@ use std::{
 };
 
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PREVIOUS: usize = 4;
 
 #[derive(Clone)]
 pub struct PinnedRunner {
     current: Arc<PinnedImage>,
-    previous: [Option<Arc<PinnedImage>>; 3],
+    previous: [Option<Arc<PinnedImage>>; MAX_PREVIOUS],
 }
 
 struct PinnedImage {
@@ -260,12 +261,13 @@ impl RunnerExecutable {
                 option_env!("CANT_BUILD_JANET_PREVIOUS_SHA256"),
                 option_env!("CANT_BUILD_JANET_PREVIOUS_2_SHA256"),
                 option_env!("CANT_BUILD_JANET_PREVIOUS_3_SHA256"),
+                option_env!("CANT_BUILD_JANET_PREVIOUS_4_SHA256"),
             ],
         )
     }
 
-    fn pin_janet_chain(exe: &Path, pins: [Option<&str>; 4]) -> Result<Self, String> {
-        let [pin, previous, previous_2, previous_3] = pins;
+    fn pin_janet_chain(exe: &Path, pins: [Option<&str>; MAX_PREVIOUS + 1]) -> Result<Self, String> {
+        let [pin, previous, previous_2, previous_3, previous_4] = pins;
         let older = [
             (
                 previous,
@@ -284,6 +286,12 @@ impl RunnerExecutable {
                 "cant-janet-runner-previous-3",
                 "cant-janet-previous-3",
                 "CANT_BUILD_JANET_PREVIOUS_3_SHA256",
+            ),
+            (
+                previous_4,
+                "cant-janet-runner-previous-4",
+                "cant-janet-previous-4",
+                "CANT_BUILD_JANET_PREVIOUS_4_SHA256",
             ),
         ];
         for (index, (pin, _, _, env)) in older.iter().enumerate() {
@@ -411,12 +419,13 @@ mod tests {
             "cant-janet-runner-previous",
             "cant-janet-runner-previous-2",
             "cant-janet-runner-previous-3",
+            "cant-janet-runner-previous-4",
         ];
-        let images = ["current", "previous", "older", "oldest"];
+        let images = ["current", "previous", "older", "even older", "oldest"];
         let hashes = images.map(|image| format!("{:x}", Sha256::digest(image.as_bytes())));
         let pins = hashes.each_ref().map(|hash| Some(hash.as_str()));
         let chain = |pins| RunnerExecutable::pin_janet_chain(&exe, pins);
-        let mut prefix = [None; 4];
+        let mut prefix = [None; MAX_PREVIOUS + 1];
         for (index, name) in names.into_iter().enumerate() {
             prefix[index] = pins[index];
             assert!(chain(prefix).unwrap_err().contains(name));
@@ -460,7 +469,7 @@ mod tests {
             }
             assert!(candidates.next().is_none());
         };
-        check([None; 4], &images[..1]);
+        check([None; MAX_PREVIOUS + 1], &images[..1]);
         for len in 1..=pins.len() {
             let mut prefix = pins;
             prefix[len..].fill(None);

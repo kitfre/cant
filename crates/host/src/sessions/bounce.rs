@@ -4,7 +4,7 @@ use cant_protocol::daemon::{BounceAction, BounceAgent, ChannelKind};
 
 const STALE: &str = "Room or agents changed; review again";
 
-fn room_stamp(room: &ChannelSummary) -> Result<blake3::Hash, String> {
+pub(super) fn room_stamp(room: &ChannelSummary) -> Result<blake3::Hash, String> {
     if room.kind != ChannelKind::Room || room.closed || room.archived_at.is_some() {
         return Err("Bounce requires an open room".into());
     }
@@ -111,7 +111,7 @@ impl Guard {
     }
 }
 
-fn writer_stamp(entry: &SessionEntry) -> Result<blake3::Hash, String> {
+pub(super) fn writer_stamp(entry: &SessionEntry) -> Result<blake3::Hash, String> {
     let s = &entry.summary;
     let bytes = serde_json::to_vec(&(
         &s.id,
@@ -132,7 +132,7 @@ fn writer_stamp(entry: &SessionEntry) -> Result<blake3::Hash, String> {
 }
 
 impl SessionManager {
-    fn bounce_action(
+    pub(super) fn bounce_action(
         &self,
         entry: &SessionEntry,
         room: &ChannelSummary,

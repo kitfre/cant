@@ -31,6 +31,7 @@ async fn discovery_tracks_available_tools_before_eval_and_after_restore() {
         ("database", 0, "sqlite/query"),
         ("back up database", 0, "sqlite/backup"),
         ("terminal", 0, "pty/start"),
+        ("unix socket", 0, "unix/request"),
         ("run commands", 0, "system/run"),
         ("background jobs", 0, "jobs/start"),
         ("pty", 0, "pty/start"),
@@ -50,7 +51,7 @@ async fn discovery_tracks_available_tools_before_eval_and_after_restore() {
         assert!(!info.contains("Here:"), "unexpected unscoped map");
         let page = search(&mut disk, "", 0).await;
         let map = page.text.lines().find(|s| s.starts_with("Here:")).unwrap();
-        for prefix in ["pty/", "sqlite/", "json/"] {
+        for prefix in ["pty/", "sqlite/", "json/", "unix/"] {
             assert!(
                 !info.contains(prefix),
                 "unscoped tool info advertised {prefix}"
@@ -90,11 +91,13 @@ async fn discovery_tracks_available_tools_before_eval_and_after_restore() {
     }
 
     let mut restricted = open(dir.path());
-    restricted.key.disabled_namespaces = vec!["pty".into()];
+    restricted.key.disabled_namespaces = vec!["pty".into(), "http.request".into()];
     let page = search(&mut restricted, "", 0).await;
     let map = page.text.lines().find(|s| s.starts_with("Here:")).unwrap();
     assert!(map.contains("sqlite/") && map.contains("json/"), "{map}");
     assert!(!page.text.contains("pty/"), "{map}");
+    assert!(!map.contains("unix/"), "{map}");
+    assert!(restricted.run(describe("unix/request")).await.is_error);
     for query in ["terminal", "pty", "resize terminal"] {
         let reply = search(&mut restricted, query, 0).await;
         assert!(!reply.text.contains("pty/"), "{}", reply.text);

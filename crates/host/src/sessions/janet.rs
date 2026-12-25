@@ -25,6 +25,10 @@ pub(super) struct Published {
 }
 
 impl Published {
+    pub(super) fn active_id(&self) -> Option<&ReplLaunchId> {
+        (!self.stop.is_cancelled()).then_some(&self.id)
+    }
+
     pub(super) fn stop_token(&self) -> CancellationToken {
         self.stop.clone()
     }

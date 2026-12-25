@@ -4,12 +4,14 @@
 mod check;
 mod identity;
 pub(super) mod sidecar;
+mod switch;
 #[cfg(test)]
 mod tests;
 
 use super::{BlobStore, PersistenceConfig, StateStore, StoreCmd, StoreOp};
 use crate::config::GuestId;
 use crate::now_ms;
+use cant_protocol::daemon::ReplUpgradeAction;
 #[cfg(test)]
 use cant_protocol::runner::checkpoint::MAX_BODY;
 use cant_protocol::runner::{
@@ -27,8 +29,25 @@ pub(crate) const MAX_RESERVATIONS: usize = 512 * 1024;
 const MAX_HEADER: usize = 512;
 const MAX_BLOB_ID: usize = 64;
 const MAX_EVICTED_REASON: usize = 512;
-#[cfg(test)]
 pub(super) const JANET_LANGUAGE: &str = "janet";
+// Private SQL locators only. Never guest IDs, scope identities or seal inputs.
+const BEFORE: &str = "janet:before";
+const AFTER: &str = "janet:after";
+
+pub(super) fn logical_language(key: &str) -> &str {
+    match key {
+        BEFORE | AFTER => JANET_LANGUAGE,
+        _ => key,
+    }
+}
+
+// Both halves stay charged against the normal quota but neither may be
+// auto-evicted while a switch is reversible. All callers alias the row as rc.
+pub(super) const SWITCH_PROTECTED: &str = "(rc.language IN ('janet:before','janet:after') OR
+    (rc.language='janet' AND EXISTS (SELECT 1 FROM repl_checkpoints p
+        WHERE p.language IN ('janet:before','janet:after')
+          AND p.sid=rc.sid AND p.cwd=rc.cwd AND p.home IS rc.home)))";
+
 /// Active grace window (5 min) protecting recently used unowned/standalone
 /// checkpoints from immediate commit-time LRU eviction.
 pub(super) const ACTIVE_UNOWNED_GRACE_MS: u64 = 5 * 60 * 1000;
@@ -80,12 +99,25 @@ struct Header {
     usage: Option<RunnerUsage>,
 }
 
-pub(crate) struct Verified(Frontier, ResumeMeta, Vec<u8>);
+pub(crate) struct Verified(Frontier, ResumeMeta, Vec<u8>, Offer);
 impl Verified {
+    pub(crate) fn offer(&self) -> Offer {
+        self.3
+    }
     pub(crate) fn into_parts(self) -> (Frontier, ResumeMeta, Vec<u8>) {
         (self.0, self.1, self.2)
     }
 }
+
+pub(crate) struct SwitchProof {
+    pub active: Option<(Offer, Verified)>,
+    pub parked: Option<(Offer, Verified)>,
+    pub action: ReplUpgradeAction,
+    pub stamp: [u8; 32],
+    pub commit: SwitchCommit,
+}
+
+pub(crate) use switch::SwitchCommit;
 
 pub(crate) enum Load {
     Empty(Cursor),
@@ -281,7 +313,7 @@ fn collect_evictable_candidates(
     now: u64,
 ) -> Result<Vec<EvictionCandidate>> {
     let grace_cutoff = now.saturating_sub(ACTIVE_UNOWNED_GRACE_MS) as i64;
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare(&format!(
         "SELECT rc.rowid, rc.language, rc.sid, rc.cwd, rc.owner, rc.home, rc.slot, rc.lease,
                 rc.epoch, rc.revision, rc.blob_id, rc.compressed_bytes, rc.last_used_at_ms,
                 s.status,
@@ -299,9 +331,9 @@ fn collect_evictable_candidates(
          LEFT JOIN sessions s ON s.id = rc.owner
          LEFT JOIN channels ch_home ON ch_home.id = rc.home
          LEFT JOIN channels ch_sess ON ch_sess.id = s.channel_id
-         WHERE rc.phase = 'clean'
+         WHERE rc.phase = 'clean' AND NOT {SWITCH_PROTECTED}
          ORDER BY rc.last_used_at_ms ASC, rc.rowid ASC",
-    )?;
+    ))?;
     struct CandidateRow {
         rowid: i64,
         language: String,
@@ -598,6 +630,7 @@ fn valid(frontier: Frontier, attempt: u64) -> bool {
 
 // The disk representation has no live scope guard or selected runner. Decode
 // it identically for a guarded load and for the offline snapshot check.
+#[derive(Clone, PartialEq, Serialize)]
 struct StoredCursor {
     epoch: [u8; 16],
     revision: u64,
@@ -605,7 +638,10 @@ struct StoredCursor {
     tag: [u8; 32],
 }
 
+#[derive(Clone, PartialEq, Serialize)]
 struct CleanMeta {
+    created_at_ms: i64,
+    last_used_at_ms: i64,
     stored: StoredCursor,
     header: Vec<u8>,
     reservations: Vec<u8>,
@@ -630,7 +666,7 @@ fn read_meta(tx: &Transaction<'_>, seal: &Seal, lang: &str, s: &Scope) -> Result
     let mut stmt = tx.prepare(
         "SELECT owner IS ?3 AND slot IS ?5 AND lease IS ?6,
                 phase, epoch, revision, attempt, header, reservations, tag,
-                blob_id, raw_bytes, compressed_bytes, evicted_reason
+                blob_id, raw_bytes, compressed_bytes, evicted_reason, created_at_ms, last_used_at_ms
          FROM repl_checkpoints
          WHERE language=?7 AND sid=?1 AND cwd=?2 AND home IS ?4",
     )?;
@@ -701,6 +737,7 @@ fn decode_meta(row: &rusqlite::Row<'_>, seal: &Seal, lang: &str, s: &Scope) -> R
     let raw_bytes = row.get(9)?;
     let compressed_bytes = row.get(10)?;
     if stored.attempt == 0
+        || !matches!(row.get_ref(11)?, rusqlite::types::ValueRef::Null)
         || !sidecar::valid_blob_id(&blob_id)
         || raw_bytes == 0
         || compressed_bytes == 0
@@ -708,6 +745,8 @@ fn decode_meta(row: &rusqlite::Row<'_>, seal: &Seal, lang: &str, s: &Scope) -> R
         return Err(Fault::Invalid);
     }
     Ok(LoadMeta::Clean(CleanMeta {
+        created_at_ms: row.get(12)?,
+        last_used_at_ms: row.get(13)?,
         stored,
         header: row.get(5)?,
         reservations: row.get(6)?,
@@ -733,6 +772,7 @@ impl CleanMeta {
             blob_id,
             raw_bytes,
             compressed_bytes,
+            ..
         } = self;
         let legacy = sidecar::is_legacy_v2_blob_id(&blob_id);
         let body = sidecar::read_sidecar_bounded(
@@ -749,36 +789,37 @@ impl CleanMeta {
             tag,
         } = stored;
         let parts: [&[u8]; 3] = [&header, &reservations, &body];
-        let authenticated = offers.iter().any(|&offer| {
-            if legacy {
-                seal.verify_v2(
-                    (scope, offer, epoch, revision, "clean", attempt),
-                    parts,
-                    &tag,
-                )
-            } else {
-                seal.authenticate(
-                    AuthV3Fields {
-                        language: lang,
-                        scope,
-                        offer,
-                        epoch,
-                        revision,
-                        phase: "clean",
-                        attempt,
-                        blob_id: Some(&blob_id),
-                        raw_bytes,
-                        compressed_bytes,
-                    },
-                    parts,
-                    Some(&tag),
-                )
-            }
-            .is_ok()
-        });
-        if !authenticated {
-            return Err(Fault::Invalid);
-        }
+        let offer = offers
+            .iter()
+            .copied()
+            .find(|&offer| {
+                if legacy {
+                    seal.verify_v2(
+                        (scope, offer, epoch, revision, "clean", attempt),
+                        parts,
+                        &tag,
+                    )
+                } else {
+                    seal.authenticate(
+                        AuthV3Fields {
+                            language: lang,
+                            scope,
+                            offer,
+                            epoch,
+                            revision,
+                            phase: "clean",
+                            attempt,
+                            blob_id: Some(&blob_id),
+                            raw_bytes,
+                            compressed_bytes,
+                        },
+                        parts,
+                        Some(&tag),
+                    )
+                }
+                .is_ok()
+            })
+            .ok_or(Fault::Invalid)?;
         let Header {
             frontier,
             generation,
@@ -795,6 +836,7 @@ impl CleanMeta {
                 reservations,
             },
             body,
+            offer,
         ))
     }
 }
@@ -1289,8 +1331,16 @@ impl StateStore {
                 let s = guard.scope();
                 super::revoke_checkpoints(
                     tx,
-                    "language=?1 AND sid=?2 AND cwd=?3 AND home IS ?4",
-                    params![guard.language(), s.sid, s.cwd, s.partition.channel()],
+                    "(language=?1 OR (?1='janet' AND language IN (?5,?6)))
+                     AND sid=?2 AND cwd=?3 AND home IS ?4",
+                    params![
+                        guard.language(),
+                        s.sid,
+                        s.cwd,
+                        s.partition.channel(),
+                        BEFORE,
+                        AFTER
+                    ],
                 )
                 .map_err(|_| Fault::Store)
             });

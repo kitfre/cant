@@ -1,7 +1,7 @@
 //! Bounded retention, TTL expiration, budget eviction, orphan sweeping, and SQLite maintenance.
 
 use super::blobs::{dir_size_bytes, BlobStore};
-use super::janet::{self, sidecar, EvictionCandidate, Registry};
+use super::janet::{self, sidecar, EvictionCandidate, Registry, SWITCH_PROTECTED};
 use crate::config::PersistenceConfig;
 pub use cant_protocol::daemon::{
     DriverSessionStorageStats, ReplCheckpointEntry, ReplCheckpointStats,
@@ -148,10 +148,10 @@ fn compute_repl_checkpoint_stats(
         ..Default::default()
     };
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT rc.language, rc.sid, rc.cwd, rc.owner, rc.home, rc.raw_bytes,
                     rc.compressed_bytes, rc.last_used_at_ms, s.status,
-                    COALESCE(ch_home.pinned, 0),
+                    COALESCE(ch_home.pinned, 0) OR {SWITCH_PROTECTED},
                     COALESCE(ch_sess.pinned, 0),
                     EXISTS(
                         SELECT 1 FROM pool_slots ps
@@ -166,7 +166,7 @@ fn compute_repl_checkpoint_stats(
              LEFT JOIN channels ch_home ON ch_home.id = rc.home
              LEFT JOIN channels ch_sess ON ch_sess.id = s.channel_id
              WHERE rc.phase = 'clean'",
-        )
+        ))
         .map_err(|e| format!("prepare repl checkpoint stats: {e}"))?;
     struct CkptStatRow {
         language: String,
@@ -229,7 +229,7 @@ fn compute_repl_checkpoint_stats(
         stats.raw_bytes = stats.raw_bytes.saturating_add(row.raw_bytes);
         stats.compressed_bytes = stats.compressed_bytes.saturating_add(row.compressed_bytes);
         entries.push(ReplCheckpointEntry {
-            language: row.language,
+            language: janet::logical_language(&row.language).into(),
             sid: row.sid,
             tier: tier.into(),
             raw_bytes: row.raw_bytes,
@@ -1251,12 +1251,12 @@ fn run_gc_inner(
             }
             let ckpts: Vec<StoppedCkptRow> = {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare(&format!(
                         "SELECT rc.rowid, rc.language, rc.sid, rc.cwd, rc.home, rc.blob_id, rc.compressed_bytes
                          FROM repl_checkpoints rc
                          LEFT JOIN channels ch_home ON ch_home.id = rc.home
                          WHERE rc.owner = ?1
-                           AND rc.phase = 'clean'
+                           AND rc.phase = 'clean' AND NOT {SWITCH_PROTECTED}
                            AND COALESCE(ch_home.pinned, 0) = 0
                            AND NOT EXISTS(
                                SELECT 1 FROM pool_slots ps
@@ -1266,7 +1266,7 @@ fn run_gc_inner(
                                  AND ps.version = rc.lease
                                  AND json_extract(ps.record_json, '$.state.kind') = 'leased'
                            )",
-                    )
+                    ))
                     .map_err(|e| format!("prepare stopped session ckpts: {e}"))?;
                 let out = stmt
                     .query_map(params![sid], |r| {
@@ -1410,14 +1410,14 @@ fn run_gc_inner(
             ) as i64;
             let expired_hibernated: Vec<EvictionCandidate> = {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare(&format!(
                         "SELECT rc.rowid, rc.language, rc.sid, rc.cwd, rc.owner, rc.home, rc.slot, rc.lease,
                                 rc.epoch, rc.revision, rc.blob_id, rc.compressed_bytes
                          FROM repl_checkpoints rc
                          JOIN sessions s ON s.id = rc.owner
                          LEFT JOIN channels ch_home ON ch_home.id = rc.home
                          LEFT JOIN channels ch_sess ON ch_sess.id = s.channel_id
-                         WHERE rc.phase = 'clean'
+                         WHERE rc.phase = 'clean' AND NOT {SWITCH_PROTECTED}
                            AND s.status = 'hibernated'
                            AND COALESCE(ch_home.pinned, 0) = 0
                            AND COALESCE(ch_sess.pinned, 0) = 0
@@ -1431,7 +1431,7 @@ fn run_gc_inner(
                            )
                            AND rc.last_used_at_ms < ?1
                          ORDER BY rc.last_used_at_ms ASC, rc.rowid ASC",
-                    )
+                    ))
                     .map_err(|e| format!("prepare hibernated ckpt gc: {e}"))?;
                 let out = stmt
                     .query_map(params![cutoff], |r| {
@@ -1506,12 +1506,12 @@ fn run_gc_inner(
         }
         let expired_standalone: Vec<ExpiredStandaloneRow> = {
             let mut stmt = conn
-                .prepare(
+                .prepare(&format!(
                     "SELECT rc.rowid, rc.language, rc.sid, rc.cwd, rc.home, rc.blob_id, rc.compressed_bytes
                      FROM repl_checkpoints rc
                      LEFT JOIN channels ch_home ON ch_home.id = rc.home
                      WHERE rc.owner IS NULL
-                       AND rc.phase = 'clean'
+                       AND rc.phase = 'clean' AND NOT {SWITCH_PROTECTED}
                        AND COALESCE(ch_home.pinned, 0) = 0
                        AND NOT EXISTS(
                            SELECT 1 FROM pool_slots ps
@@ -1523,7 +1523,7 @@ fn run_gc_inner(
                        )
                        AND rc.last_used_at_ms < ?1
                      ORDER BY rc.last_used_at_ms ASC, rc.rowid ASC",
-                )
+                ))
                 .map_err(|e| format!("prepare standalone ckpt gc: {e}"))?;
             let out = stmt
                 .query_map(params![cutoff], |r| {

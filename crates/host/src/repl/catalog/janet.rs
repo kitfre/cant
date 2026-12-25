@@ -52,6 +52,7 @@ impl Reservations {
         // neither old declarations nor new capabilities into a retained worker.
         for set in [
             Builtins::Current,
+            Builtins::BeforeUnix,
             Builtins::BeforeReadUntil,
             Builtins::BeforeDataTools,
         ] {
@@ -105,6 +106,10 @@ impl CapabilityCatalog {
 }
 
 impl GenerationContracts {
+    pub(in crate::repl) fn uses_current_builtins(&self) -> bool {
+        self.builtins == Builtins::Current
+    }
+
     // Include disabled builtins: re-enabling one cannot change the meaning
     // of an already compiled export. Never project only a subset of a mount.
     pub(in crate::repl) fn check_builtins(
@@ -259,6 +264,8 @@ mod tests {
         fn binding_key(&self, path: &[String]) -> String {
             if path == ["room", "set"] {
                 "room/put".into()
+            } else if path == ["unix", "request"] {
+                "unix/request".into()
             } else if path == ["pty", "readUntil"] {
                 "pty/read-until".into()
             } else {
@@ -474,6 +481,139 @@ mod tests {
         }
         catalog.register(cap("pty/other", "other"));
         assert!(!catalog.accepts_checkpoint_reservations(&data));
+    }
+
+    #[test]
+    fn unix_request_only_appears_in_current_generations() {
+        let catalog = CapabilityCatalog::new();
+        catalog.register(cap("system/exec", "__cant_system_exec"));
+        catalog.register(cap("http/request", "__cant_http_request"));
+        let save = |g: &GenerationContracts| g.pack(&catalog, id(&[])).unwrap();
+        let base = save(&GenerationContracts::default());
+        catalog.register(cap("pty/read", "__cant_pty_read"));
+        let data = save(&GenerationContracts::default());
+        catalog.register(cap("pty/readUntil", "__cant_pty_read_until"));
+        let until = save(&GenerationContracts::default());
+        catalog.register(cap("unix/request", "__cant_unix_request"));
+        let current = save(&GenerationContracts::default());
+
+        let plan = |locks: &mut GenerationContracts| {
+            CallCatalog::plan(
+                &catalog,
+                &Janet,
+                vec![],
+                vec![],
+                &Snapshot::default(),
+                &[],
+                std::slice::from_mut(locks),
+            )
+        };
+        let all: Vec<_> = catalog.metas().into_iter().map(|m| m.api_path).collect();
+        let unix = all.last().unwrap();
+        let unscoped = plan(&mut GenerationContracts::unscoped_janet());
+        assert_eq!(unscoped.bindings().api_paths, all[..2]);
+        assert!(is_path_disabled(unix, &unscoped.disabled_namespaces));
+        for (bytes, count) in [(base, 2), (data, 3), (until, 4), (current, 5)] {
+            let mut restored =
+                GenerationContracts::unpack(&bytes, &catalog, &Janet, id(&[]), &[]).unwrap();
+            let call = plan(&mut restored);
+            assert_eq!(call.bindings().api_paths, all[..count]);
+            assert_eq!(
+                is_path_disabled(unix, &call.disabled_namespaces),
+                count < all.len()
+            );
+            assert_eq!(restored.uses_current_builtins(), count == all.len());
+            assert_eq!(save(&restored), bytes);
+        }
+    }
+
+    #[test]
+    fn retired_unix_spellings_conflict_even_in_offline_preflight() {
+        let catalog = CapabilityCatalog::new();
+        let aliases = [
+            cap("unix/request", "demo"),
+            cap("demo/read", "unix/request"),
+            cap("demo/read", "unix.request"),
+            cap("demo/read", "tools.unix.request"),
+            cap("demo/read", "__cant_unix_request"),
+        ];
+        catalog.register(cap("unix/request", "__cant_unix_request"));
+        for alias in aliases {
+            let mut locks = GenerationContracts::default();
+            let m = alias.meta();
+            assert!(locks.admit(
+                Owner::Adapter(AdapterScope::Session),
+                m,
+                &names(m, &Janet),
+                0
+            ));
+            let bytes = locks.pack(&CapabilityCatalog::new(), id(&[])).unwrap();
+            assert!(!catalog.accepts_checkpoint_reservations(&bytes));
+            assert!(matches!(
+                GenerationContracts::unpack(&bytes, &catalog, &Janet, id(&[]), &[]),
+                Err(Invalid)
+            ));
+            let plan = CallCatalog::plan(
+                &catalog,
+                &Janet,
+                vec![(AdapterScope::Session, alias)],
+                vec![],
+                &Snapshot::default(),
+                &[],
+                &mut [GenerationContracts::unscoped_janet()],
+            );
+            assert!(plan.extra.is_empty());
+        }
+    }
+
+    #[test]
+    fn unix_request_requires_both_builtin_permissions_for_discovery_and_dispatch() {
+        let catalog = CapabilityCatalog::new();
+        catalog.register(cap("unix/request", "__cant_unix_request"));
+        let unix = catalog.get_by_tool_name("__cant_unix_request").unwrap();
+        let path = &unix.meta().api_path;
+        let check = |disabled: &[String], visible: bool| {
+            for guest in [
+                &Janet as &dyn GuestLanguage,
+                &crate::language::StubMontyLang,
+            ] {
+                let call = CallCatalog::plan(
+                    &catalog,
+                    guest,
+                    vec![],
+                    vec![],
+                    &Snapshot::default(),
+                    disabled,
+                    &mut [GenerationContracts::default()],
+                );
+                assert_eq!(
+                    call.projection
+                        .discovery()
+                        .iter()
+                        .any(|b| b.meta.api_path == *path),
+                    visible
+                );
+                assert_eq!(!is_path_disabled(path, &call.disabled_namespaces), visible);
+            }
+        };
+        check(&[], false);
+        catalog.register(cap("system/exec", "__cant_system_exec"));
+        check(&[], false);
+        catalog.register(cap("http/request", "__cant_http_request"));
+        check(&[], true);
+        check(&["system.pipeline".into(), "http.other".into()], true);
+        for denied in [
+            "system",
+            "system.exec",
+            "system/exec",
+            "http",
+            "http.request",
+            "http/request",
+            "unix",
+            "unix.request",
+        ] {
+            check(&[denied.into()], false);
+        }
     }
 
     #[test]

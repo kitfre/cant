@@ -34,6 +34,8 @@ pub(crate) mod reply_routes;
 pub mod skills;
 #[cfg(all(test, unix))]
 pub(crate) mod tests;
+mod upgrade;
+pub(crate) use upgrade::UpgradeTarget;
 
 use self::agy_acp::AgyLaunchConfig;
 use self::catalog::{ModelCatalogCache, ModelCheck};

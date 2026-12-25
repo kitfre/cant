@@ -8,6 +8,7 @@ pub mod output;
 pub mod process;
 pub(crate) mod pty;
 mod sqlite;
+mod unix;
 pub mod workspace;
 pub(crate) mod workspaces;
 
@@ -23,6 +24,7 @@ pub fn register_builtin_capabilities(catalog: &CapabilityCatalog) {
     workspace::register(catalog);
     workspaces::register(catalog);
     net::register(catalog);
+    unix::register(catalog);
     llm::register(catalog);
     context::register(catalog);
     crate::jobs::register_job_capabilities(catalog);
@@ -49,8 +51,13 @@ mod tests {
         );
 
         // Only genuinely arbitrary JSON payloads may omit concrete object properties.
-        const DYNAMIC_ALLOWLIST: &[&str] =
-            &["json.decode", "room.get", "room.document", "workspace.pins"];
+        const DYNAMIC_ALLOWLIST: &[&str] = &[
+            "json.decode",
+            "room.get",
+            "room.document",
+            "unix.request",
+            "workspace.pins",
+        ];
 
         for meta in &metas {
             let name = meta.public_name();

@@ -4,7 +4,7 @@ mod admission;
 #[cfg(test)]
 mod tests;
 
-pub(super) use admission::{Intent, Pending};
+pub(super) use admission::{verify_upgrade_side, Intent, Pending};
 
 use super::*;
 use crate::{

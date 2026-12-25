@@ -4,6 +4,7 @@ mod catalog;
 mod completion;
 mod display;
 mod janet;
+mod upgrade;
 use crate::adapter::AdapterHub;
 use crate::capability::{
     Arguments, CallContext, Capability, CapabilityCatalog, CapabilityMeta, FileCoverageLedger,
@@ -1332,6 +1333,7 @@ pub struct ReplManager {
     janet_runner_pin: Option<&'static str>,
     monty_runner_pin: Option<&'static str>,
     language_switch_lock: Arc<tokio::sync::Mutex<()>>,
+    upgrade_epoch: Arc<Mutex<Uuid>>,
 }
 
 impl ReplManager {
@@ -1447,6 +1449,7 @@ impl ReplManager {
             janet_runner_pin: None,
             monty_runner_pin: None,
             language_switch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            upgrade_epoch: Arc::new(Mutex::new(Uuid::new_v4())),
         }
     }
 

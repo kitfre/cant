@@ -17,6 +17,7 @@ pub const INTENTS: &[(&str, [&str; 2])] = &[
     ("database", ["sqlite", "query"]),
     ("back up database", ["sqlite", "backup"]),
     ("terminal", ["pty", "start"]),
+    ("Unix socket", ["unix", "request"]),
     ("run commands", ["system", "exec"]),
     ("background jobs", ["background", "start"]),
 ];

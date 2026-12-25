@@ -33,6 +33,7 @@ struct Contract {
 enum Builtins {
     #[default]
     Current,
+    BeforeUnix,
     BeforeReadUntil,
     BeforeDataTools,
 }
@@ -41,7 +42,8 @@ impl Builtins {
     fn excludes(self, path: &[String]) -> bool {
         let [ns, op] = path else { return false };
         match (ns.as_str(), op.as_str()) {
-            ("pty", "readUntil") => self != Self::Current,
+            ("unix", "request") => self != Self::Current,
+            ("pty", "readUntil") => matches!(self, Self::BeforeReadUntil | Self::BeforeDataTools),
             ("json", "encode" | "decode")
             | ("sqlite", "query" | "backup")
             | ("pty", "start" | "send" | "read" | "resize" | "close") => {
@@ -324,6 +326,18 @@ impl CallCatalog {
                 .filter(|m| generations.iter().any(|g| g.builtins.excludes(&m.api_path)))
                 .map(CapabilityMeta::public_name),
         );
+        // A socket request needs both process and network access. Apply this
+        // to the dispatch policy as well as the visible guest bindings.
+        let enabled = |path: [&str; 2]| {
+            metas
+                .iter()
+                .any(|m| m.api_path == path && !is_path_disabled(&m.api_path, &disabled_namespaces))
+        };
+        if enabled(["unix", "request"])
+            && !(enabled(["system", "exec"]) && enabled(["http", "request"]))
+        {
+            disabled_namespaces.push("unix.request".into());
+        }
         let disabled = &disabled_namespaces;
         metas.retain(|m| !is_path_disabled(&m.api_path, disabled));
         let guest = language.identity();

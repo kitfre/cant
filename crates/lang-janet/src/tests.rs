@@ -283,6 +283,37 @@ fn raw_tail_keeps_omission_nil_and_duplicates_distinct() {
 }
 
 #[test]
+fn unix_request_preserves_open_json_and_requires_a_value() {
+    let request = route("unix/request");
+    let path = || Json(json!("demo.sock"));
+    assert!(request.encode(&[path()]).is_err());
+    assert!(request.encode(&[path(), Nil]).is_err());
+    for value in [
+        Value::Null,
+        json!(false),
+        json!({"nextOffset": null, "next-offset": false}),
+    ] {
+        assert_eq!(
+            wire(
+                &request,
+                &[
+                    path(),
+                    Json(value.clone()),
+                    kw("timeout-ms"),
+                    Json(json!(25)),
+                    kw("max-bytes"),
+                    Json(json!(100))
+                ]
+            ),
+            json!({"path":"demo.sock", "value":value, "timeoutMs":25, "maxBytes":100})
+        );
+        let result = request.checked_result(value.clone()).unwrap();
+        assert_eq!(result.ty, &Type::Json);
+        assert_eq!(result.value, value);
+    }
+}
+
+#[test]
 fn open_room_json_is_not_a_record_and_cas_is_never_defaulted() {
     let put = route("room/put");
     let name = || Json(json!("room/report"));

@@ -22,7 +22,8 @@ import tempfile
 
 REQUIRED = {"cant", "cant-janet-runner", "cant-monty-runner"}
 JANET = ("cant-janet-runner", "cant-janet-runner-previous",
-         "cant-janet-runner-previous-2", "cant-janet-runner-previous-3")
+         "cant-janet-runner-previous-2", "cant-janet-runner-previous-3",
+         "cant-janet-runner-previous-4")
 MANAGED = REQUIRED | {"cant-psychoscript-runner", *JANET}
 STORE = {"cant.db", "cant.db.lock", "cant.db-wal", "cant.db-shm", "cant.db-journal",
          "janet.key", "checkpoints"}

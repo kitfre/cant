@@ -86,6 +86,21 @@ impl Registry {
         self.snapshot()
     }
 
+    // Publication persists before updating `active`. Fence the writer too,
+    // so a workspace switch cannot commit between those two steps.
+    pub(crate) fn fence_mounts(
+        &self,
+        rows: &[MountedPrelude],
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        let guard = self
+            .writer
+            .try_lock()
+            .map_err(|_| "Mount update in progress")?;
+        self.matches(rows)
+            .then_some(guard)
+            .ok_or_else(|| "Mounted preludes changed; review again".into())
+    }
+
     pub(crate) fn matches_for(&self, language: Language, rows: &[MountedPrelude]) -> bool {
         if language.mounts().is_none() {
             rows.is_empty()

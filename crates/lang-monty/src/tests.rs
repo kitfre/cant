@@ -381,7 +381,7 @@ fn sdk_catalog_is_bounded_and_nominal_names_are_unambiguous() {
             assert!(
                 matches!(
                     b.name.as_str(),
-                    "json.decode" | "room.get" | "room.document"
+                    "json.decode" | "room.get" | "room.document" | "unix.request"
                 ),
                 "{}",
                 b.name

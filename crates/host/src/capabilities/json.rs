@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const MAX_BYTES: usize = 256 * 1024;
+pub(super) const MAX_BYTES: usize = 256 * 1024;
 // Match the Janet and Monty conversion budgets, including the root value.
 const MAX_DEPTH: usize = 64;
 const MAX_VALUES: usize = 65_536;
@@ -35,15 +35,22 @@ fn check_size(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn encode(value: &Value) -> Result<Value, String> {
+pub(super) fn stringify(value: &Value) -> Result<String, String> {
     check(value, 0, &mut 0)?;
     let text = value.to_string();
     check_size(&text)?;
-    Ok(Value::String(text))
+    Ok(text)
+}
+
+fn encode(value: &Value) -> Result<Value, String> {
+    stringify(value).map(Value::String)
 }
 
 fn decode(value: &Value) -> Result<Value, String> {
-    let text = value.as_str().ok_or("expected JSON text")?;
+    parse(value.as_str().ok_or("expected JSON text")?)
+}
+
+pub(super) fn parse(text: &str) -> Result<Value, String> {
     check_size(text)?;
     let data = serde_json::from_str(text).map_err(|e| e.to_string())?;
     check(&data, 0, &mut 0)?;

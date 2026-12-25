@@ -41,3 +41,23 @@ const diff = cant().system.exec({command: "git", args: ["diff", "--stat"], captu
 If present, `cant().output.lines({id: diff.stdoutArtifact.id, limit: 40})`
 returns numbered lines. Use `output.search` with `literal` for focused reads.
 See [jobs](jobs.md) for longer work.
+
+## Request JSON over a Unix socket
+
+Use only a trusted, authorized filesystem socket, never the Cant daemon. Paths
+can be absolute or relative to the working directory. The host must allow
+`unix.request`, `system.exec` and `http.request`.
+
+```javascript
+cant().unix.request({path: "demo.sock", value: {op: "status"},
+  timeoutMs: 1000, maxBytes: 4096})
+```
+
+Pass a value, not pre-encoded text. Cant sends one compact JSON line and
+returns the decoded JSON value of the first LF-terminated reply line.
+Object keys keep their exact spelling; JSON null is `null`.
+
+Optional integer limits: `timeoutMs` covers the whole call (default 5000 ms,
+range 1–30000); `maxBytes` applies separately to each direction, excluding
+LF (default 262144, range 1–262144). Cant never retries. If a timeout follows
+a write, the peer may have acted. Check before repeating the request.

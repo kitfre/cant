@@ -13,6 +13,7 @@ pub(super) const REVIEWED: &[(&str, &str)] = &[
     ("workspace", "pin unpin pins stats"),
     ("workspaces", "list acquire renew release land discard reset refresh"),
     ("http", "request"),
+    ("unix", "request"),
     ("web", "search fetch"),
     ("llm", "ask map"),
     ("ctx", "log frame pin unpin fold slice checkpoint checkpoints inspect branch"),

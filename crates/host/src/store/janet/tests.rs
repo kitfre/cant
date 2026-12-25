@@ -90,6 +90,273 @@ async fn saved(store: &StateStore, g: &ScopeGuard) -> Cursor {
     cursor
 }
 
+const PRIMARY: Offer = Offer {
+    executable: [7; 32],
+    ..OFFER
+};
+
+fn switch_home(disk: &Disk) {
+    disk.db()
+        .execute_batch(
+            "INSERT INTO channels(id,kind,members_json,created_at,updated_at)
+         VALUES ('room','room',json_array('demo'),1,1);
+         INSERT INTO sessions(id,driver,cwd,channel_id,status,repl_guest,created_at,updated_at)
+         VALUES ('demo','demo','/workspace/demo','room','hibernated','janet',1,1);",
+        )
+        .unwrap();
+}
+
+fn switch_scope() -> Scope {
+    Scope {
+        sid: "demo".into(),
+        owner: Some("demo".into()),
+        cwd: CWD.into(),
+        partition: Partition::Channel("room".into()),
+        lease: None,
+    }
+}
+
+async fn switch_image(store: &StateStore, offer: Offer) -> ScopeGuard {
+    let guard = store
+        .janet_guard(switch_scope(), Default::default(), None)
+        .unwrap();
+    let Load::Empty(cursor) = store.load(&guard, offer).await.unwrap() else {
+        panic!("not empty")
+    };
+    let flight = store.begin(&guard, &cursor, 1).await.unwrap();
+    let mut save = image_bytes(1, incompressible(offer.executable[0].into(), 384 * 1024));
+    let Save::Image {
+        offer: target,
+        meta,
+        ..
+    } = &mut save
+    else {
+        unreachable!()
+    };
+    *target = offer;
+    meta.reservations = crate::capability::CapabilityCatalog::new().empty_checkpoint_reservations();
+    assert!(matches!(
+        store.finish(&guard, flight, save).await.unwrap(),
+        Outcome::Clean(_)
+    ));
+    guard
+}
+
+async fn inspect(store: &StateStore) -> Result<SwitchProof> {
+    store
+        .inspect_switch("demo", CWD, "room", vec![PRIMARY, OFFER])
+        .await
+}
+
+#[tokio::test]
+async fn switch_authenticates_parked_only_and_both_across_restart() {
+    let disk = Disk::new();
+    let catalog = crate::capability::CapabilityCatalog::new();
+    let check = |offers: Vec<Offer>| {
+        StateStore::check_checkpoint_snapshot(disk.path(), &catalog, move |guest| {
+            assert_eq!(guest, GuestId::Janet);
+            std::future::ready(Ok(offers.clone()))
+        })
+    };
+    let store = disk.open();
+    store.enable_janet().unwrap();
+    switch_home(&disk);
+    for key in [BEFORE, AFTER] {
+        assert!(store
+            .checkpoint_guard(key, switch_scope(), Default::default(), None)
+            .is_err());
+    }
+    let other = store
+        .checkpoint_guard("monty", switch_scope(), Default::default(), None)
+        .unwrap();
+    let original = switch_image(&store, OFFER).await;
+    let first = inspect(&store).await.unwrap();
+    assert_eq!(first.action, ReplUpgradeAction::Upgrade);
+    assert_eq!(first.stamp, inspect(&store).await.unwrap().stamp);
+    assert!(first.parked.is_none());
+    assert!(!original.is_revoked());
+    store.commit_switch(first.commit).unwrap();
+    assert!(original.is_revoked());
+    assert!(!other.is_revoked());
+    store.shutdown();
+    assert_eq!(check(vec![PRIMARY, OFFER]).await.unwrap()["verified"], 1);
+    assert!(check(vec![PRIMARY]).await.is_err());
+
+    let store = disk.open();
+    store.enable_janet().unwrap();
+    assert!(store
+        .inspect_switch("demo", CWD, "room", vec![OFFER])
+        .await
+        .is_err());
+    let empty = inspect(&store).await.unwrap();
+    assert!(empty.active.is_none());
+    assert_eq!(empty.action, ReplUpgradeAction::Restore);
+    assert!(empty.parked.unwrap().1.offer() == OFFER);
+    store.commit_switch(empty.commit).unwrap();
+    let again = inspect(&store).await.unwrap();
+    assert_eq!(first.stamp, again.stamp);
+    store.commit_switch(again.commit).unwrap();
+    let stale = inspect(&store).await.unwrap();
+    let fresh = switch_image(&store, PRIMARY).await;
+    assert!(store.commit_switch(stale.commit).is_err());
+    assert!(!fresh.is_revoked());
+    // The next release prepends a new primary; it never becomes a third side.
+    let third = Offer {
+        executable: [8; 32],
+        ..PRIMARY
+    };
+    let later = || store.inspect_switch("demo", CWD, "room", vec![third, PRIMARY, OFFER]);
+    let restore = later().await.unwrap();
+    assert_eq!(restore.action, ReplUpgradeAction::Restore);
+    assert!(restore.parked.unwrap().0 == OFFER);
+    assert!(restore.active.unwrap().0 == PRIMARY);
+    store.commit_switch(restore.commit).unwrap();
+    assert!(fresh.is_revoked());
+    assert!(store
+        .inspect_switch("demo", CWD, "room", vec![third, OFFER, PRIMARY])
+        .await
+        .is_err());
+    let redo = later().await.unwrap();
+    assert_eq!(redo.action, ReplUpgradeAction::Upgrade);
+    assert!(redo.active.unwrap().1.offer() == OFFER);
+    assert!(redo.parked.unwrap().1.offer() == PRIMARY);
+    store.commit_switch(redo.commit).unwrap();
+    let reopened = later().await.unwrap();
+    assert_eq!(restore.stamp, reopened.stamp);
+    assert!(reopened.active.unwrap().0 == PRIMARY);
+    assert!(reopened.parked.unwrap().0 == OFFER);
+    store.shutdown();
+    assert_eq!(
+        check(vec![third, PRIMARY, OFFER]).await.unwrap()["verified"],
+        2
+    );
+    assert!(check(vec![OFFER, PRIMARY]).await.is_err());
+    assert!(check(vec![PRIMARY]).await.is_err());
+}
+
+#[tokio::test]
+async fn switch_rolls_back_both_keys_on_stale_authority_or_partial_write() {
+    let disk = Disk::new();
+    let store = disk.open();
+    store.enable_janet().unwrap();
+    switch_home(&disk);
+    let db = disk.db();
+    assert!(inspect(&store).await.is_err());
+    let old = switch_image(&store, OFFER).await;
+    let current = store
+        .inspect_switch("demo", CWD, "room", vec![OFFER])
+        .await
+        .unwrap();
+    assert!(store.commit_switch(current.commit).is_err());
+    let first = inspect(&store).await.unwrap();
+    db.execute("UPDATE channels SET members_json='[]'", [])
+        .unwrap();
+    assert!(store.commit_switch(first.commit).is_err());
+    assert!(!old.is_revoked());
+    db.execute("UPDATE channels SET members_json=json_array('demo')", [])
+        .unwrap();
+    store
+        .commit_switch(inspect(&store).await.unwrap().commit)
+        .unwrap();
+    let fresh = switch_image(&store, PRIMARY).await;
+    let third = Offer {
+        executable: [8; 32],
+        ..PRIMARY
+    };
+    assert!(store
+        .inspect_switch("demo", CWD, "room", vec![third, OFFER, PRIMARY])
+        .await
+        .is_err());
+    db.execute(
+        "UPDATE repl_checkpoints SET language=?1 WHERE language=?2",
+        [AFTER, BEFORE],
+    )
+    .unwrap();
+    assert!(inspect(&store).await.is_err());
+    db.execute(
+        "UPDATE repl_checkpoints SET language=?1 WHERE language=?2",
+        [BEFORE, AFTER],
+    )
+    .unwrap();
+    let proof = inspect(&store).await.unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF language ON repl_checkpoints
+        WHEN NEW.language='janet' BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    assert!(store.commit_switch(proof.commit).is_err());
+    assert_eq!(proof.stamp, inspect(&store).await.unwrap().stamp);
+    assert!(!fresh.is_revoked());
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    let stale = inspect(&store).await.unwrap();
+    db.execute(
+        "UPDATE repl_checkpoints SET header=x'00' WHERE language=?1",
+        [BEFORE],
+    )
+    .unwrap();
+    assert!(store.commit_switch(stale.commit).is_err());
+    assert!(inspect(&store).await.is_err());
+    assert!(!fresh.is_revoked());
+    assert!(matches!(
+        store.load(&fresh, PRIMARY).await.unwrap(),
+        Load::Clean(..)
+    ));
+    store.forget(&fresh).await.unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM repl_checkpoints", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn switch_pair_counts_against_quota_but_survives_lru_and_ttl_until_owner_removal() {
+    let disk = Disk::new();
+    let store = disk.open_with(PersistenceConfig {
+        max_total_mb: 16,
+        repl_snapshots_max_mb: 1,
+        hibernated_checkpoint_ttl_days: 1,
+        ..Default::default()
+    });
+    store.enable_janet().unwrap();
+    switch_home(&disk);
+    drop(switch_image(&store, OFFER).await);
+    store
+        .commit_switch(inspect(&store).await.unwrap().commit)
+        .unwrap();
+    drop(switch_image(&store, PRIMARY).await);
+    disk.db()
+        .execute("UPDATE repl_checkpoints SET last_used_at_ms=1", [])
+        .unwrap();
+    let writer = scope(&store, "writer");
+    let flight = first(&store, &writer).await;
+    assert!(matches!(
+        store
+            .finish(
+                &writer,
+                flight,
+                image_bytes(1, incompressible(42, 384 * 1024))
+            )
+            .await
+            .unwrap(),
+        Outcome::LiveOnly { quota: Some(_), .. }
+    ));
+    assert_eq!(store.run_gc(false).unwrap().pruned_checkpoints, 0);
+    let stats = store.storage_stats().unwrap().repl_checkpoints;
+    assert_eq!(stats.active_count, 2);
+    assert!(stats
+        .top_largest
+        .iter()
+        .all(|c| c.language == JANET_LANGUAGE));
+    assert!(inspect(&store).await.is_ok());
+    store.commit(StoreOp::DeleteSession("demo".into())).unwrap();
+    assert_eq!(
+        store.storage_stats().unwrap().repl_checkpoints.active_count,
+        0
+    );
+}
+
 #[tokio::test]
 async fn checkpoint_check_authenticates_without_replaying_or_touching_the_snapshot() {
     use crate::capability::CapabilityCatalog;

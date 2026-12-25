@@ -604,6 +604,7 @@ pub(crate) async fn handle_client(
         let _response_guard = matches!(
             &req,
             DaemonRequest::RequestDaemonRestart { .. }
+                | DaemonRequest::SessionReplUpgradeApply { .. }
                 | DaemonRequest::SetGuestLanguage { restart: true, .. }
         )
         .then(|| manager.sessions().response_guard());
@@ -1048,6 +1049,36 @@ pub(crate) async fn handle_client(
                 Err(message) => DaemonResponse::Error { message },
             },
             // Trusted local control socket only. Never expose as a REPL/MCP capability.
+            DaemonRequest::SessionReplUpgradePreview {
+                channel_id,
+                session_id,
+            } => {
+                let plan = manager.upgrade_preview(&channel_id, &session_id).await;
+                DaemonResponse::SessionReplUpgradePlan {
+                    channel_id,
+                    session_id,
+                    plan,
+                }
+            }
+            DaemonRequest::SessionReplUpgradeApply {
+                channel_id,
+                session_id,
+                action,
+                revision,
+            } => {
+                match manager
+                    .upgrade_apply(&channel_id, &session_id, action, &revision)
+                    .await
+                {
+                    Ok(summary) => DaemonResponse::SessionReplUpgraded {
+                        channel_id,
+                        session_id,
+                        action,
+                        summary,
+                    },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
             DaemonRequest::ChannelBouncePreview { channel_id } => {
                 match manager.sessions().bounce_preview(&channel_id) {
                     Ok((revision, agents)) => DaemonResponse::ChannelBouncePlan {
