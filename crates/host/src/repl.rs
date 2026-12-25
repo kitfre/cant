@@ -1375,14 +1375,16 @@ impl ReplManager {
         launch: InteractiveLaunchConfig,
     ) -> Self {
         let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
-        let sessions = Arc::new(SessionManager::build_with_languages(
+        let mut sessions = SessionManager::build_with_languages(
             Arc::clone(&comms),
             launch,
             Some(Arc::clone(&store)),
             Arc::clone(&jobs),
             language.identity(),
             additional_guest.as_ref().map(|guest| guest.identity()),
-        ));
+        );
+        sessions.adapters = Arc::clone(&adapters);
+        let sessions = Arc::new(sessions);
         let budgets = store.persistence_config().repl_budgets();
         Self {
             pool_config: Default::default(),

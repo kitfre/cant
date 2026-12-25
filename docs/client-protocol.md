@@ -36,6 +36,21 @@ Each room holds up to 32 documents, retaining 20 revisions each (256 KiB of comp
 
 A room client can advertise up to 16 `reply_capabilities` on `channel_send` and keep the sending socket open for sequential reverse calls. The first call binds the socket to that live reply turn; other turns and overlapping calls are refused. Answer each `InvokeCapability` with its matching `AdapterResult`. A disconnect, mismatched response, turn end, 20-second call timeout, or five-minute socket lifetime ends the sequence. There is no automatic retry. Older clients or daemons may close after one call. Saving a procedure never saves permission to call it.
 
+## Earlier context rotation (optional)
+
+A trusted global `attach_adapter` client may set `rotation_policy_v1: true`. Only the first eligible connection (no worker driver or rejected capabilities) receives `rotation_policy_v1: true` in `adapter_attached`. An absent flag means no delegation, including on older daemons. Disconnect or replacement releases ownership; other clients must attach again to opt in. This is a same-user management socket, not a guest tool or authentication by adapter ID.
+
+At the existing automatic checkpoint boundary Cant may ask whether to rotate **early**. Example request and reply on that connection:
+
+```json
+{"type":"rotation_policy_v1","call_id":"example","session_id":"demo","channel_id":"room","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}
+{"type":"adapter_result","call_id":"example","ok":true,"value":{"rotate":true}}
+```
+
+Counts are unsigned 64-bit integers from this turn's exact sample. `effective_window` is the smaller of the context window and any driver, configured or observed ceiling. `threshold` is the enabled native percentage (1–99). No transcript, prompt, model or paths are sent. Only successful non-direct turns in open, unarchived, public, non-ephemeral home rooms qualify. Manual rotation takes precedence. Native threshold and harness compaction triggers never wait for the adapter; disabled auto-rotation stays disabled.
+
+Reply `{"rotate":false}` in `value` to keep the current context or use `ok:false` to decline. If the provider is busy, disconnects, sends an invalid decision or misses the 250 ms deadline, native policy stands. Calls are never retried. A decision applies only to that boundary; clients must not schedule a separate checkpoint or rely on a response being acted on.
+
 ## Room REPL completion hints
 
 A successful human `repl_room_v1` `eval` reply may include `completionNames`, a top-level array of up to 512 callable names (at most 128 ASCII bytes each). Names come from the capability bindings admitted for that evaluation, in guest syntax: e.g. `files/read` in Janet, `files.read` in Monty, or `cant().files.read` in PsychoScript. The field is omitted when empty and on plain, attached, managed, failed or non-eval requests. Older daemons omit it too.

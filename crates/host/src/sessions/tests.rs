@@ -17401,7 +17401,7 @@ done
                 }
                 _ => unreachable!(),
             }
-            Self::launch(driver, dir, launch, threshold).await
+            Self::launch(driver, dir, launch, threshold, None).await
         }
 
         async fn launch(
@@ -17409,6 +17409,7 @@ done
             dir: TempDir,
             launch: InteractiveLaunchConfig,
             threshold: Option<u8>,
+            room: Option<OpenChannelOpts>,
         ) -> Self {
             let store = Arc::new(StateStore::in_memory());
             let mgr = Arc::new(SessionManager::with_store(
@@ -17423,11 +17424,19 @@ done
                 auto_rotate_percent: threshold,
                 ..Default::default()
             }));
+            let channel = room.map(|opts| {
+                mgr.comms
+                    .open_channel("human", dir.path(), opts)
+                    .unwrap()
+                    .channel
+                    .id
+            });
             let mut events = mgr.subscribe_events();
             let session = mgr
                 .start_session(StartSessionOpts {
                     driver: driver.into(),
                     cwd: dir.path().to_string_lossy().into_owned(),
+                    channel,
                     ..Default::default()
                 })
                 .await
@@ -17462,6 +17471,84 @@ done
         fn drop(&mut self) {
             self.mgr.shutdown_all();
             self.mgr.store.as_ref().unwrap().shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_policy_only_advances_eligible_public_room_turns() {
+        use cant_protocol::daemon::{AdapterScope, DaemonResponse};
+
+        for ephemeral in [false, true] {
+            let fixture = MockAcpFixture::new(&[HANDSHAKE, r#"
+read -r prompt
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"usage_update","used":72000,"size":100000}}}'
+echo '{"jsonrpc":"2.0","id":10,"result":{"stopReason":"end_turn"}}'
+read -r prompt
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"usage_update","used":80000,"size":100000}}}'
+echo '{"jsonrpc":"2.0","id":11,"result":{"stopReason":"end_turn"}}'
+read -r eof
+"#].concat());
+            let launch = InteractiveLaunchConfig {
+                agy: fixture.launch_config(),
+                ..Default::default()
+            };
+            let room = OpenChannelOpts {
+                name: Some("#lab".into()),
+                ephemeral,
+                ..Default::default()
+            };
+            let mut s =
+                UsageSession::launch("agy", fixture.dir, launch, Some(80), Some(room)).await;
+            let (tx, mut calls) = tokio::sync::mpsc::channel(4);
+            let (adapter, _) = s.mgr.adapters.attach(
+                "policy".into(),
+                String::new(),
+                AdapterScope::Global,
+                false,
+                None,
+                vec![],
+                tx,
+            );
+            assert!(s.mgr.adapters.claim_rotation_policy(&adapter));
+            let store = s.mgr.store.clone().unwrap();
+            let first = s.turn().await;
+            assert_eq!(first.context_usage.unwrap().used_tokens, 72_000);
+            if !ephemeral {
+                let Some(DaemonResponse::RotationPolicyV1 {
+                    call_id,
+                    session_id,
+                    channel_id,
+                    driver,
+                    used_tokens: 72_000,
+                    effective_window: 100_000,
+                    threshold: 80,
+                }) = timeout(Duration::from_secs(5), calls.recv()).await.unwrap()
+                else {
+                    panic!("expected early rotation policy request");
+                };
+                assert_eq!(session_id, s.id);
+                assert_eq!(Some(channel_id), first.channel_id);
+                assert_eq!(driver, "agy");
+                adapter.resolve_result(&call_id, true, Some(json!({"rotate": true})), None);
+                let rotated = s.wait(SessionStatus::Hibernated).await;
+                let checkpoints = store.list_context_checkpoints(&s.id, 2).unwrap();
+                assert_eq!(checkpoints.len(), 1);
+                assert_eq!(
+                    rotated.active_checkpoint_id.as_ref(),
+                    Some(&checkpoints[0].id)
+                );
+
+                // The first turn on the fresh handle is also at 72%, but guarded against loops.
+                assert_eq!(s.turn().await.context_usage.unwrap().used_tokens, 72_000);
+            }
+            // Idle precedes the policy decision. The next native rotation fences both turns.
+            assert_eq!(s.turn().await.context_usage.unwrap().used_tokens, 80_000);
+            let native = s.wait(SessionStatus::Hibernated).await;
+            assert!(native.active_checkpoint_id.is_some());
+            assert!(
+                calls.is_empty(),
+                "unexpected policy request (ephemeral={ephemeral})"
+            );
         }
     }
 
@@ -17607,7 +17694,7 @@ exec sleep 30
                 },
                 ..Default::default()
             };
-            let mut s = UsageSession::launch("pi", dir, launch, Some(80)).await;
+            let mut s = UsageSession::launch("pi", dir, launch, Some(80), None).await;
             let first = s.turn().await.context_usage.unwrap();
             assert_eq!(
                 first.compaction_ceiling_source,

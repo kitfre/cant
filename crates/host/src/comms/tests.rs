@@ -586,6 +586,32 @@ fn persistent_manager(dir: &tempfile::TempDir) -> Arc<crate::repl::ReplManager> 
 }
 
 #[test]
+fn rotation_policy_never_enqueues_for_private_or_unbound_rooms() {
+    let hub = CommsHub::new();
+    let cwd = Path::new("/workspace/demo");
+    let private = hub
+        .open_private_room("agent", "fern", cwd, None, RoomPrompts::default())
+        .unwrap();
+    let public = hub
+        .open_channel(
+            "agent",
+            cwd,
+            OpenChannelOpts {
+                name: Some("garden".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    hub.register_managed("agent", Some(&private.id));
+    for room in [private, public] {
+        assert!(hub
+            .with_public_home::<()>("agent", &room.id, || panic!("unexpected disclosure"))
+            .is_none());
+    }
+}
+
+#[test]
 fn forget_channel_member_requires_exact_absent_id_and_active_public_room() {
     let hub = CommsHub::new();
     let cwd = Path::new("/workspace/demo");

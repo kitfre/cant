@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod managed;
+mod rotation;
 use cant_protocol::daemon::ReplLaunchId;
 pub(crate) use managed::ManagedAttach;
 
@@ -201,7 +202,8 @@ impl AdapterSession {
         error: Option<String>,
     ) {
         if let Some(tx) = self.take_reply(call_id) {
-            if ok {
+            // A contradictory rotation decision must fall back to native policy.
+            if ok && (error.is_none() || !call_id.starts_with(rotation::CALL_PREFIX)) {
                 let _ = tx.send(Ok(value.unwrap_or(Value::Null)));
             } else {
                 let _ = tx.send(Err((
@@ -304,7 +306,7 @@ impl ExternalAdapterCapability {
         args: Value,
         name: &str,
         live: impl FnOnce() -> bool,
-    ) -> Result<PendingCall<'_>, CapabilityError> {
+    ) -> Result<PendingCall, CapabilityError> {
         let unavailable = || CapabilityError::NotFound(self.meta.public_name());
         let adapter = &self.adapter;
         let mut current = false;
@@ -343,7 +345,7 @@ impl ExternalAdapterCapability {
             args,
         });
         Ok(PendingCall {
-            adapter,
+            adapter: Arc::clone(adapter),
             call_id,
             rx,
         })
@@ -351,13 +353,13 @@ impl ExternalAdapterCapability {
 }
 
 // Also clean up on scope revocation or a dropped caller future.
-struct PendingCall<'a> {
-    adapter: &'a AdapterSession,
+struct PendingCall {
+    adapter: Arc<AdapterSession>,
     call_id: String,
     rx: oneshot::Receiver<Result<Value, (String, String)>>,
 }
 
-impl Drop for PendingCall<'_> {
+impl Drop for PendingCall {
     fn drop(&mut self) {
         self.adapter
             .pending_caps
@@ -367,7 +369,7 @@ impl Drop for PendingCall<'_> {
     }
 }
 
-impl PendingCall<'_> {
+impl PendingCall {
     async fn receive(mut self) -> Result<Value, CapabilityError> {
         match (&mut self.rx).await {
             Ok(Ok(val)) => Ok(val),
@@ -393,6 +395,7 @@ struct HubInner {
     by_session: HashMap<String, String>,
     /// Ordered list of active daemon-wide (`AdapterScope::Global`) adapter_ids
     global_adapters: Vec<String>,
+    rotation_policy: Option<Arc<AdapterSession>>,
     /// Maps driver_name -> latest adapter_id advertising that driver
     by_driver: HashMap<String, String>,
 }
@@ -408,6 +411,9 @@ impl HubInner {
             self.by_session.remove(&session.session_id);
         }
         self.global_adapters.retain(|active| active != id);
+        if self.owns_rotation_policy(&session) {
+            self.rotation_policy = None;
+        }
         if let Some(driver) = &session.driver_name {
             if self
                 .by_driver

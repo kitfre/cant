@@ -1836,6 +1836,9 @@ pub enum DaemonRequest {
     },
     /// Attach a persistent bidirectional harness adapter (e.g. Pi) for reverse-RPC capabilities & workers.
     AttachAdapter {
+        /// Request the daemon-wide early rotation callback on this connection.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rotation_policy_v1: bool,
         #[serde(default)]
         private_room_aware: bool,
         adapter_id: String,
@@ -1867,7 +1870,7 @@ pub enum DaemonRequest {
     UpdateCapabilities {
         capabilities: Vec<ExternalCapabilitySpec>,
     },
-    /// Reply from an attached adapter to an `InvokeCapability` or `RunWorker` reverse-RPC call.
+    /// Reply to an `InvokeCapability`, `RunWorker` or `RotationPolicyV1` reverse-RPC call.
     AdapterResult {
         call_id: String,
         ok: bool,
@@ -2446,6 +2449,9 @@ pub enum DaemonResponse {
     },
     Event(DaemonEvent),
     AdapterAttached {
+        /// Present only if this connection owns the callback.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rotation_policy_v1: bool,
         adapter_id: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rejected_capabilities: Vec<RejectedCapability>,
@@ -2453,6 +2459,16 @@ pub enum DaemonResponse {
     /// The entire managed capability batch was accepted on this connection.
     ManagedCapabilitiesUpdated {
         revision: u64,
+    },
+    /// Answer with AdapterResult; only ok:true and value:{"rotate":true} request early rotation.
+    RotationPolicyV1 {
+        call_id: String,
+        session_id: String,
+        channel_id: String,
+        driver: String,
+        used_tokens: u64,
+        effective_window: u64,
+        threshold: u8,
     },
     InvokeCapability {
         #[serde(default, skip_serializing_if = "Option::is_none")]

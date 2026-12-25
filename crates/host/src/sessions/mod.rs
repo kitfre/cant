@@ -906,6 +906,7 @@ pub struct SessionManager {
     pub(crate) preludes: preludes::Registry,
     pool: Arc<PoolRuntime>,
     pub(crate) reply_routes: reply_routes::Routes,
+    pub(crate) adapters: Arc<crate::adapter::AdapterHub>,
     wake_lock: Mutex<Phase>,
     drain: Arc<Drain>,
     comms: Arc<CommsHub>,
@@ -1211,6 +1212,7 @@ impl SessionManager {
             preludes: preludes::Registry::new(store.as_deref(), language),
             pool: Default::default(),
             reply_routes: Default::default(),
+            adapters: Arc::default(),
             wake_lock: Mutex::default(),
             drain: Arc::default(),
             comms,
@@ -1633,6 +1635,44 @@ impl SessionManager {
     pub(crate) fn effective_rotate_percent(&self, driver: &str) -> Option<u8> {
         self.context_config_policy()
             .effective_rotate_percent(driver)
+    }
+
+    // Never send a cached summary. Only an exact, enriched sample from the
+    // just-committed turn reaches here. Native rotation cannot be vetoed.
+    async fn rotate_on_usage(
+        &self,
+        sid: &str,
+        policy_room: Option<&str>,
+        driver: &str,
+        threshold: u8,
+        sample: Option<(u64, u64)>,
+        stop: &CancellationToken,
+    ) -> bool {
+        let Some((used, window)) = sample else {
+            return false;
+        };
+        if u128::from(used) * 100 >= u128::from(window) * u128::from(threshold) {
+            return true;
+        }
+        let Some(room) = policy_room else {
+            return false;
+        };
+        let Some(reply) = self.comms.with_public_home(sid, room, || {
+            if stop.is_cancelled() {
+                return None;
+            }
+            self.adapters
+                .request_rotation(sid, room, driver, used, window, threshold)
+        }) else {
+            return false;
+        };
+        // No registry or room lock crosses the await. A policy response is
+        // advice for this boundary, never a second queued Rotate command.
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => false,
+            rotate = reply => rotate && self.comms.with_public_home(sid, room, || Some(())).is_some(),
+        }
     }
 
     pub(crate) fn global_auto_rotate_percent(&self) -> Option<u8> {
@@ -4727,7 +4767,7 @@ impl SessionManager {
                     let mut reply_position = None;
                     let mut timing = TurnTimingTracker::new(Instant::now());
                     let mut turn_outcome: Option<(String, String, Option<String>)> = None;
-                    let mut exact_percent_this_turn = None;
+                    let mut exact_usage_this_turn = None;
                     let mut harness_compacted_this_turn = false;
                     let reply_turn = reply_channel
                         .zip(source_seq)
@@ -4865,7 +4905,7 @@ impl SessionManager {
                                 SessionEvent::ObservedModel(model) => {
                                     active_observed_model = Some(model);
                                     peak_tracker.reset();
-                                    exact_percent_this_turn = None;
+                                    exact_usage_this_turn = None;
                                     harness_compacted_this_turn = false;
                                     mgr.with_active_turn(&session_id, stamp, |entry| {
                                         mgr.publish_usage(entry, None, None);
@@ -4911,14 +4951,14 @@ impl SessionManager {
                                                 &driver_compaction_config,
                                             );
                                         }
-                                        exact_percent_this_turn = usage
+                                        exact_usage_this_turn = usage
                                             .as_ref()
                                             .filter(|u| u.source == ContextUsageSource::Exact)
-                                            .map(ContextUsage::percent);
+                                            .map(|u| (u.used_tokens, u.effective_window().get()));
                                         mgr.publish_usage(
                                             entry,
                                             usage,
-                                            exact_percent_this_turn.and(origin.as_ref()),
+                                            exact_usage_this_turn.and(origin.as_ref()),
                                         );
                                     });
                                 }
@@ -5179,6 +5219,18 @@ impl SessionManager {
                                 ));
                             }
 
+                            // Interrupted, failed, direct and incomplete turns are
+                            // never delegated, even if the driver supplied usage.
+                            let policy_room = channel_id.as_deref().filter(|_| {
+                                !direct
+                                    && !cancelled
+                                    && !quota
+                                    && error.is_none()
+                                    && matches!(
+                                        stop_reason.as_str(),
+                                        "end_turn" | "completed" | "stop"
+                                    )
+                            });
                             let end = TurnEnd::Complete {
                                 renew,
                                 metrics,
@@ -5239,9 +5291,18 @@ impl SessionManager {
                                     if let Some(threshold) =
                                         mgr.effective_rotate_percent(current_driver.name())
                                     {
-                                        let threshold_crossed = exact_percent_this_turn
-                                            .is_some_and(|pct| pct >= f64::from(threshold));
-                                        if threshold_crossed || harness_compacted_this_turn {
+                                        if harness_compacted_this_turn
+                                            || mgr
+                                                .rotate_on_usage(
+                                                    &session_id,
+                                                    policy_room,
+                                                    current_driver.name(),
+                                                    threshold,
+                                                    exact_usage_this_turn,
+                                                    &stop,
+                                                )
+                                                .await
+                                        {
                                             #[cfg(test)]
                                             {
                                                 let delay = mgr

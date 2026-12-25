@@ -21,11 +21,11 @@ fn prepare(
     .unwrap()
 }
 
-fn send<'a>(
+fn send(
     hub: &AdapterHub,
     id: &ReplLaunchId,
-    cap: &'a ExternalAdapterCapability,
-) -> Result<PendingCall<'a>, CapabilityError> {
+    cap: &ExternalAdapterCapability,
+) -> Result<PendingCall, CapabilityError> {
     let guard = hub.inner.read().unwrap();
     cap.enqueue(
         guard.managed_registrations(id),

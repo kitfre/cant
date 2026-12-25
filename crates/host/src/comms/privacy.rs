@@ -227,6 +227,26 @@ impl CommsHub {
         Ok((ch_id, handle, pin))
     }
 
+    /// Admit a nonblocking operation under the same lock as visibility and
+    /// membership changes. Never resolve a stale home by name.
+    pub(crate) fn with_public_home<T>(
+        &self,
+        sid: &str,
+        room: &str,
+        admit: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let inner = self.inner.lock().unwrap();
+        let ch = inner.channels.get(room)?;
+        if inner.managed.get(sid)?.as_deref() != Some(room)
+            || !ch.active_member(sid)
+            || ch.visibility != ChannelVisibility::Public
+            || ch.ephemeral
+        {
+            return None;
+        }
+        admit()
+    }
+
     pub(crate) fn is_private_room(&self, id: &str) -> bool {
         self.inner
             .lock()

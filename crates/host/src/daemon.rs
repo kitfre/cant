@@ -2157,8 +2157,9 @@ impl<'a> AdapterConnection<'a> {
         {
             return None;
         }
-        let (session, rejected_capabilities, revision) = match request {
+        let (session, rejected_capabilities, revision, rotation_policy_v1) = match request {
             DaemonRequest::AttachAdapter {
+                rotation_policy_v1,
                 private_room_aware,
                 adapter_id,
                 session_id,
@@ -2184,7 +2185,10 @@ impl<'a> AdapterConnection<'a> {
                     capabilities,
                     outbound,
                 );
-                (session, rejected, None)
+                let accepted = rotation_policy_v1
+                    && rejected.is_empty()
+                    && manager.adapters().claim_rotation_policy(&session);
+                (session, rejected, None, accepted)
             }
             DaemonRequest::AttachManagedV1 {
                 adapter_id,
@@ -2206,11 +2210,12 @@ impl<'a> AdapterConnection<'a> {
                     .adapters()
                     .attach_managed(manager.sessions(), attach, outbound)
                     .ok()?;
-                (session, vec![], Some(0))
+                (session, vec![], Some(0), false)
             }
             _ => return None,
         };
         let ack = DaemonResponse::AdapterAttached {
+            rotation_policy_v1,
             adapter_id: session.adapter_id.clone(),
             rejected_capabilities,
         };
@@ -4597,6 +4602,48 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn rotation_policy_v1_socket_negotiates_and_uses_adapter_result() {
+        use serde_json::{json, Value};
+
+        let manager = test_manager();
+        let (server, client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_client(
+            server,
+            manager.clone(),
+            CancellationToken::new(),
+        ));
+        timeout(Duration::from_secs(2), async {
+            let (reader, mut writer) = client.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let attach = json!({
+                "type":"attach_adapter", "adapter_id":"bridge", "session_id":"visitor",
+                "scope":"global", "rotation_policy_v1":true
+            });
+            writer.write_all(format!("{attach}\n").as_bytes()).await.unwrap();
+            let ack: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(ack, json!({"type":"adapter_attached", "adapter_id":"bridge", "rotation_policy_v1":true}));
+
+            for error in [None, Some("declined")] {
+                let decision = manager.adapters().request_rotation("demo", "ch-1", "pi", 72_000, 100_000, 80).unwrap();
+                let frame: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let id = frame["call_id"].as_str().unwrap();
+                assert_eq!(frame, json!({
+                    "type":"rotation_policy_v1", "call_id":id, "session_id":"demo", "channel_id":"ch-1",
+                    "driver":"pi", "used_tokens":72_000, "effective_window":100_000, "threshold":80
+                }));
+                let mut reply = json!({"type":"adapter_result", "call_id":id, "ok":true, "value":{"rotate":true}});
+                if let Some(message) = error {
+                    reply["error"] = json!(message);
+                }
+                writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                assert_eq!(decision.await, error.is_none());
+            }
+            drop(writer);
+            task.await.unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn global_adapter_connection_attaches_and_cleans_up_on_disconnect() {
         use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
 
@@ -4611,6 +4658,7 @@ pub(crate) mod tests {
 
         let (r, mut w) = client.into_split();
         let req = DaemonRequest::AttachAdapter {
+            rotation_policy_v1: false,
             private_room_aware: true,
             adapter_id: "global-bridge".into(),
             session_id: "bridge-host".into(),
@@ -4635,6 +4683,7 @@ pub(crate) mod tests {
             serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
             DaemonResponse::AdapterAttached { .. }
         ));
+        assert!(!line.contains("rotation_policy_v1"));
 
         // Visible from any unrelated session while connected.
         assert_eq!(
@@ -4673,6 +4722,7 @@ pub(crate) mod tests {
 
         let (r, mut w) = client.into_split();
         let attach = DaemonRequest::AttachAdapter {
+            rotation_policy_v1: true,
             private_room_aware: true,
             adapter_id: "emu-ui".into(),
             session_id: "emu-user".into(),
@@ -4706,6 +4756,7 @@ pub(crate) mod tests {
         reader.read_line(&mut line).await.unwrap();
         match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
             DaemonResponse::AdapterAttached {
+                rotation_policy_v1: false,
                 adapter_id,
                 rejected_capabilities,
             } => {

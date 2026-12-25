@@ -60,6 +60,7 @@ fn managed(sid: &str, id: &ReplLaunchId) -> Request {
 
 fn global(sid: &str) -> Request {
     Request::AttachAdapter {
+        rotation_policy_v1: false,
         session_id: sid.into(),
         adapter_id: ADAPTER.into(),
         scope: AdapterScope::Global,
@@ -144,7 +145,7 @@ impl Wire {
         let mut wire = Self::new(repl);
         wire.send(request).await;
         assert!(
-            matches!(wire.recv().await, Response::AdapterAttached { adapter_id, rejected_capabilities } if adapter_id == ADAPTER && rejected_capabilities.is_empty())
+            matches!(wire.recv().await, Response::AdapterAttached { adapter_id, rejected_capabilities, rotation_policy_v1: false } if adapter_id == ADAPTER && rejected_capabilities.is_empty())
         );
         wire
     }
@@ -244,6 +245,7 @@ async fn legacy_pi_worker_registration_requires_unstamped_mode_even_for_external
     timeout(Duration::from_secs(5), async {
         let repl = Arc::new(ReplManager::for_test());
         let worker = |scope, driver: &str| Request::AttachAdapter {
+            rotation_policy_v1: false,
             session_id: "external".into(),
             adapter_id: ADAPTER.into(),
             scope,
