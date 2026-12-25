@@ -99,7 +99,7 @@ fn entire_catalog_has_reviewed_names_lossless_keys_and_one_help_source() {
         unreachable!()
     };
     let checked = validate_snapshot(&bindings).unwrap();
-    assert_eq!(checked.len(), 97);
+    assert_eq!(checked.len(), expected.len());
     let reset = checked
         .iter()
         .find(|b| b.name() == "workspaces/reset")
@@ -134,8 +134,10 @@ fn entire_catalog_has_reviewed_names_lossless_keys_and_one_help_source() {
             "file/read" | "cant/null" | "int/s64" | "int/u64"
         ));
         let slots = match &b.descriptor.call {
-            Call::Fields { fields, .. } => fields,
-            Call::Argv { options, .. } => options,
+            Call::Fields { fields, .. } => fields.as_slice(),
+            Call::Argv { options, .. } => options.as_slice(),
+            Call::Single(Type::Json) if b.name() == "json/encode" => &[],
+            Call::Single(Type::String) if b.name() == "json/decode" => &[],
             _ => panic!("unexpected fallback for {}", b.name()),
         };
         let mut keys = HashSet::new();
