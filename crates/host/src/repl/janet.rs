@@ -568,7 +568,7 @@ impl ReplManager {
             self.comms
                 .enable_mixed_backends(self.store.backend_policy()?);
         }
-        if !self.language.identity().is_psychoscript() {
+        if self.language.identity().integration().managed == Managed::Primary {
             self.comms.enable_repl_routes();
             self.sessions
                 .enable_durable_launches(ManagedWorkspaces(Arc::downgrade(&self.workspaces)));
@@ -580,7 +580,8 @@ impl ReplManager {
     fn validate_durable_guest(&self, language: &dyn GuestLanguage) -> Result<(), String> {
         let id = language.identity();
         let command = language.runner_command()?;
-        if !matches!(language.durability(), DurabilitySupport::Supported(_))
+        if id.guest().is_none()
+            || !matches!(language.durability(), DurabilitySupport::Supported(_))
             || !language.live_namespaces()
             || !command.args.is_empty()
             || !command.executable.is_direct()
@@ -854,6 +855,7 @@ impl ReplWorkspace {
             submission_id: id,
             status: "lost".into(),
             raw_value: None,
+            completion_names: Vec::new(),
         }
     }
 

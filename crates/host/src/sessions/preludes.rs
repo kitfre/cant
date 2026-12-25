@@ -23,15 +23,13 @@ pub(crate) struct Registry {
 
 impl Registry {
     pub(super) fn new(store: Option<&StateStore>, language: Language) -> Self {
-        let rows = store
-            .filter(|_| !language.is_psychoscript())
-            .map_or_else(|| Ok(Vec::new()), |s| s.load_preludes(language.id));
-        let active = if matches!(language.id, "janet" | "monty") {
+        let active = if let Some(names) = language.mounts() {
+            let rows = store.map_or_else(|| Ok(Vec::new()), |s| s.load_preludes(language.id));
             // A durable checkpoint may depend on any row, including a private helper.
             // Never publish a subset or let a failed load match an empty image.
             // Valid-hash pre-upgrade flat Monty rows stay inert until republished.
             let checked = rows.and_then(|mut rows| {
-                if language.mount_names() == MountNames::Qualified {
+                if names == MountNames::Qualified {
                     rows.retain(|row| !is_historical_flat_monty_row(row, language));
                 }
                 validate_mounts(language, &rows).map(|()| rows)
@@ -44,7 +42,7 @@ impl Registry {
                 }
             }
         } else {
-            Some(load_neighbors(rows, language))
+            Some(Vec::new())
         };
         Self {
             language,
@@ -79,7 +77,7 @@ impl Registry {
     // PsychoScript workspaces have a fixed empty set, independent of the primary
     // registry's contents or availability, including during admission rechecks.
     pub(crate) fn snapshot_for(&self, language: Language) -> Result<Vec<MountedPrelude>, String> {
-        if language.is_psychoscript() {
+        if language.mounts().is_none() {
             return Ok(Vec::new());
         }
         if language.id != self.language.id {
@@ -89,7 +87,7 @@ impl Registry {
     }
 
     pub(crate) fn matches_for(&self, language: Language, rows: &[MountedPrelude]) -> bool {
-        if language.is_psychoscript() {
+        if language.mounts().is_none() {
             rows.is_empty()
         } else {
             language.id == self.language.id && self.matches(rows)
@@ -133,38 +131,6 @@ impl Registry {
                 .any(|p| p.preview_kinds.iter().any(|k| k == kind))
         })
     }
-}
-
-fn load_neighbors(
-    rows: Result<Vec<MountedPrelude>, String>,
-    language: Language,
-) -> Vec<MountedPrelude> {
-    let mut active = Vec::new();
-    let rows = match rows {
-        Ok(rows) => rows,
-        Err(e) => {
-            eprintln!("cant prelude hydrate error: {e}");
-            return active;
-        }
-    };
-    for row in rows {
-        let hash = match validate(&row, language) {
-            Ok(hash) => hash,
-            Err(reason) => {
-                eprintln!("cant: ignoring invalid stored prelude: {reason}");
-                continue;
-            }
-        };
-        if hash == row.sha256 {
-            active.push(row);
-            if validate_set(&active, language.mount_names()).is_ok() {
-                continue;
-            }
-            active.pop();
-        }
-        eprintln!("cant: ignoring invalid or conflicting stored prelude");
-    }
-    active
 }
 
 fn slug(s: &str, limit: usize, slash: bool) -> bool {
@@ -280,7 +246,9 @@ pub fn validate_mounts(language: Language, mounts: &[MountedPrelude]) -> Result<
     if mounts.windows(2).any(|w| w[0].name >= w[1].name) {
         return Err("Expected unique prelude names in ascending order.".into());
     }
-    validate_set(mounts, language.mount_names())?;
+    if !mounts.is_empty() {
+        validate_set(mounts, language.require_mounts()?)?;
+    }
     for mount in mounts {
         if validate(mount, language)? != mount.sha256 {
             return Err("Invalid prelude content hash.".into());
@@ -365,7 +333,7 @@ impl SessionManager {
         catalog: &CapabilityCatalog,
         mut p: MountedPrelude,
     ) -> Result<(String, bool), String> {
-        self.language.require_integration("mounted preludes")?;
+        let policy = self.language.require_mounts()?;
         let active = self.preludes.active()?;
         p.sha256 = validate(&p, self.language)?;
         let mut reserved = BTreeSet::new();
@@ -383,7 +351,6 @@ impl SessionManager {
                 );
             }
         }
-        let policy = self.language.mount_names();
         if p.exports
             .iter()
             .flat_map(|e| policy.globals(&e.name))
@@ -398,7 +365,7 @@ impl SessionManager {
             Ok(i) => next[i] = p.clone(),
             Err(i) => next.insert(i, p.clone()),
         }
-        validate_set(&next, self.language.mount_names())?;
+        validate_set(&next, policy)?;
         let request = PreludeCheck {
             candidate: p.clone(),
             siblings: next
@@ -429,7 +396,7 @@ impl SessionManager {
     }
 
     pub(crate) async fn unmount_prelude(&self, name: String) -> Result<(), String> {
-        self.language.require_integration("mounted preludes")?;
+        self.language.require_mounts()?;
         let active = self.preludes.active()?;
         if !slug(&name, 64, false) {
             return Err("Invalid prelude name.".into());
@@ -785,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn hydration_fails_closed_for_monty_and_skips_bad_rows_for_ephemeral_guests() {
+    fn hydration_fails_closed_for_monty_and_ignores_unregistered_guests() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = PersistenceConfig {
             enabled: true,
@@ -835,11 +802,9 @@ mod tests {
         assert!(Registry::new(Some(&store), crate::language::TEST_MONTY)
             .snapshot()
             .is_err());
-        // Ephemeral non-durable guests retain valid neighbors.
-        let loaded = Registry::new(Some(&store), other).snapshot().unwrap();
-        assert_eq!(
-            loaded.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-            ["a", "d"]
-        );
+        assert!(Registry::new(Some(&store), other)
+            .snapshot()
+            .unwrap()
+            .is_empty());
     }
 }

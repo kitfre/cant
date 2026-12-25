@@ -3,6 +3,7 @@
 mod janet;
 use super::*;
 use crate::capability::is_path_disabled;
+use crate::language::MountNames;
 use crate::sessions::reply_routes::Snapshot;
 use cant_protocol::daemon::AdapterScope;
 use std::collections::HashSet;
@@ -69,11 +70,11 @@ impl GenerationContracts {
     ) -> bool {
         self.exports
             .extend(export_globals(language, mounts).map(str::to_owned));
-        let janet = language.identity().id == "janet";
+        let exact = language.identity().mounts() == Some(MountNames::Exact);
         self.exports.len() <= crate::language::MAX_MOUNT_GLOBALS
             && self.paths.iter().all(|(path, c)| {
                 !self.exports.contains(language.binding_root(&c.binding))
-                    && !(janet && self.exports.contains(path))
+                    && !(exact && self.exports.contains(path))
             })
     }
 
@@ -153,13 +154,8 @@ fn describe_launch_builtin(meta: &mut CapabilityMeta, language: Language) {
     let [namespace, method] = meta.api_path.as_slice() else {
         return;
     };
-    let (channel, drivers) = if language.is_psychoscript() {
-        (
-            "channel",
-            r#"Use "pi" or "agy"; "codex" requires a PsychoScript destination room."#,
-        )
-    } else {
-        (":channel", r#"Use "pi" or "agy"."#)
+    let Some((channel, drivers)) = language.launch_help() else {
+        return;
     };
     let mut field = |name: &str, text: &str| {
         if let Some(Value::String(description)) = meta
@@ -196,7 +192,7 @@ fn describe_launch_builtin(meta: &mut CapabilityMeta, language: Language) {
                 "Required room. Defaults to the current room if present.",
             );
         }
-        ("sessions", "setModel") if !language.is_psychoscript() => {
+        ("sessions", "setModel") if language.integration().managed == Managed::Primary => {
             meta.description =
                 "Switch the model of a managed Pi or Antigravity session. A live session resumes with the new model; a detached session changes on wake.".into();
             field("sessionId", "Session ID whose model to switch.");
@@ -285,11 +281,9 @@ impl CallCatalog {
         }
         metas.retain(|m| !is_path_disabled(&m.api_path, disabled));
         let guest = language.identity();
-        let janet = guest.id == "janet";
-        if janet || guest.is_psychoscript() {
-            for meta in &mut metas {
-                describe_launch_builtin(meta, guest);
-            }
+        let exact = guest.mounts() == Some(MountNames::Exact);
+        for meta in &mut metas {
+            describe_launch_builtin(meta, guest);
         }
         let installed = WorkspaceCatalog {
             version,
@@ -327,7 +321,7 @@ impl CallCatalog {
             if claims.fallbacks.contains(&m.api_path)
                 || (m.api_path.len() > 1 && m.api_path[0] == "tools")
                 || reserved.contains(language.binding_root(binding))
-                || (janet
+                || (exact
                     && (reserved.contains(path.as_str())
                         || generations
                             .iter()

@@ -1,6 +1,8 @@
+mod checkpoint_check;
 mod guest;
 mod hook;
 mod pool_cli;
+mod sdk;
 
 use cant_host::adapter::{AdapterHub, AdapterWorkerDriver};
 use cant_host::capabilities::register_builtin_capabilities;
@@ -142,7 +144,12 @@ enum ReplOp {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Generate SDK files offline
+    /// Authenticate checkpoints offline in a private, stopped v29 snapshot (no VM restore)
+    CheckpointCheck {
+        #[arg(long, value_name = "ABS")]
+        data_dir: PathBuf,
+    },
+    /// Generate SDK files and browse built-in bindings offline
     #[command(subcommand)]
     Sdk(SdkCommand),
     /// Work with skill documents offline
@@ -162,7 +169,7 @@ enum Commands {
         #[arg(long)]
         driver: Option<String>,
         /// Assert the guest (PsychoScript requires a managed launch)
-        #[arg(long, value_name = guest::LANGUAGES, value_parser = guest::parse)]
+        #[arg(long, value_name = guest::LANGUAGES.as_str(), value_parser = guest::parse)]
         language: Option<GuestId>,
         /// Expose the MCP `background` tool (for hosts with native background MCP tools)
         #[arg(long)]
@@ -188,7 +195,7 @@ enum Commands {
         #[arg(long)]
         cwd: Option<PathBuf>,
         /// Require this daemon language; to switch, edit config.json and restart Cant
-        #[arg(long, value_name = guest::LANGUAGES, value_parser = guest::parse)]
+        #[arg(long, value_name = guest::LANGUAGES.as_str(), value_parser = guest::parse)]
         language: Option<GuestId>,
         /// Disable capability namespaces (repeatable, e.g. --disable web)
         #[arg(long = "disable")]
@@ -363,6 +370,15 @@ enum ChannelsCommand {
 
 #[derive(Subcommand)]
 enum SdkCommand {
+    /// Print built-in bindings for all guests as JSON (not live permissions or client extensions)
+    Catalog {
+        /// Include only this guest
+        #[arg(long, value_name = guest::LANGUAGES.as_str(), value_parser = guest::parse)]
+        language: Option<GuestId>,
+        /// Generate a Markdown reference instead of JSON
+        #[arg(long)]
+        markdown: bool,
+    },
     /// Print cant.pyi for all built-in Monty APIs (not live permissions or client extensions)
     Stubs,
 }
@@ -486,10 +502,17 @@ async fn run(cli: Cli) -> Result<(), String> {
     let socket = cli.socket.unwrap_or_else(default_socket_path);
 
     match cli.command {
-        Commands::Sdk(SdkCommand::Stubs) => io::stdout()
-            .write_all(cant_lang_monty::sdk::builtin_stub()?.as_bytes())
-            .map_err(|e| e.to_string()),
+        Commands::Sdk(command) => {
+            let output = match command {
+                SdkCommand::Catalog { language, markdown } => sdk::catalog(language, markdown)?,
+                SdkCommand::Stubs => cant_lang_monty::sdk::builtin_stub()?,
+            };
+            io::stdout()
+                .write_all(output.as_bytes())
+                .map_err(|e| e.to_string())
+        }
         Commands::Skills(SkillCommand::Render { language }) => render_skill(&language),
+        Commands::CheckpointCheck { data_dir } => checkpoint_check::run(&data_dir).await,
         Commands::Daemon(args) => {
             args.validate(
                 &cfg,
@@ -1830,10 +1853,8 @@ mod tests {
     fn language_flags_assert_a_guest_except_for_offline_render() {
         for command in ["mcp", "repl"] {
             let parse = |language| Cli::try_parse_from(["cant", command, "--language", language]);
-            assert!(parse("janet").is_ok());
-            assert!(parse("monty").is_ok());
-            if command == "repl" {
-                assert!(parse("psychoscript").is_ok());
+            for guest in GuestId::ALL {
+                assert!(parse(guest.as_str()).is_ok());
             }
             assert!(parse("steel").is_err());
             assert!(parse("python").is_err());

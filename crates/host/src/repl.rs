@@ -1,6 +1,7 @@
 //! Persistent REPL workspace lifecycle, history, formatting, and multi-session manager.
 
 mod catalog;
+mod completion;
 mod display;
 mod janet;
 use crate::adapter::AdapterHub;
@@ -13,7 +14,9 @@ use crate::executor::{
     encode_execution, ConsoleEntry, Dispatch, ExecutorError, PrepareError, RunnerExecutor,
 };
 use crate::jobs::JobManager;
-use crate::language::{BindingPlan, GuestLanguage, Language};
+use crate::language::{
+    BindingPlan, Execution, Exposure, GuestLanguage, Language, Managed, Presentation,
+};
 use crate::sessions::driver::InteractiveLaunchConfig;
 use crate::sessions::reply_routes::Snapshot;
 use crate::sessions::{JanetObservation, ReplAdmission, SessionManager};
@@ -121,15 +124,22 @@ impl WorkspaceMeta {
         self.managed.as_ref().map(|(id, scope)| (id, scope))
     }
 
+    // Neither a plain key nor a room route proves a managed launch.
+    pub(crate) fn allows_session_tools(&self) -> bool {
+        self.language
+            .integration()
+            .exposure
+            .allows_session(self.managed.is_some())
+    }
+
     fn adapter_registrations(
         &self,
         adapters: &AdapterHub,
     ) -> Vec<(AdapterScope, Arc<dyn Capability>)> {
-        if let Some((id, _)) = self.managed_caller() {
-            adapters.managed_registrations(id)
-        } else if self.language.is_psychoscript() {
-            // Neither a plain key nor a room route proves a managed launch.
+        if !self.allows_session_tools() {
             Vec::new()
+        } else if let Some((id, _)) = self.managed_caller() {
+            adapters.managed_registrations(id)
         } else {
             adapters.scoped_registrations(Some(&self.session_id))
         }
@@ -396,6 +406,7 @@ impl ReplWorkspace {
                     submission_id: None,
                     status: "ok".into(),
                     raw_value: Some(meta),
+                    completion_names: Vec::new(),
                 };
             } else {
                 let text = format!(
@@ -410,6 +421,7 @@ impl ReplWorkspace {
                     submission_id: None,
                     status: "error".into(),
                     raw_value: None,
+                    completion_names: Vec::new(),
                 };
             }
         }
@@ -455,6 +467,7 @@ impl ReplWorkspace {
             submission_id: None,
             status: "ok".into(),
             raw_value: Some(value),
+            completion_names: Vec::new(),
         }
     }
 
@@ -525,6 +538,7 @@ impl ReplWorkspace {
                     submission_id: None,
                     status: "ok".into(),
                     raw_value: Some(value),
+                    completion_names: Vec::new(),
                 };
             }
             ReplRequest::History { id, offset, limit } => {
@@ -600,6 +614,7 @@ impl ReplWorkspace {
             submission_id,
             status: "lost".into(),
             raw_value: None,
+            completion_names: Vec::new(),
         }
     }
 
@@ -1009,6 +1024,7 @@ impl ReplWorkspace {
             submission_id,
             status: "error".into(),
             raw_value: None,
+            completion_names: Vec::new(),
         }
     }
 
@@ -1058,6 +1074,7 @@ impl ReplWorkspace {
             submission_id,
             status: "ok".into(),
             raw_value: Some(value),
+            completion_names: Vec::new(),
         }
     }
 }
@@ -1077,7 +1094,7 @@ fn redact_reply(language: crate::language::Language, reply: &mut ReplToolRespons
         // with substituted keys, or discard it for changes to console text.
         let view = value
             .as_object_mut()
-            .filter(|_| language.id == "janet")
+            .filter(|_| language.integration().presentation == Presentation::AtomicView)
             .and_then(|raw| raw.remove("view"));
         redact_value(value, &mut display);
         if let Some(view) = view.filter(|v| unchanged_view(v, crate::pool::runtime::redact)) {
@@ -1339,8 +1356,8 @@ impl ReplManager {
         store: Arc<StateStore>,
         launch: InteractiveLaunchConfig,
     ) -> Result<Self, String> {
-        if primary.identity().id != GuestId::Janet.as_str()
-            || js.identity().id != GuestId::PsychoScript.as_str()
+        if primary.identity().guest() != Some(GuestId::Janet)
+            || js.identity().guest() != Some(GuestId::PsychoScript)
         {
             return Err("Expected a Janet primary and a PsychoScript guest.".into());
         }
@@ -1498,13 +1515,14 @@ impl ReplManager {
                 language.name
             ));
         }
-        if language.is_psychoscript() {
-            if !self.checkpoints {
-                return Err(format!("{} requires durable checkpoints.", language.name));
+        match language.integration().execution {
+            Execution::Unsupported => Err(format!("Unsupported REPL language '{requested}'.")),
+            Execution::Isolated if !self.checkpoints => {
+                Err(format!("{} requires durable checkpoints.", language.name))
             }
-            return Ok(());
+            Execution::Isolated => Ok(()),
+            Execution::Shared(_) => self.sessions.preludes.ready(),
         }
-        self.sessions.preludes.ready()
     }
 
     // Only a verified launch or room route exposes JS orchestration. Room callers
@@ -1516,13 +1534,19 @@ impl ReplManager {
         observation: Option<&JanetObservation>,
     ) -> Vec<String> {
         let mut disabled = requested.to_vec();
-        if language.is_psychoscript() {
-            if !matches!(
+        let policy = language.integration();
+        let orchestration = match policy.exposure {
+            Exposure::SessionId => true,
+            Exposure::LaunchOnly => matches!(
                 observation,
                 Some(JanetObservation::Managed(_) | JanetObservation::Room(_))
-            ) {
-                disabled.extend(["agents", "sessions", "ctx.branch"].map(String::from));
-            }
+            ),
+            Exposure::None => false,
+        };
+        if !orchestration {
+            disabled.extend(["agents", "sessions", "ctx.branch"].map(String::from));
+        }
+        if !matches!(policy.execution, Execution::Shared(_)) {
             disabled.push("room.setFn".into());
         }
         disabled
@@ -1627,7 +1651,8 @@ impl ReplManager {
         if key.env.contains_key("CANT_REPL_LAUNCH") {
             return Err("REPL launch must not be forwarded in the workspace environment.".into());
         }
-        if language.is_psychoscript()
+        let exposure = language.integration().exposure;
+        if exposure != Exposure::SessionId
             && (matches!(target, ReplTarget::Attached(_))
                 || (matches!(target, ReplTarget::Room(_)) && !self.mixed_guests()))
         {
@@ -1646,10 +1671,10 @@ impl ReplManager {
         };
         let sid = key.session_id.clone();
         // Capture before waiting behind another submission, never borrow a later turn.
-        let reply = if language.is_psychoscript() && !matches!(target, ReplTarget::Managed(_)) {
-            Snapshot::default()
-        } else {
+        let reply = if exposure.allows_session(matches!(target, ReplTarget::Managed(_))) {
             self.sessions.reply_routes.snapshot(&sid)
+        } else {
+            Snapshot::default()
         };
         let cwd_path = PathBuf::from(&key.cwd);
         // Resolve a live managed Codex thread identity (`codex-<thread>`) to its active
@@ -1807,11 +1832,32 @@ impl ReplManager {
         if register {
             self.sessions.register_pins(&frame_sid, &ws.pins, scope);
         }
+        // An attachment can share the room slot. Only the routed request gets
+        // hints, from the exact projection it is about to execute.
+        let completions = match (target, &turn) {
+            (ReplTarget::Room(route), Turn::Janet(Some(plan))) if eval_meta.is_some() => {
+                Some((route, Arc::clone(&plan.catalog.projection)))
+            }
+            _ => None,
+        };
         let mut resp = ws.run_scoped(request, turn, incoming_env).await;
         if let Some(owner) = scope {
             if owner.is_revoked() {
                 janet::retire(&self.workspaces, &map_key, owner).await;
                 return Ok((resp, receipt));
+            }
+            if let (Some((route, projection)), Some(guest)) = (completions, language.guest()) {
+                // A backend switch can stale the route without revoking the slot.
+                if !resp.is_error
+                    && self
+                        .comms
+                        .check_repl_route(&sid, &route.channel_id, &route.epoch)
+                        .is_ok()
+                {
+                    let bindings = projection.discovery();
+                    resp.completion_names =
+                        completion::names(guest, bindings.iter().map(|b| b.name));
+                }
             }
             // Ownerless context and inboxes are SID-wide, not partitioned.
             // Never publish a passive frame or consume a sibling's suffix.
@@ -1916,8 +1962,11 @@ impl ReplManager {
     ) -> Result<(String, Value), String> {
         let lang = self.provider(language_id)?.as_ref();
         self.require_guest(lang.identity(), language_id)?;
-        if lang.identity().is_psychoscript() && session_id.is_some() {
-            return Err("PsychoScript discovery does not accept a session ID.".into());
+        if session_id.is_some() && lang.identity().integration().exposure != Exposure::SessionId {
+            return Err(format!(
+                "{} discovery does not accept a session ID.",
+                lang.identity().name
+            ));
         }
         // Discovery has neither an authenticated launch nor a checkpoint.
         // Never consult a SID's providers, reply route or reservations here.
@@ -3003,6 +3052,19 @@ mod tests {
         assert_eq!(rows[1]["language"], "Stub");
         assert_eq!(rows[1]["signature"], "(mcp/demo_test/get)");
         assert!(rows.as_array().unwrap()[2..].iter().all(Value::is_null));
+    }
+
+    #[tokio::test]
+    async fn unregistered_provider_cannot_inherit_the_primary_integration() {
+        let language = Language {
+            id: "other",
+            ..crate::language::JANET
+        };
+        let mgr = ReplManager::for_test();
+        assert!(mgr.require_guest(language, language.id).is_err());
+        assert!(language.check_managed_driver("pi").is_err());
+        assert!(!language.integration().exposure.allows_session(true));
+        assert!(language.integration().calls == crate::language::HostCalls::None);
     }
 
     #[test]

@@ -21,11 +21,7 @@ use cant_host::runner_process::{RunnerCommand, RunnerExecutable};
 use serde_json::Value;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
-pub const JANET: Language = Language {
-    id: "janet",
-    name: "Janet",
-    program_format: "janet",
-};
+pub const JANET: Language = cant_host::config::GuestId::Janet.language();
 
 pub struct JanetLanguage {
     executable: RunnerExecutable,

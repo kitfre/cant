@@ -98,6 +98,17 @@ impl RunnerCommand {
 }
 
 impl RunnerCommand {
+    /// Only the startup-pinned Janet pair can produce a second candidate.
+    pub(crate) fn previous_checkpoint(&self) -> Option<Self> {
+        let RunnerExecutable::Pinned(pin) = &self.executable else {
+            return None;
+        };
+        Some(Self {
+            executable: RunnerExecutable::Pinned(pin.previous()?),
+            args: self.args.clone(),
+        })
+    }
+
     pub(crate) fn spawn_checkpoint(
         &self,
         live_memory_mb: Option<u64>,

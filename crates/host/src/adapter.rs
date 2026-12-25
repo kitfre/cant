@@ -263,11 +263,11 @@ impl Capability for ExternalAdapterCapability {
         args: Value,
         name: &str,
     ) -> Result<Value, CapabilityError> {
+        if !ctx.workspace.allows_session_tools() {
+            return Err(CapabilityError::NotFound(self.meta.public_name()));
+        }
         if let Some((launch, scope)) = ctx.workspace.managed_caller() {
             return self.call_managed(ctx, launch, scope, args, name).await;
-        }
-        if ctx.workspace.language.is_psychoscript() {
-            return Err(CapabilityError::NotFound(self.meta.public_name()));
         }
         let hub = self
             .adapter

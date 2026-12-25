@@ -20,11 +20,7 @@ use cant_host::runner_process::{RunnerCommand, RunnerExecutable};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
-pub const MONTY: Language = Language {
-    id: "monty",
-    name: "Monty",
-    program_format: "python",
-};
+pub const MONTY: Language = cant_host::config::GuestId::Monty.language();
 
 #[derive(Debug, Default)]
 pub struct MontyLanguage {

@@ -3,7 +3,7 @@ use super::{
     DrainPhase, InteractiveDriver, SessionEntry, SessionManager, SessionSummary, StartSessionOpts,
 };
 use crate::config::GuestId;
-use crate::language::Language;
+use crate::language::{Language, Managed};
 use crate::pool::runtime::Writer;
 use crate::store::janet::{Fault, Partition, Scope, ScopeGuard};
 use cant_protocol::daemon::{AdapterScope, ReplLaunchId, ReplRoomRoute};
@@ -64,24 +64,28 @@ pub(super) fn resolve_guest(
          existing data directory and confirm its original guest with cant daemon \
          --adopt-legacy-guest <janet|monty> --adopt-legacy-session <id>.",
     )?;
-    if let Some(language) = additional.filter(|l| guest.as_str() == l.id) {
+    if let Some(language) = additional.filter(|l| l.guest() == Some(guest)) {
         return Ok(language);
     }
-    if guest == GuestId::PsychoScript && guest.as_str() != primary.id {
-        return Err("Session is pinned to PsychoScript (psychoscript). Resume with a mixed host that supports managed PsychoScript.".into());
-    }
-    if guest.as_str() != primary.id {
+    if primary.guest() != Some(guest) {
+        if guest.language().integration().managed == Managed::MixedOnly {
+            return Err(format!(
+                "Session is pinned to {name} ({}). Resume with a mixed host that supports managed {name}.",
+                guest.as_str(), name = guest.name()
+            ));
+        }
         return Err(format!(
             "Session is pinned to {} but this daemon runs {}. Restart Cant with the {} guest to resume.",
             guest.name(), primary.name, guest.as_str()
         ));
     }
-    primary.require_integration("managed sessions")?;
+    if primary.integration().managed != Managed::Primary {
+        return Err(format!(
+            "{} does not support managed sessions.",
+            primary.name
+        ));
+    }
     Ok(primary)
-}
-
-fn supports_managed_driver(language: Language, driver: &str) -> bool {
-    matches!(driver, "pi" | "agy") || (language.is_psychoscript() && driver == "codex")
 }
 
 impl SessionEntry {
@@ -93,7 +97,7 @@ impl SessionEntry {
     ) -> Option<&CancellationToken> {
         let launch = self.runtime.janet_launch.as_ref()?;
         (self.summary.id == sid
-            && supports_managed_driver(language, &self.summary.driver)
+            && language.check_managed_driver(&self.summary.driver).is_ok()
             && &launch.id == id
             && self.runtime.active()
             && !launch.stop.is_cancelled())
@@ -114,9 +118,12 @@ impl SessionManager {
         id: &ReplLaunchId,
     ) -> Result<Language, String> {
         self.with_launch(sid, id, |session, language, _| {
-            // Legacy keys can name a worker preference rather than the launch driver.
-            (session.cwd == cwd && (!language.is_psychoscript() || session.driver == worker_driver))
-                .then_some(language)
+            (session.cwd == cwd
+                && language
+                    .integration()
+                    .managed
+                    .accepts_key_driver(&session.driver, worker_driver))
+            .then_some(language)
         })
     }
 
@@ -178,7 +185,9 @@ impl SessionManager {
         id: &ReplLaunchId,
     ) -> Result<(), String> {
         self.with_launch(sid, id, |session, language, _| {
-            (!language.is_psychoscript() && session.driver == "agy" && session.cwd == cwd)
+            (language.integration().managed == Managed::Primary
+                && session.driver == "agy"
+                && session.cwd == cwd)
                 .then_some(())
         })
     }
@@ -265,23 +274,16 @@ impl SessionManager {
         parent: Option<&str>,
         channel: Option<&str>,
     ) -> Result<(), String> {
+        let lang = language.name;
         if !self.janet_launches_enabled() {
-            if language.is_psychoscript() {
-                return Err("Managed PsychoScript sessions require a launch-bound driver".into());
+            if language.integration().managed != Managed::Primary {
+                return Err(format!(
+                    "Managed {lang} sessions require a launch-bound driver"
+                ));
             }
             return Ok(());
         }
-        let lang = language.name;
-        if !supports_managed_driver(language, driver) {
-            let drivers = if language.is_psychoscript() {
-                "Pi, agy or codex"
-            } else {
-                "Pi or agy"
-            };
-            return Err(format!(
-                "Managed {lang} sessions require the {drivers} driver"
-            ));
-        }
+        language.check_managed_driver(driver)?;
         if parent.is_some() && channel.is_none_or(|id| id.trim().is_empty()) {
             return Err(format!(
                 "Managed {lang} child sessions require an explicit room"

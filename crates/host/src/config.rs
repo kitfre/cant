@@ -22,20 +22,12 @@ impl GuestId {
     const STEEL_REMOVED: &'static str =
         "Steel guest has been removed; use 'janet' or 'monty' instead";
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Janet => "janet",
-            Self::Monty => "monty",
-            Self::PsychoScript => "psychoscript",
-        }
+    pub const fn as_str(self) -> &'static str {
+        self.language().id
     }
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Janet => "Janet",
-            Self::Monty => "Monty",
-            Self::PsychoScript => "PsychoScript",
-        }
+    pub const fn name(self) -> &'static str {
+        self.language().name
     }
 
     pub fn requires_checkpoints(self) -> bool {
@@ -50,13 +42,13 @@ impl std::str::FromStr for GuestId {
     type Err = &'static str;
 
     fn from_str(id: &str) -> Result<Self, Self::Err> {
-        match id {
-            "janet" => Ok(Self::Janet),
-            "monty" => Ok(Self::Monty),
-            "psychoscript" => Ok(Self::PsychoScript),
-            "steel" => Err(Self::STEEL_REMOVED),
-            _ => Err(Self::EXPECTED),
+        if id == "steel" {
+            return Err(Self::STEEL_REMOVED);
         }
+        Self::ALL
+            .into_iter()
+            .find(|g| g.as_str() == id)
+            .ok_or(Self::EXPECTED)
     }
 }
 

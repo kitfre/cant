@@ -36,6 +36,12 @@ Each room holds up to 32 documents, retaining 20 revisions each (256 KiB of comp
 
 A room client can advertise up to 16 `reply_capabilities` on `channel_send` and keep the sending socket open for sequential reverse calls. The first call binds the socket to that live reply turn; other turns and overlapping calls are refused. Answer each `InvokeCapability` with its matching `AdapterResult`. A disconnect, mismatched response, turn end, 20-second call timeout, or five-minute socket lifetime ends the sequence. There is no automatic retry. Older clients or daemons may close after one call. Saving a procedure never saves permission to call it.
 
+## Room REPL completion hints
+
+A successful human `repl_room_v1` `eval` reply may include `completionNames`, a top-level array of up to 512 callable names (at most 128 ASCII bytes each). Names come from the capability bindings admitted for that evaluation, in guest syntax: e.g. `files/read` in Janet, `files.read` in Monty, or `cant().files.read` in PsychoScript. The field is omitted when empty and on plain, attached, managed, failed or non-eval requests. Older daemons omit it too.
+
+Use these names only for completion on the same room route and guest. They may be incomplete or stale; they grant no authority. Discard hints when the target changes. No separate discovery request is needed.
+
 ## Live capability changes
 
 Matching runners can add adapter and reply functions without restarting the workspace. Reordering, reconnecting, changing descriptions or result schemas, and removing operations preserve definitions, results, and captured output. A saved name isn't proof of availability. Check `capabilities/describe` or `capabilities.describe` for the compatible catalog; it does not guarantee a live route. If an adapter registration changes before dispatch, the call fails rather than switching clients or retrying. Calls already dispatched are not revoked. A full adapter queue returns `AdapterBusyError` immediately, without sending the call.

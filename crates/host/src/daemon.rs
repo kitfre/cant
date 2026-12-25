@@ -4,6 +4,7 @@
 use crate::comms::env::CasExpectation;
 use crate::config::{CantConfig, GuestId};
 use crate::jobs::NotifyMode;
+use crate::language::{Exposure, Managed};
 use crate::repl::{ReplManager, ReplTarget};
 use crate::sessions::DocumentCaller;
 use cant_protocol::daemon::{
@@ -78,8 +79,7 @@ fn activity_display(
     reply: &ReplToolResponse,
 ) -> Option<Display> {
     if !is_eval
-        || language.id != "monty"
-        || language.program_format != "python"
+        || !language.supports_display()
         || reply.is_error
         || reply.status != "ok"
         || reply.submission_id? == 0
@@ -628,7 +628,7 @@ pub(crate) async fn handle_client(
                     && manager
                         .sessions()
                         .managed_launch_language(&session_id, &cwd, &driver, &launch)
-                        .is_ok_and(|language| language.is_psychoscript())
+                        .is_ok_and(|language| language.integration().managed == Managed::MixedOnly)
                 {
                     DaemonResponse::Ok
                 } else {
@@ -2152,7 +2152,9 @@ impl<'a> AdapterConnection<'a> {
         frame: &[u8],
         outbound: mpsc::Sender<DaemonResponse>,
     ) -> Option<(Self, DaemonResponse)> {
-        if manager.language().identity().is_psychoscript() || !frame.ends_with(b"\n") {
+        if manager.language().identity().integration().exposure != Exposure::SessionId
+            || !frame.ends_with(b"\n")
+        {
             return None;
         }
         let (session, rejected_capabilities, revision) = match request {
@@ -2583,22 +2585,31 @@ pub(crate) fn pong_guest(response: DaemonResponse) -> Result<GuestId, String> {
     match response {
         DaemonResponse::Pong {
             languages, drivers, ..
-        } => match languages.as_slice() {
-            [id] if id == GuestId::PsychoScript.as_str() && !drivers.is_empty() => {
-                Err("PsychoScript daemon unexpectedly advertises workers.".into())
+        } => {
+            let [id] = languages.as_slice() else {
+                return Err("Expected exactly one active daemon language.".into());
+            };
+            let guest = id
+                .parse::<GuestId>()
+                .map_err(|e| format!("Unsupported daemon language: {e}."))?;
+            if guest.language().integration().managed != Managed::Primary && !drivers.is_empty() {
+                return Err(format!(
+                    "{} daemon unexpectedly advertises workers.",
+                    guest.name()
+                ));
             }
-            [id] if id == "janet"
+            if guest.requires_checkpoints()
                 && drivers
                     .iter()
-                    .any(|driver| driver.trim().eq_ignore_ascii_case("pi")) =>
+                    .any(|driver| driver.trim().eq_ignore_ascii_case("pi"))
             {
-                Err("Janet daemon unexpectedly advertises Pi workers.".into())
+                return Err(format!(
+                    "{} daemon unexpectedly advertises Pi workers.",
+                    guest.name()
+                ));
             }
-            [id] => id
-                .parse::<GuestId>()
-                .map_err(|e| format!("Unsupported daemon language: {e}.")),
-            _ => Err("Expected exactly one active daemon language.".into()),
-        },
+            Ok(guest)
+        }
         DaemonResponse::Error { message } => Err(message),
         _ => Err("Unexpected daemon response to ping.".into()),
     }

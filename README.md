@@ -20,7 +20,7 @@ Host capabilities are defined once in the daemon and projected idiomatically int
 
 ## Install
 
-On Linux or macOS with Rust 1.98 or newer:
+For a **first install** on Linux or macOS with Rust 1.98 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/kitfre/cant.git cant
@@ -28,7 +28,7 @@ cargo install --locked --git https://github.com/kitfre/cant.git cant
 
 From a local checkout, use `cargo install --locked --path crates/cli`. For an uninstalled release build, run `cargo build --release --locked` and put `"$PWD/target/release"` first on `PATH`. Keep `cant`, `cant-janet-runner`, and `cant-monty-runner` together from the same build. No system Python, Janet, or container runtime is needed.
 
-For compile-time digest-pinned Janet release builds and replay-free upgrades, see [Operations](docs/operations.md#janet-packaging--replay-free-upgrades).
+**Upgrading a persistent daemon?** Don't replace the binaries with `cargo install` and restart. Existing checkpoints depend on the producing host and the exact runner. See [packaging](docs/operations.md#janet-packaging--replay-free-upgrades) and [guarded local upgrades](docs/operations.md#guarded-local-upgrade-linux) for preflight and backup instructions.
 
 Use only [trusted projects and agents](#security--notes): host operations run with your user permissions.
 
@@ -83,6 +83,12 @@ For persistent JavaScript bindings, try the optional [PsychoScript guest](docs/p
 
 - **Janet (default, Linux & macOS):** Embedded Janet 1.43.1 with slash/kebab names, keyword options, macros, and native `(doc)`. Compatible definitions serialize into checkpoints and restore across restarts without replaying side effects. Supported by the CLI, managed interactive Pi, [Antigravity over MCP](#antigravity), and direct stdio `cant mcp --session demo` (standalone Pi, Pi one-shot workers, reverse Pi tools, and the standalone Codex plugin currently require Monty). See the [Janet guide](skills/repl/references/janet/index.md).
 - **Monty (Python subset):** Embedded Monty 1.7.0 with prebound namespaces (`files`, `system`, …) and explicit `from cant import …` support. Known results are frozen records (`page.total_lines`, `cant.to_wire(page)` for raw wire JSON); open dicts keep exact keys. Monty is not CPython — use host operations for files, processes, and HTTP. See the [Monty guide](skills/repl/references/monty/index.md) and [capability bindings](docs/capability-bindings.md).
+
+### Adding a tool or guest
+
+Define an operation once in [the capability catalog](docs/capability-bindings.md). Run `cant sdk catalog --language janet --markdown` to see the generated reference. The offline catalog describes built-ins, not permissions. Use REPL discovery for the current session's tools, including client extensions.
+
+From a checkout on Linux with Rust and Bun 1.4+, run `just guest-check` to check the catalog projections and exercise Janet, Monty and PsychoScript in isolated workspaces. This includes denied calls and cold restarts. No running daemon or model login is required.
 
 ### What survives?
 

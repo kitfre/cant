@@ -2052,6 +2052,7 @@ mod tests {
                         submission_id: None,
                         status: "ok".into(),
                         raw_value: None,
+                        completion_names: Vec::new(),
                     });
                     let frame = format!("{}\n", serde_json::to_string(&resp).unwrap());
                     let _ = w.write_all(frame.as_bytes()).await;

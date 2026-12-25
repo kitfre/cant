@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Canonical guest language identifiers supported by the Cant daemon.
-pub const SUPPORTED_GUEST_LANGUAGES: &[&str] = &["janet", "monty"];
+/// Guest IDs supported by this release. Use ping for the guests enabled on a daemon.
+pub const SUPPORTED_GUEST_LANGUAGES: &[&str] = &["janet", "monty", "psychoscript"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -2209,6 +2209,9 @@ pub struct ReplToolResponse {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_value: Option<Value>,
+    /// Optional callable names from a successful human room eval, not a grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completion_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2547,6 +2550,23 @@ mod tests {
             assert_eq!(serde_json::to_value(req).unwrap(), old);
             serde_json::from_value::<Legacy>(old).unwrap();
         }
+    }
+
+    #[test]
+    fn repl_completion_names_are_optional() {
+        use super::ReplToolResponse;
+        use serde_json::json;
+
+        let legacy = json!({
+            "text": "ok", "isError": false, "workspaceId": "demo", "generation": 1,
+            "submissionId": 1, "status": "ok"
+        });
+        let mut reply: ReplToolResponse = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(reply.completion_names.is_empty());
+        assert_eq!(serde_json::to_value(&reply).unwrap(), legacy);
+        reply.completion_names.push("tools/demo/read".into());
+        let wire = serde_json::to_value(reply).unwrap();
+        assert_eq!(wire["completionNames"], json!(["tools/demo/read"]));
     }
 
     #[test]

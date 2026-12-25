@@ -23,11 +23,7 @@ impl PsychoScriptLanguage {
 
 impl GuestLanguage for PsychoScriptLanguage {
     fn identity(&self) -> Language {
-        Language {
-            id: "psychoscript",
-            name: "PsychoScript",
-            program_format: "javascript",
-        }
+        cant_host::config::GuestId::PsychoScript.language()
     }
 
     fn runner_command(&self) -> Result<RunnerCommand, String> {

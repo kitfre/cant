@@ -28,18 +28,19 @@ use std::{
 
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
-#[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct PinnedRunner {
-    file: Arc<File>,
-    label: Arc<str>,
+    current: Arc<PinnedImage>,
+    previous: Option<Arc<PinnedImage>>,
 }
 
-#[cfg(not(target_os = "linux"))]
-#[derive(Clone)]
-pub struct PinnedRunner {
-    path: Arc<PathBuf>,
-    label: Arc<str>,
+struct PinnedImage {
+    #[cfg(target_os = "linux")]
+    file: File,
+    #[cfg(not(target_os = "linux"))]
+    path: PathBuf,
+    label: String,
+    digest: [u8; 32],
 }
 
 #[cfg(target_os = "linux")]
@@ -113,6 +114,13 @@ fn checked_len(file: &File, path: &Path) -> io::Result<u64> {
 }
 
 impl RunnerExecutable {
+    fn pinned(image: PinnedImage) -> Self {
+        Self::Pinned(PinnedRunner {
+            current: Arc::new(image),
+            previous: None,
+        })
+    }
+
     /// Synchronous startup only. When `expected` is `Some`, enforces the
     /// packaged SHA-256 digest; when `None`, pins the verified sibling runner
     /// at runtime (sealed into a Linux memfd before hashing so exec and hash
@@ -164,9 +172,10 @@ impl RunnerExecutable {
                 ));
             }
         }
-        Ok(Self::Pinned(PinnedRunner {
-            file: Arc::new(reader),
-            label: Arc::from(memfd_name),
+        Ok(Self::pinned(PinnedImage {
+            file: reader,
+            label: memfd_name.into(),
+            digest,
         }))
     }
 
@@ -196,9 +205,10 @@ impl RunnerExecutable {
                 ));
             }
         }
-        Ok(Self::Pinned(PinnedRunner {
-            path: Arc::new(path.to_path_buf()),
-            label: Arc::from(display_label),
+        Ok(Self::pinned(PinnedImage {
+            path: path.to_path_buf(),
+            label: display_label.into(),
+            digest,
         }))
     }
 
@@ -241,16 +251,40 @@ impl RunnerExecutable {
             .map_err(|e| format!("Cannot pin {label} runner at {}: {e}", runner.display()))
     }
 
-    /// Resolve and pin the sibling `cant-janet-runner` next to `exe`, enforcing
-    /// an optional lowercase hex SHA-256 `CANT_BUILD_JANET_SHA256` digest pin.
+    /// Only a packaged pair with two explicit pins can restore previous images.
     pub fn pin_sibling_janet(exe: &Path, pin: Option<&str>) -> Result<Self, String> {
-        Self::pin_sibling(
+        Self::pin_janet_pair(exe, pin, option_env!("CANT_BUILD_JANET_PREVIOUS_SHA256"))
+    }
+
+    fn pin_janet_pair(
+        exe: &Path,
+        pin: Option<&str>,
+        previous: Option<&str>,
+    ) -> Result<Self, String> {
+        if previous.is_some() && (pin.is_none() || pin == previous) {
+            return Err("Previous Janet runner requires a distinct CANT_BUILD_JANET_SHA256".into());
+        }
+        let mut runner = Self::pin_sibling(
             exe,
             "cant-janet-runner",
             "cant-janet",
             pin,
             "CANT_BUILD_JANET_SHA256",
-        )
+        )?;
+        if let Some(previous) = previous {
+            let prior = Self::pin_sibling(
+                exe,
+                "cant-janet-runner-previous",
+                "cant-janet-previous",
+                Some(previous),
+                "CANT_BUILD_JANET_PREVIOUS_SHA256",
+            )?;
+            let (Self::Pinned(main), Self::Pinned(prior)) = (&mut runner, prior) else {
+                return Err("Expected pinned Janet runners".into());
+            };
+            main.previous = Some(prior.current);
+        }
+        Ok(runner)
     }
 
     /// Resolve and pin the sibling `cant-monty-runner` next to `exe`, enforcing
@@ -288,9 +322,9 @@ impl RunnerExecutable {
             Self::Path(path) => open_direct(path),
             #[cfg(target_os = "linux")]
             // dup/try_clone would share the digest reader's file offset.
-            Self::Pinned(pin) => File::open(proc_fd(&pin.file)),
+            Self::Pinned(pin) => File::open(proc_fd(&pin.current.file)),
             #[cfg(not(target_os = "linux"))]
-            Self::Pinned(pin) => open_direct(&pin.path),
+            Self::Pinned(pin) => open_direct(&pin.current.path),
         }
     }
 
@@ -298,24 +332,35 @@ impl RunnerExecutable {
     pub(super) fn checkpoint_exec_path(&self) -> io::Result<PathBuf> {
         match self {
             Self::Path(path) => Ok(path.clone()),
-            Self::Pinned(pin) => Ok(pin.path.as_ref().clone()),
+            Self::Pinned(pin) => Ok(pin.current.path.clone()),
         }
     }
 }
 
 impl PinnedRunner {
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.current.digest
+    }
+
+    pub(super) fn previous(&self) -> Option<Self> {
+        Some(Self {
+            current: self.previous.clone()?,
+            previous: None,
+        })
+    }
+
     pub(super) fn label(&self) -> &str {
-        &self.label
+        &self.current.label
     }
 
     pub(super) fn command(&self) -> Command {
         #[cfg(target_os = "linux")]
         {
-            Command::new(proc_fd(&self.file))
+            Command::new(proc_fd(&self.current.file))
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Command::new(self.path.as_ref())
+            Command::new(&self.current.path)
         }
     }
 }
@@ -328,6 +373,47 @@ mod tests {
         fs::{self, Permissions},
         os::unix::fs::{symlink, PermissionsExt},
     };
+
+    #[test]
+    fn previous_janet_requires_two_exact_siblings_and_is_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("cant");
+        let install = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+        };
+        let current = format!("{:x}", Sha256::digest(b"current"));
+        let previous = format!("{:x}", Sha256::digest(b"previous"));
+        let pair = |pin, prior| RunnerExecutable::pin_janet_pair(&exe, pin, prior);
+        install("cant-janet-runner", b"current");
+        assert!(pair(Some(&current), Some(&previous)).is_err());
+        install("cant-janet-runner-previous", b"previous");
+        assert!(pair(None, Some(&previous)).is_err());
+        assert!(pair(Some(&current), Some("bad")).is_err());
+        assert!(pair(Some(&previous), Some(&current)).is_err());
+
+        let command = |prior| RunnerCommand {
+            executable: pair(Some(&current), prior).unwrap(),
+            args: vec![],
+        };
+        assert!(command(None).previous_checkpoint().is_none());
+        let main = command(Some(&previous));
+        let prior = main.previous_checkpoint().unwrap();
+        assert!(prior.previous_checkpoint().is_none());
+        for (candidate, expected) in [(main, "current"), (prior, "previous")] {
+            let mut bytes = String::new();
+            candidate
+                .executable
+                .checkpoint_reader()
+                .unwrap()
+                .read_to_string(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, expected);
+        }
+        install("cant-janet-runner-previous", b"changed");
+        assert!(pair(Some(&current), Some(&previous)).is_err());
+    }
 
     #[test]
     fn ownership_mode_and_mount_gate_is_explicit() {
@@ -423,12 +509,14 @@ mod tests {
                 panic!()
             };
             assert_eq!(pin.label(), label);
-            assert!(fcntl_getfd(&pin.file).unwrap().contains(FdFlags::CLOEXEC));
+            assert!(fcntl_getfd(&pin.current.file)
+                .unwrap()
+                .contains(FdFlags::CLOEXEC));
             assert_eq!(
-                fcntl_getfl(&pin.file).unwrap() & OFlags::ACCMODE,
+                fcntl_getfl(&pin.current.file).unwrap() & OFlags::ACCMODE,
                 OFlags::RDONLY
             );
-            assert!(fcntl_get_seals(&pin.file).unwrap().contains(
+            assert!(fcntl_get_seals(&pin.current.file).unwrap().contains(
                 SealFlags::SEAL | SealFlags::GROW | SealFlags::SHRINK | SealFlags::WRITE
             ));
             let mut first = target.checkpoint_reader().unwrap();

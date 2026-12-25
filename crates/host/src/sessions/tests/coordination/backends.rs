@@ -51,7 +51,10 @@ fn managed_js_requires_the_exact_published_driver_without_granting_auxiliary_acc
             mgr.check_janet_entry(entry, None).unwrap();
             entry.runtime.janet_launch = Some(janet::Published::new(launch.clone(), &writer.stop));
         }
-        assert!(check(driver).unwrap().is_psychoscript());
+        assert_eq!(check(driver).unwrap().guest(), Some(GuestId::PsychoScript));
+        assert!(mgr
+            .managed_launch_language(sid, "/workspace/other", driver, &launch)
+            .is_err());
         for other in ["agy", "codex", "pi", "AGY", ""] {
             if other != driver {
                 assert!(check(other).is_err());

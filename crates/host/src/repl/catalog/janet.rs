@@ -38,6 +38,38 @@ fn fingerprint(catalog: &CapabilityCatalog) -> Option<([u8; 32], usize)> {
     Some((*hash.finalize().as_bytes(), shapes.len()))
 }
 
+impl Reservations {
+    fn decode(bytes: &[u8], catalog: &CapabilityCatalog) -> Result<Self, RestoreError> {
+        if bytes.len() > MAX_RESERVATIONS || bytes.first() != Some(&b'{') {
+            return Err(Invalid);
+        }
+        let r: Reservations = serde_json::from_slice(bytes).map_err(|_| Invalid)?;
+        let (builtins, count) = fingerprint(catalog).ok_or(Invalid)?;
+        if r.version != VERSION
+            || builtins != r.builtins
+            || count + r.entries.len() > MAX_BINDINGS
+            || r.entries.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return Err(Invalid);
+        }
+        Ok(r)
+    }
+}
+
+impl CapabilityCatalog {
+    /// Offline preflight covers the builtin contract, not a live mount projection.
+    pub(crate) fn accepts_checkpoint_reservations(&self, bytes: &[u8]) -> bool {
+        Reservations::decode(bytes, self).is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty_checkpoint_reservations(&self) -> Vec<u8> {
+        GenerationContracts::default()
+            .pack(self, MountId([0; 32]))
+            .unwrap()
+    }
+}
+
 impl GenerationContracts {
     // Include disabled builtins: re-enabling one cannot change the meaning
     // of an already compiled export. Never project only a subset of a mount.
@@ -115,18 +147,7 @@ impl GenerationContracts {
         id: MountId,
         rows: &[MountedPrelude],
     ) -> Result<Self, RestoreError> {
-        if bytes.len() > MAX_RESERVATIONS || bytes.first() != Some(&b'{') {
-            return Err(Invalid);
-        }
-        let r: Reservations = serde_json::from_slice(bytes).map_err(|_| Invalid)?;
-        let (builtins, count) = fingerprint(catalog).ok_or(Invalid)?;
-        if r.version != VERSION
-            || builtins != r.builtins
-            || count + r.entries.len() > MAX_BINDINGS
-            || r.entries.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-        {
-            return Err(Invalid);
-        }
+        let r = Reservations::decode(bytes, catalog)?;
         let mut locks = Self::default();
         for Entry(path, binding, owner, spread, shape, tool, cost) in r.entries {
             let api_path = path.split('/').map(str::to_owned).collect::<Vec<_>>();

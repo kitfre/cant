@@ -24,7 +24,11 @@ skills-check:
 
 ci: fmt-check lint test skills-check
 
-# Optional JavaScript guest. Keep Bun out of the normal Cargo build and CI.
+# Requires Bun. Build all runners and exercise the registered guests on private daemons.
+guest-check:
+    python3 -I scripts/guest-check.py
+
+# Optional JavaScript guest. Keep Bun out of the normal Cargo build.
 build-psychoscript:
     cargo build --locked --target-dir target -p cant --bin cant
     cd crates/lang-psychoscript/runner && bun install --frozen-lockfile --ignore-scripts && bun run build

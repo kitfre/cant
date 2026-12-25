@@ -1,6 +1,9 @@
 //! Explicit, local-only invocation. Never open a REPL workspace or capability dispatcher.
 use super::SessionManager;
-use crate::{language::GuestLanguage, runner_process::RunnerCommand};
+use crate::{
+    language::{Execution, GuestLanguage},
+    runner_process::RunnerCommand,
+};
 use cant_protocol::daemon::{RoomBinding, RoomBindingKind, RoomBindingRevision};
 use cant_protocol::runner::RoomComputation;
 use serde_json::{json, Value};
@@ -24,7 +27,12 @@ impl SessionManager {
         data: Option<&str>,
         mut state: Value,
     ) -> Result<(Value, Option<RoomBindingRevision>), String> {
-        self.language.require_integration("room computations")?;
+        if !matches!(self.language.integration().execution, Execution::Shared(_)) {
+            return Err(format!(
+                "{} does not support room computations.",
+                self.language.name
+            ));
+        }
         if !RoomComputation::valid_state(&state) {
             return Err(INVALID_STATE.into());
         }

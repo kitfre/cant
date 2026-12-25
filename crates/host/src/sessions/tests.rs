@@ -1632,6 +1632,7 @@ pub(crate) fn repl_reply(text: String) -> ReplToolResponse {
         submission_id: Some(1),
         status: "ok".into(),
         raw_value: Some(json!({"kind":"python"})),
+        completion_names: Vec::new(),
     }
 }
 
@@ -1691,6 +1692,7 @@ async fn session_previews_require_local_viewer_and_current_direct_binding() {
         submission_id: Some(1),
         status: "ok".into(),
         raw_value: Some(json!({"kind":"janet","view":view})),
+        completion_names: Vec::new(),
     };
     let read = || mgr.session_previews(&viewer, id).unwrap();
     let capture = |sid: &str, call: &str| {

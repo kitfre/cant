@@ -1,6 +1,7 @@
 //! Persistent runner process executor over NDJSON stdio.
 
 use crate::capability::{CallContext, CapabilityError};
+use crate::language::{HostCalls, Presentation};
 use crate::runner_process::{RunnerCommand, RunnerProcess};
 use cant_protocol::runner::{
     BudgetExceeded, CheckpointMode, ChildMessage, ConsoleLevel, HostCallRequest, ParentMessage,
@@ -16,6 +17,7 @@ use tokio::task::JoinSet;
 use tokio::time::{timeout, timeout_at, Instant};
 
 pub(crate) mod janet;
+pub use janet::checkpoint_offers;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const GUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -391,7 +393,7 @@ impl RunnerExecutor {
                 "Runner does not support mounted preludes. Update the runner and reset the workspace.".into(),
             ));
         }
-        let monty_eval = language.id == "monty"
+        let monty_eval = language.integration().presentation == Presentation::Display
             && matches!(execution.program.repl, Some(RunnerReplOp::Eval { .. }));
         let frame = encode_execution(&run_id, execution, preludes, checkpoint)
             .map_err(PrepareError::Frame)?;
@@ -736,9 +738,12 @@ async fn dispatch_host_call(
     request: HostCallRequest,
 ) -> Result<(Value, PendingDelivery), CapabilityError> {
     let ctx = &dispatch.ctx;
-    if ctx.workspace.language.is_psychoscript() && !matches!(request, HostCallRequest::Path { .. })
-    {
-        return Err(CapabilityError::Disabled("named tool calls".into()));
+    match ctx.workspace.language.integration().calls {
+        HostCalls::None => return Err(CapabilityError::Disabled("host calls".into())),
+        HostCalls::PathOnly if !matches!(request, HostCallRequest::Path { .. }) => {
+            return Err(CapabilityError::Disabled("named tool calls".into()));
+        }
+        HostCalls::NamedAndPath | HostCalls::PathOnly => {}
     }
     let (capability, args, raw, name) = match request {
         HostCallRequest::Path { path, args } => {

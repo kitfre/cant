@@ -241,6 +241,14 @@ impl Wire {
                 .await;
             assert_eq!(envelope(&reply)["preview"], i.to_string());
             assert_eq!(reply.submission_id, Some(1));
+            if route.is_some() {
+                let names = &reply.completion_names;
+                assert!(names.iter().any(|n| n == "tools/demo/read"));
+                assert!(names.iter().any(|n| n == "room/put"));
+                assert!(!names.iter().any(|n| n == "marker"));
+            } else {
+                assert!(reply.completion_names.is_empty());
+            }
             assert!(!ids.contains(&reply.workspace_id));
             ids.push(reply.workspace_id);
         }
@@ -255,6 +263,7 @@ impl Wire {
                 .await;
             assert_eq!(envelope(&reply)["preview"], format!("({i} {i} {i})"));
             assert_eq!(&reply.workspace_id, id);
+            assert!(reply.completion_names.is_empty());
         }
         fs::write("observed", serde_json::to_vec(&(routes, ids)).unwrap()).unwrap();
     }
@@ -267,6 +276,16 @@ impl Wire {
         assert!(mgr.list_workspaces().await.is_empty());
         let mut ids = self.restore(&routes, &previous).await;
         self.reset_and_close(root, mgr, &mut routes, &mut ids).await;
+
+        let route = routes[0].as_ref();
+        let hist = self
+            .repl(request(self.key.clone(), route, history(5)))
+            .await;
+        assert!(!hist.is_error && hist.completion_names.is_empty());
+        let failed = self
+            .repl(request(self.key.clone(), route, eval(r#"(error "demo")"#)))
+            .await;
+        assert!(failed.is_error && failed.completion_names.is_empty());
     }
 
     async fn reject_stale(

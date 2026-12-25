@@ -27,6 +27,7 @@ fn reply() -> ReplToolResponse {
         is_error: false,
         text: "π".into(),
         raw_value: Some(raw("π")),
+        completion_names: Vec::new(),
     }
 }
 

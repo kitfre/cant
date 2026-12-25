@@ -373,6 +373,7 @@ async fn managed_stewards_start_list_and_prompt_a_peer() {
             };
             let reply = managed(caller.clone(), request).await;
             assert!(!reply.is_error, "{guest:?}: {}", reply.text);
+            assert!(reply.completion_names.is_empty());
             assert_eq!(reply.raw_value.unwrap()["preview"], "true", "{code}");
         };
 
@@ -782,6 +783,7 @@ async fn mixed_settings_route_rooms_but_never_repin_pi() {
         };
         assert!(!reply.is_error, "{}", reply.text);
         assert_eq!(reply.raw_value.unwrap()["preview"], expected);
+        reply.completion_names
     };
 
     let (mgr, server) = boot().await;
@@ -800,7 +802,9 @@ async fn mixed_settings_route_rooms_but_never_repin_pi() {
     assert_eq!(inherited.channel_override, None);
     let js = key(&root, GuestId::PsychoScript);
     let janet = key(&root, GuestId::Janet);
-    check(at(&inherited, js.clone(), "let n = 41; n"), "41").await;
+    let names = check(at(&inherited, js.clone(), "let n = 41; n"), "41").await;
+    assert!(names.iter().any(|n| n == "cant().sessions.start"));
+    assert!(!names.iter().any(|n| n == "cant().room.setFn"));
 
     let prefer_janet = BackendChange::Channel { guest: Some(Janet) };
     let inherit = BackendChange::Channel { guest: None };
@@ -845,7 +849,11 @@ async fn mixed_settings_route_rooms_but_never_repin_pi() {
         assert!(matches!(rpc(req).await, Response::Error { .. }));
     }
     assert!(!root.join("unexpected").exists());
-    check(at(&back, js.clone(), "++n"), "42").await;
+    let mut restricted = js.clone();
+    restricted.disabled_namespaces.push("sessions".into());
+    let names = check(at(&back, restricted, "++n"), "42").await;
+    assert!(names.iter().any(|n| n == "cant().files.read"));
+    assert!(!names.iter().any(|n| n.starts_with("cant().sessions.")));
     let local = settings(set(&back, prefer_janet)).await;
     check(at(&local, janet.clone(), "(+ n 1)"), "13").await;
     shutdown_daemon(&socket).await.unwrap();

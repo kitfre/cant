@@ -28,6 +28,28 @@ With Cant stopped, check the socket and config. Enable persistence and set `lang
 
 Confirmation is permanent and happens during startup, before session recovery. It cannot change an existing pin. Omit both flags on subsequent normal starts; don't add them to a service definition.
 
+### Guarded local upgrade (Linux)
+
+Use [upgrade-cant.py](../scripts/upgrade-cant.py) instead of installing over a persistent schema v29 deployment. It executes the **candidate**; review the build and rehearse cold starts on synthetic state first. A host must authorize the previous checkpoint producers **at build time** (`CANT_BUILD_JANET_PRODUCERS`). A producer digest alone is not enough: a clean image also authenticates the exact runner offer. For two Janet generations, use a host built with distinct `CANT_BUILD_JANET_SHA256` and `CANT_BUILD_JANET_PREVIOUS_SHA256` pins and retain both exact executables. Never infer trust from checkpoint contents or strings in a binary.
+
+1. Independently approve a JSON manifest with exactly two objects, `installed` and `candidate`. Each maps literal binary basenames to lowercase SHA-256 hex digests. Include `cant`, `cant-janet-runner`, `cant-monty-runner` and, where present, `cant-psychoscript-runner` and `cant-janet-runner-previous`. No installed sibling may disappear. The candidate directory must contain **only** its listed executables. Retain the SHA-256 of the exact manifest bytes separately, not computed from the files at upgrade time.
+2. Finish work, disable all auto-starts and competing installers, then shut down Cant cleanly. Keep them stopped throughout. The script takes nonblocking exclusive locks on the bin directory and existing `cant.db.lock`. These are advisory: they cannot exclude e.g. `cargo install`. Use separate absolute, owned paths under trusted parents (no links); the state directory and backup parent must be `0700`. Use Python 3.11+ and a local filesystem supporting `renameat2`.
+3. Preflight, then repeat with explicit apply and a **new** backup path. Example:
+
+```sh
+(
+set -- --bin-dir /workspace/demo/bin --candidate-bin /workspace/demo/release/bin \
+  --data-dir /workspace/demo/state --manifest /workspace/demo/upgrade.json \
+  --expect-manifest "${REVIEWED_SHA256:?}"
+python3 -I -B scripts/upgrade-cant.py "$@" &&
+  python3 -I -B scripts/upgrade-cant.py "$@" --apply --backup /workspace/demo/private/before
+)
+```
+
+Both runs stage and verify the binaries, then run `cant checkpoint-check --data-dir …` with a fresh environment on a private copy of the database, key and checkpoint files. Nonempty WAL or journal files block the operation; **do not delete them**. All counts must match the copy: `verified` counts clean images, `evicted` authenticated tombstones. Neither evictions nor pre-existing `inFlight` or `unavailable` rows have restored definitions. Verification is not execution or proof of restoration. If any check fails, investigate before proceeding; do not reset, re-sign or replay sessions.
+
+Apply backs up all state (including blobs and driver sessions) in `data/` and old managed executables in `bin/` before switching. Keep this backup private. Each replacement is atomic, host last; the **set** is not crash-atomic. On a switch error the script attempts rollback and retains private staging (`.cant-upgrade-…`) for inspection. Keep clients stopped, preserve any displaced binaries, and check the complete set. After an interrupted switch or incomplete rollback, recover the matching full backup, including removal of any newly added sibling. Never run an older reader on newer state. The script does not start services, change config or adopt sessions. Start manually with the intended environment and verify cold restoration before reopening access.
+
 ### Trying Monty without changing your normal daemon
 
 Run an isolated temporary daemon with its own `CANT_CONFIG`, `CANT_SOCKET`, and `CANT_DATA_DIR`:
@@ -57,7 +79,7 @@ For an interactive session, insert `cant repl` before `cant shutdown`. If the de
 
 ## Janet packaging & replay-free upgrades
 
-Plain `cargo install --locked --path crates/cli` (or `--git`) pins the sibling `cant-janet-runner` at runtime (via sealed `memfd` on Linux, and digest-checked sibling resolution on macOS), which is all you need for normal local installs.
+Plain `cargo install --locked --path crates/cli` (or `--git`) pins the sibling `cant-janet-runner` at runtime (via sealed `memfd` on Linux, and digest-checked sibling resolution on macOS), which is sufficient for a fresh local install. It does **not** authorize previous checkpoint producers.
 
 For reproducible release packaging with a compile-time SHA-256 digest pin and replay-free upgrades across host updates:
 

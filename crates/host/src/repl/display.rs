@@ -13,8 +13,7 @@ pub(super) fn take(
     value: &mut Value,
 ) -> Option<Display> {
     let wire = value.as_object_mut()?.remove("display")?;
-    if language.id != "monty"
-        || language.program_format != "python"
+    if !language.supports_display()
         || submission? == 0
         || value.get("kind")? != language.program_format
         || value.get("truncated")? != false
@@ -301,6 +300,7 @@ read -r frame
                 submission_id: Some(1),
                 status: "ok".into(),
                 raw_value: Some(raw),
+                completion_names: Vec::new(),
             };
             redact_reply(language, &mut reply);
             assert!(!reply.is_error && reply.status == "ok");

@@ -2,6 +2,7 @@
 //! not per lookup: names and signatures must reflect the same collision set
 //! and argument encoders as the runner descriptors.
 use crate::capability::CapabilityMeta;
+use crate::config::GuestId;
 use crate::runner_process::RunnerCommand;
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
@@ -51,35 +52,235 @@ pub struct Language {
     pub program_format: &'static str,
 }
 
+impl GuestId {
+    /// Spell a discovery name as a callable expression, without arguments.
+    pub fn callable(self, binding: &str) -> String {
+        match self {
+            Self::Janet | Self::Monty => binding.to_owned(),
+            Self::PsychoScript => format!("cant().{binding}"),
+        }
+    }
+
+    pub const fn language(self) -> Language {
+        let (id, name, program_format) = match self {
+            Self::Janet => ("janet", "Janet", "janet"),
+            Self::Monty => ("monty", "Monty", "python"),
+            Self::PsychoScript => ("psychoscript", "PsychoScript", "javascript"),
+        };
+        Language {
+            id,
+            name,
+            program_format,
+        }
+    }
+}
+
+/// Shared code (mounted preludes and room functions) runs only in guests
+/// with a host registry. Isolated workspaces require private checkpoints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Execution {
+    Shared(MountNames),
+    Isolated,
+    Unsupported,
+}
+
+/// Managed sessions can be hosted by a primary or require a mixed host and
+/// a driver-bound launch. Legacy keys can name a worker preference instead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Managed {
+    Primary,
+    MixedOnly,
+    Unsupported,
+}
+
+impl Managed {
+    pub(crate) fn accepts_key_driver(self, actual: &str, requested: &str) -> bool {
+        match self {
+            Self::Primary => true,
+            Self::MixedOnly => actual == requested,
+            Self::Unsupported => false,
+        }
+    }
+}
+
+/// Which proof exposes session-scoped providers and replies? A verified
+/// room can see orchestration tools but never substitutes for a launch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exposure {
+    SessionId,
+    LaunchOnly,
+    None,
+}
+
+impl Exposure {
+    pub(crate) fn allows_session(self, managed: bool) -> bool {
+        match self {
+            Self::SessionId => true,
+            Self::LaunchOnly => managed,
+            Self::None => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostCalls {
+    NamedAndPath,
+    PathOnly,
+    None,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presentation {
+    AtomicView,
+    Display,
+    Plain,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Integration {
+    pub managed: Managed,
+    pub exposure: Exposure,
+    pub calls: HostCalls,
+    pub execution: Execution,
+    pub presentation: Presentation,
+    syntax: PromptSyntax,
+}
+
 impl Language {
-    /// Restricted guest: managed launches require a mixed host, and even
-    /// there, room execution, mounted preludes and previews stay unavailable.
-    pub(crate) fn is_psychoscript(self) -> bool {
-        self.id == crate::config::GuestId::PsychoScript.as_str()
+    pub(crate) fn guest(self) -> Option<GuestId> {
+        self.id.parse().ok()
     }
 
-    pub(crate) fn require_integration(self, feature: &str) -> Result<(), String> {
-        if self.is_psychoscript() {
-            return Err(format!("{} does not support {feature}.", self.name));
+    pub(crate) fn integration(self) -> Integration {
+        match self.guest() {
+            Some(GuestId::Janet) => Integration {
+                managed: Managed::Primary,
+                exposure: Exposure::SessionId,
+                calls: HostCalls::NamedAndPath,
+                execution: Execution::Shared(MountNames::Exact),
+                presentation: Presentation::AtomicView,
+                syntax: PromptSyntax::Janet,
+            },
+            Some(GuestId::Monty) => Integration {
+                managed: Managed::Primary,
+                exposure: Exposure::SessionId,
+                calls: HostCalls::NamedAndPath,
+                execution: Execution::Shared(MountNames::Qualified),
+                presentation: Presentation::Display,
+                syntax: PromptSyntax::Monty,
+            },
+            Some(GuestId::PsychoScript) => Integration {
+                managed: Managed::MixedOnly,
+                exposure: Exposure::LaunchOnly,
+                calls: HostCalls::PathOnly,
+                execution: Execution::Isolated,
+                presentation: Presentation::Plain,
+                syntax: PromptSyntax::PsychoScript,
+            },
+            None => Integration {
+                managed: Managed::Unsupported,
+                exposure: Exposure::None,
+                calls: HostCalls::None,
+                execution: Execution::Unsupported,
+                presentation: Presentation::Plain,
+                syntax: PromptSyntax::Neutral,
+            },
         }
-        Ok(())
     }
 
+    pub(crate) fn check_managed_driver(self, driver: &str) -> Result<(), String> {
+        let expected = match (self.integration().managed, driver) {
+            (Managed::Primary | Managed::MixedOnly, "pi" | "agy")
+            | (Managed::MixedOnly, "codex") => return Ok(()),
+            (Managed::Primary, _) => "Pi or agy",
+            (Managed::MixedOnly, _) => "Pi, agy or codex",
+            (Managed::Unsupported, _) => {
+                return Err(format!("{} does not support managed sessions.", self.name))
+            }
+        };
+        Err(format!(
+            "Managed {} sessions require the {expected} driver",
+            self.name
+        ))
+    }
+
+    pub(crate) fn supports_display(self) -> bool {
+        self.integration().presentation == Presentation::Display
+            && self.program_format == GuestId::Monty.language().program_format
+    }
+
+    pub(crate) fn mounts(self) -> Option<MountNames> {
+        match self.integration().execution {
+            Execution::Shared(names) => Some(names),
+            Execution::Isolated | Execution::Unsupported => None,
+        }
+    }
+
+    pub(crate) fn require_mounts(self) -> Result<MountNames, String> {
+        self.mounts()
+            .ok_or_else(|| format!("{} does not support mounted preludes.", self.name))
+    }
+
+    /// Export spelling, not permission to install mounts.
     pub fn mount_names(self) -> MountNames {
-        if self.id == "monty" {
-            MountNames::Qualified
-        } else {
-            MountNames::Exact
-        }
+        self.mounts().unwrap_or(MountNames::Exact)
     }
 
     pub(crate) fn prompt_syntax(self) -> PromptSyntax {
-        match self.id {
-            "monty" => PromptSyntax::Monty,
-            "janet" => PromptSyntax::Janet,
-            "psychoscript" => PromptSyntax::PsychoScript,
-            _ => PromptSyntax::Neutral,
+        self.integration().syntax
+    }
+
+    pub(crate) fn launch_help(self) -> Option<(&'static str, &'static str)> {
+        match self.prompt_syntax() {
+            PromptSyntax::Janet => Some((":channel", r#"Use "pi" or "agy"."#)),
+            PromptSyntax::PsychoScript => Some((
+                "channel",
+                r#"Use "pi" or "agy"; "codex" requires a PsychoScript destination room."#,
+            )),
+            PromptSyntax::Monty | PromptSyntax::Neutral => None,
         }
+    }
+
+    pub(crate) fn repl_guidance(self) -> String {
+        let syntax = self.prompt_syntax();
+        let (read, list) = syntax.skill_calls();
+        if syntax == PromptSyntax::PsychoScript {
+            return format!(
+                "- Active REPL: PsychoScript (JavaScript). Use op=search and op=describe for enabled calls. \
+                 Get fresh tools from `cant()` in each cell, including inside helpers; saved handles expire.\n\
+                 - For scoped skills, use {list} and {read}. For explicitly enabled package skills, read the supplied SKILL.md and its references with `cant().files.read({{path}}).text`. \
+                 If `cant-repl` is enabled, follow only its PsychoScript guide. Never bypass a disabled, conflicting or unavailable skill."
+            );
+        }
+        format!(
+            "- Active REPL: Janet. Inspect enabled calls with `(doc skills/read)` or `(doc \"skills/\")`.\n\
+             - For scoped skills, use {list} and {read}. \
+             For an explicitly enabled package skill, read its supplied SKILL.md router and adjacent references with `(get (files/read \"<absolute-path>\") :text)`. Never use files to bypass a disabled, conflicting or unavailable skill."
+        )
+    }
+
+    pub(crate) fn room_repl_guidance(self) -> String {
+        let syntax = self.prompt_syntax();
+        let room_tools = match syntax {
+            PromptSyntax::PsychoScript => return format!(
+                "- Shared Room Env: use `cant().room.list({{}})`, `cant().room.get`, `cant().room.set` and `cant().room.watch`. Recheck stale reads before acting.\n{}",
+                self.repl_guidance()
+            ),
+            PromptSyntax::Monty => "`room.set`, `room.set_fn`, `room.get` and `room.watch`",
+            PromptSyntax::Janet => return format!(
+                "- Shared Room Env: see `(doc \"room/\")`. Use `(room/list)`, `room/get`, `room/watch`, `room/put` and `room/publish-fn` (`:based-on` for guarded writes). \
+                 Recheck peer handoffs against current status; `[room-env ...]` deltas flag `! stale-read:`. `#t`/`#f` are display notation; write `true`/`false` in Janet.\n\
+                 {} If `cant-repl` is enabled, use only its Janet guide.",
+                self.repl_guidance()
+            ),
+            PromptSyntax::Neutral => "the room environment capabilities",
+        };
+        format!(
+            "- Shared Room Env: use {room_tools}. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
+             - Active REPL: {name}. If enabled, read `cant-repl` (`references/{id}/index.md`, `references/{id}/room-env.md`, `references/{id}/channels.md`).",
+            name = self.name,
+            id = self.id,
+        )
     }
 
     pub(crate) fn recovery_guidance(self) -> String {
@@ -110,6 +311,15 @@ pub(crate) enum PromptSyntax {
 }
 
 impl PromptSyntax {
+    pub(crate) fn room_list(self) -> &'static str {
+        match self {
+            Self::Janet => "`(room/list)`",
+            Self::Monty => "`room.list()`",
+            Self::PsychoScript => "`cant().room.list({})`",
+            Self::Neutral => "the room binding list",
+        }
+    }
+
     pub(crate) fn channel_send(self) -> &'static str {
         match self {
             Self::Janet => "channels/send",
@@ -137,11 +347,7 @@ impl PromptSyntax {
 
 /// Default for standalone host clients. A REPL takes this identity from
 /// its provider instead, including when it reopens a persisted session.
-pub const JANET: Language = Language {
-    id: "janet",
-    name: "Janet",
-    program_format: "janet",
-};
+pub const JANET: Language = GuestId::Janet.language();
 
 /// Backend-specific checkpoint presentation and recovery hints for a durable guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,18 +450,10 @@ pub trait BindingPlan: Send + Sync {
 pub(crate) const TEST_JANET: Language = JANET;
 
 #[cfg(test)]
-pub(crate) const TEST_PSYCHOSCRIPT: Language = Language {
-    id: "psychoscript",
-    name: "PsychoScript",
-    program_format: "javascript",
-};
+pub(crate) const TEST_PSYCHOSCRIPT: Language = GuestId::PsychoScript.language();
 
 #[cfg(test)]
-pub(crate) const TEST_MONTY: Language = Language {
-    id: "monty",
-    name: "Monty",
-    program_format: "python",
-};
+pub(crate) const TEST_MONTY: Language = GuestId::Monty.language();
 
 #[cfg(test)]
 pub(crate) struct StubLang;

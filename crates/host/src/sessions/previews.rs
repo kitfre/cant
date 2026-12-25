@@ -1,7 +1,7 @@
 //! Process-local agent views. No room publication, activity payload or durable state.
 
 use super::{SessionEntry, SessionManager, SessionStatus, SessionsInner};
-use crate::language::Language;
+use crate::language::{Language, Presentation};
 use cant_protocol::daemon::{ChannelKind, ChannelSummary, ReplToolResponse, SessionPreview};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -55,7 +55,10 @@ fn encoded_view(
     accepts: impl FnOnce(&str) -> bool,
 ) -> Option<Box<[u8]>> {
     // A restricted guest never borrows the primary's registered view kinds.
-    if language.is_psychoscript() || reply.is_error || reply.status != "ok" {
+    if language.integration().presentation == Presentation::Plain
+        || reply.is_error
+        || reply.status != "ok"
+    {
         return None;
     }
     let raw = reply.raw_value.as_ref()?;
@@ -238,6 +241,7 @@ mod tests {
             submission_id: Some(1),
             status: "ok".into(),
             raw_value: None,
+            completion_names: Vec::new(),
         };
         assert!(encoded_view(&reply, TEST_JANET, |kind| kind == "demo.card/v1").is_none());
         for invalid in [

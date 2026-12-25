@@ -50,7 +50,7 @@ use crate::comms::{
 };
 use crate::config::GuestId;
 use crate::jobs::JobManager;
-use crate::language::{Language, PromptSyntax};
+use crate::language::{Language, Managed, PromptSyntax};
 use crate::now_ms;
 use crate::pool::runtime::{redact, PoolRuntime, SettlementRx, STOP_SETTLE_TIMEOUT};
 use crate::store::{CompactionCeilingKey, CompactionCeilingRow, SessionRow, StateStore, StoreOp};
@@ -2745,7 +2745,7 @@ impl SessionManager {
 
     fn ensure_channel_router(self: &Arc<Self>) {
         // Don't claim pending recovery notices when no managed writer can run.
-        if self.language.is_psychoscript() {
+        if self.language.integration().managed != Managed::Primary {
             return;
         }
         if self
@@ -2873,47 +2873,6 @@ impl SessionManager {
         })
     }
 
-    fn repl_guidance(syntax: PromptSyntax) -> String {
-        let (read, list) = syntax.skill_calls();
-        if syntax == PromptSyntax::PsychoScript {
-            return format!(
-                "- Active REPL: PsychoScript (JavaScript). Use op=search and op=describe for enabled calls. \
-                 Get fresh tools from `cant()` in each cell, including inside helpers; saved handles expire.\n\
-                 - For scoped skills, use {list} and {read}. For explicitly enabled package skills, read the supplied SKILL.md and its references with `cant().files.read({{path}}).text`. \
-                 If `cant-repl` is enabled, follow only its PsychoScript guide. Never bypass a disabled, conflicting or unavailable skill."
-            );
-        }
-        format!(
-            "- Active REPL: Janet. Inspect enabled calls with `(doc skills/read)` or `(doc \"skills/\")`.\n\
-             - For scoped skills, use {list} and {read}. \
-             For an explicitly enabled package skill, read its supplied SKILL.md router and adjacent references with `(get (files/read \"<absolute-path>\") :text)`. Never use files to bypass a disabled, conflicting or unavailable skill."
-        )
-    }
-
-    fn room_repl_guidance(language: Language) -> String {
-        let syntax = language.prompt_syntax();
-        let room_tools = match syntax {
-            PromptSyntax::PsychoScript => return format!(
-                "- Shared Room Env: use `cant().room.list({{}})`, `cant().room.get`, `cant().room.set` and `cant().room.watch`. Recheck stale reads before acting.\n{}",
-                Self::repl_guidance(syntax)
-            ),
-            PromptSyntax::Monty => "`room.set`, `room.set_fn`, `room.get` and `room.watch`",
-            PromptSyntax::Janet => return format!(
-                "- Shared Room Env: see `(doc \"room/\")`. Use `(room/list)`, `room/get`, `room/watch`, `room/put` and `room/publish-fn` (`:based-on` for guarded writes). \
-                 Recheck peer handoffs against current status; `[room-env ...]` deltas flag `! stale-read:`. `#t`/`#f` are display notation; write `true`/`false` in Janet.\n\
-                 {} If `cant-repl` is enabled, use only its Janet guide.",
-                Self::repl_guidance(syntax)
-            ),
-            PromptSyntax::Neutral => "the room environment capabilities",
-        };
-        format!(
-            "- Shared Room Env: use {room_tools}. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
-             - Active REPL: {name}. If enabled, read `cant-repl` (`references/{id}/index.md`, `references/{id}/room-env.md`, `references/{id}/channels.md`).",
-            name = language.name,
-            id = language.id,
-        )
-    }
-
     fn append_room_prompts(header: &mut Vec<String>, ch: &ChannelSummary, role: AgentRole) {
         if let Some(prompts) = ch.prompts.as_ref() {
             if let Some(common) = prompts.common.as_deref() {
@@ -2940,7 +2899,7 @@ impl SessionManager {
         room: &str,
         role: AgentRole,
     ) -> String {
-        let mut header = vec![Self::room_repl_guidance(language)];
+        let mut header = vec![language.room_repl_guidance()];
         if let Some(ch) = self
             .comms
             .channel_summary(Some(session_id), room)
@@ -2999,7 +2958,7 @@ impl SessionManager {
              - Only [room reply] answers auto-post. [coordination] turns are internal, including direct session prompts, peer handoffs and room watches.\n\
              - Only `@mention` another agent when you intentionally want to wake them (mentions inside markdown code spans/fences are ignored).".into(),
         );
-        header.push(Self::room_repl_guidance(language));
+        header.push(language.room_repl_guidance());
         Self::append_room_prompts(&mut header, &ch, role);
         let manifest = {
             let inner = self.inner.lock().unwrap();
@@ -3025,12 +2984,7 @@ impl SessionManager {
                         b.key, b.rev, b.shape
                     ));
                 }
-                let list = match syntax {
-                    PromptSyntax::Janet => "`(room/list)`",
-                    PromptSyntax::Monty => "`room.list()`",
-                    PromptSyntax::PsychoScript => "`cant().room.list({})`",
-                    PromptSyntax::Neutral => "the room binding list",
-                };
+                let list = syntax.room_list();
                 if active.len() > 20 {
                     lines.push(format!("  … and {} more via {list}", active.len() - 20));
                 }
@@ -4738,7 +4692,7 @@ impl SessionManager {
                     let refresh_guest = turns_on_handle == 0
                         && matches!(syntax, PromptSyntax::Janet | PromptSyntax::PsychoScript);
                     let effective_prompt = if refresh_guest && channel_id.is_none() {
-                        format!("{}\n\n{effective_prompt}", Self::repl_guidance(syntax))
+                        format!("{}\n\n{effective_prompt}", pin_language.repl_guidance())
                     } else {
                         effective_prompt
                     };

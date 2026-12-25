@@ -1,6 +1,9 @@
 //! Trusted Linux direct-child transport. The configured executable is the
 //! trust root. Nothing from runner stdout can authorize a native restore.
 use super::*;
+use crate::config::ReplBudgets;
+use crate::language::Language;
+use crate::runner_process::RunnerExecutable;
 use crate::store::{
     janet::{Cursor, Load, Reason, ResumeMeta, ScopeGuard},
     StateStore,
@@ -253,87 +256,178 @@ impl PreparedRun {
     }
 }
 
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Keep an authenticated offer tied to the exact process and command that made it.
+struct Candidate {
+    command: RunnerCommand,
+    child: RunningChild,
+    link: Link,
+}
+
+impl Candidate {
+    async fn probe(
+        command: RunnerCommand,
+        expected_language: Language,
+        budgets: ReplBudgets,
+        mounts: &EncodedMounts,
+        deadline: Instant,
+    ) -> Result<Self, OpenError> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let launch = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| INVALID)?;
+        let (process, pinned, socket) = command
+            .spawn_checkpoint(Some(budgets.live_memory_mb))
+            .map_err(|_| INVALID)?;
+        let child = RunnerExecutor::ready(process, true)
+            .await
+            .map_err(|_| INVALID)?;
+        let id = &child.identity;
+        let guest = expected_language.guest().ok_or(INVALID)?;
+        let id_ok = id.id == guest.as_str()
+            || (guest == crate::config::GuestId::Monty && id.id == "monty-repl");
+        let mounts_ok = match expected_language.mounts() {
+            Some(_) => id.mounted_preludes,
+            None => mounts.pairs.is_empty(),
+        };
+        if !id_ok
+            || id.program_format != expected_language.program_format
+            || !id.submission_ids
+            || !id.additive_bindings
+            || !mounts_ok
+        {
+            return Err(INVALID);
+        }
+        let pid = child.process.child.id().ok_or(INVALID)?;
+        let link = tokio::task::spawn_blocking(move || {
+            identify(pinned, pid, &socket, deadline)
+                .map(|offer| Link {
+                    socket,
+                    launch,
+                    offer,
+                })
+                .map_err(|_| INVALID)
+        })
+        .await
+        .map_err(|_| INVALID)??;
+        // On non-Linux hosts the installed path can change after startup.
+        if matches!(&command.executable, RunnerExecutable::Pinned(pin) if pin.digest() != link.offer.executable)
+        {
+            return Err(INVALID);
+        }
+        Ok(Self {
+            command,
+            child,
+            link,
+        })
+    }
+
+    async fn load(&self, store: &StateStore, scope: &ScopeGuard) -> Result<Load, OpenError> {
+        store
+            .load(scope, self.link.offer)
+            .await
+            .map_err(|_| INVALID)
+    }
+
+    async fn terminate(mut self) {
+        self.child.process.terminate().await;
+    }
+}
+
+/// Authenticate each packaged runner as for a cold open, without sending any
+/// admission, checkpoint data or user code. Current first, then previous if pinned.
+pub async fn checkpoint_offers(
+    command: RunnerCommand,
+    language: Language,
+) -> Result<Vec<Offer>, String> {
+    if !matches!(command.executable, RunnerExecutable::Pinned(_)) {
+        return Err("Checkpoint verification requires a pinned runner".into());
+    }
+    let deadline = Instant::now() + OPEN_TIMEOUT;
+    timeout_at(deadline, async {
+        let mounts = EncodedMounts::new(&[])?;
+        let previous = command.previous_checkpoint();
+        let mut offers = Vec::new();
+        for command in std::iter::once(command).chain(previous) {
+            let candidate =
+                Candidate::probe(command, language, ReplBudgets::default(), &mounts, deadline)
+                    .await
+                    .map_err(|_| format!("Cannot identify {} checkpoint runner", language.name))?;
+            offers.push(candidate.link.offer);
+            candidate.terminate().await;
+        }
+        Ok(offers)
+    })
+    .await
+    .map_err(|_| format!("Timed out identifying {} checkpoint runners", language.name))?
+}
+
 impl RunnerExecutor {
     pub(crate) async fn open_checkpoint<T>(
         command: RunnerCommand,
-        expected_language: crate::language::Language,
-        budgets: crate::config::ReplBudgets,
+        expected_language: Language,
+        budgets: ReplBudgets,
         store: &StateStore,
         scope: &ScopeGuard,
         mounts: EncodedMounts,
         validate: impl FnOnce(ResumeMeta) -> Result<T, RestoreError>,
     ) -> Result<Opened<T>, OpenError> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + OPEN_TIMEOUT;
         timeout_at(deadline, async {
-            let launch = NEXT
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .map_err(|_| INVALID)?;
-            let (process, pinned, socket) = command
-                .spawn_checkpoint(Some(budgets.live_memory_mb))
-                .map_err(|_| INVALID)?;
-            let mut child = Self::ready(process, true).await.map_err(|_| INVALID)?;
-            let id = &child.identity;
-            let id_ok = id.id == expected_language.id
-                || (expected_language.id == "monty" && id.id == "monty-repl");
-            let mounts_ok = if expected_language.is_psychoscript() {
-                mounts.pairs.is_empty()
-            } else {
-                id.mounted_preludes
-            };
-            if !id_ok
-                || id.program_format != expected_language.program_format
-                || !id.submission_ids
-                || !id.additive_bindings
-                || !mounts_ok
-            {
-                return Err(INVALID);
+            let probe =
+                |command| Candidate::probe(command, expected_language, budgets, &mounts, deadline);
+            let mut candidate = probe(command).await?;
+            let mut loaded = candidate.load(store, scope).await?;
+            if matches!(loaded, Load::Lost(Reason::Invalid)) {
+                // Only cold compatibility selection, never a retry of validation,
+                // admission or execution. Even an intervening reset must not turn
+                // this second load into a fresh start with the previous runner.
+                let previous = candidate.command.previous_checkpoint().ok_or(INVALID)?;
+                candidate.terminate().await;
+                candidate = probe(previous).await?;
+                loaded = candidate.load(store, scope).await?;
+                if !matches!(loaded, Load::Clean(..)) {
+                    return Err(INVALID);
+                }
             }
-            let pid = child.process.child.id().ok_or(INVALID)?;
-            let link = tokio::task::spawn_blocking(move || {
-                identify(pinned, pid, &socket, deadline)
-                    .map(|offer| Link {
-                        socket,
-                        launch,
-                        offer,
-                    })
-                    .map_err(|_| INVALID)
-            })
-            .await
-            .map_err(|_| INVALID)??;
-            let (cursor, frontier, restored, evicted_reason, raw_bytes, body) =
-                match store.load(scope, link.offer).await.map_err(|_| INVALID)? {
-                    Load::Empty(cursor) => (cursor, Frontier::default(), None, None, None, vec![]),
-                    Load::Evicted { cursor, reason } => (
-                        cursor,
-                        Frontier::default(),
-                        None,
-                        Some(reason),
-                        None,
-                        vec![],
-                    ),
-                    Load::Clean(cursor, verified) => {
-                        let (frontier, meta, body) = verified.into_parts();
-                        if frontier.attempt == 0
-                            || frontier.serial > i32::MAX as u32
-                            || !(1..=MAX_BODY_HARD).contains(&body.len())
-                        {
-                            return Err(INVALID);
-                        }
-                        let raw = body.len() as u64;
-                        // Check the authenticated reservations (including mount identity)
-                        // before handing the link or the original body to the writer.
-                        (
-                            cursor,
-                            frontier,
-                            Some(validate(meta)?),
-                            None,
-                            Some(raw),
-                            body,
-                        )
+            let Candidate {
+                command,
+                mut child,
+                link,
+            } = candidate;
+            let (cursor, frontier, restored, evicted_reason, raw_bytes, body) = match loaded {
+                Load::Empty(cursor) => (cursor, Frontier::default(), None, None, None, vec![]),
+                Load::Evicted { cursor, reason } => (
+                    cursor,
+                    Frontier::default(),
+                    None,
+                    Some(reason),
+                    None,
+                    vec![],
+                ),
+                Load::Clean(cursor, verified) => {
+                    let (frontier, meta, body) = verified.into_parts();
+                    if frontier.attempt == 0
+                        || frontier.serial > i32::MAX as u32
+                        || !(1..=MAX_BODY_HARD).contains(&body.len())
+                    {
+                        return Err(INVALID);
                     }
-                    Load::Lost(reason) => return Err(OpenError::Lost(reason)),
-                };
+                    let raw = body.len() as u64;
+                    // Check the authenticated reservations (including mount identity)
+                    // before handing the link or the original body to the writer.
+                    (
+                        cursor,
+                        frontier,
+                        Some(validate(meta)?),
+                        None,
+                        Some(raw),
+                        body,
+                    )
+                }
+                Load::Lost(reason) => return Err(OpenError::Lost(reason)),
+            };
             let max_body_u32 =
                 u32::try_from(budgets.max_snapshot_bytes.clamp(1, MAX_BODY_HARD)).ok();
             let guard = scope.clone();

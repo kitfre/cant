@@ -1,14 +1,17 @@
 //! Guest selection and CLI guardrails.
+use cant_host::capability::CapabilityMeta;
 use cant_host::config::{CantConfig, GuestId};
-use cant_host::language::GuestLanguage;
+use cant_host::language::{BindingPlan, GuestLanguage};
 use cant_host::runner_process::RunnerExecutable;
 use cant_host::store::StateStore;
 use cant_lang_janet::JanetLanguage;
+use cant_lang_monty::MontyLanguage;
 use cant_lang_psychoscript::PsychoScriptLanguage;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-pub(super) const LANGUAGES: &str = "janet|monty|psychoscript";
+pub(super) static LANGUAGES: LazyLock<String> =
+    LazyLock::new(|| GuestId::ALL.map(GuestId::as_str).join("|"));
 
 pub(super) fn parse(raw: &str) -> Result<GuestId, String> {
     raw.parse::<GuestId>().map_err(str::to_owned)
@@ -85,11 +88,24 @@ impl LaunchPlan {
     }
 }
 
+fn provider(id: GuestId, runner: RunnerExecutable) -> Arc<dyn GuestLanguage> {
+    match id {
+        GuestId::Janet => Arc::new(JanetLanguage::with_runner(runner)),
+        GuestId::Monty => Arc::new(MontyLanguage::with_runner(runner)),
+        GuestId::PsychoScript => Arc::new(PsychoScriptLanguage::with_runner(runner)),
+    }
+}
+
+/// Projection never resolves a runner. Only the binding plan leaves this function.
+pub(super) fn project(id: GuestId, metas: Vec<CapabilityMeta>) -> Arc<dyn BindingPlan> {
+    provider(id, PathBuf::new().into()).project(metas)
+}
+
 pub(super) enum Prepared {
     Single(Arc<dyn GuestLanguage>),
     Mixed {
-        janet: Arc<JanetLanguage>,
-        js: Arc<PsychoScriptLanguage>,
+        janet: Arc<dyn GuestLanguage>,
+        js: Arc<dyn GuestLanguage>,
     },
 }
 
@@ -97,44 +113,50 @@ pub(super) enum Prepared {
 pub(super) fn prepare(cfg: &CantConfig, socket: &Path) -> Result<Prepared, String> {
     let id = preflight(cfg, socket)?;
     if id == GuestId::Monty && monty_override() {
-        return Ok(Prepared::Single(Arc::new(
-            cant_lang_monty::MontyLanguage::default(),
-        )));
+        return Ok(Prepared::Single(Arc::new(MontyLanguage::default())));
     }
-    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate Cant executable: {e}"))?;
-    match id {
-        GuestId::Monty => {
-            let runner =
-                RunnerExecutable::pin_sibling_monty(&exe, option_env!("CANT_BUILD_MONTY_SHA256"))?;
-            Ok(Prepared::Single(Arc::new(
-                cant_lang_monty::MontyLanguage::with_runner(runner),
-            )))
-        }
-        GuestId::PsychoScript => Ok(Prepared::Single(psychoscript(&exe)?)),
-        GuestId::Janet => janet(
-            &exe,
-            option_env!("CANT_BUILD_JANET_SHA256"),
-            cfg.mixed_guests,
-        ),
-    }
+    Package::current()?.prepare(id, cfg.mixed_guests)
 }
 
-fn janet(exe: &Path, pin: Option<&str>, mixed: bool) -> Result<Prepared, String> {
-    let runner = RunnerExecutable::pin_sibling_janet(exe, pin)?;
-    let janet = Arc::new(JanetLanguage::with_runner(runner));
-    if mixed {
-        Ok(Prepared::Mixed {
-            janet,
-            js: psychoscript(exe)?,
+/// Daemon admission and offline verification must resolve the same pinned commands.
+pub(super) struct Package<'a> {
+    exe: PathBuf,
+    janet_pin: Option<&'a str>,
+}
+
+impl Package<'_> {
+    pub(super) fn current() -> Result<Self, String> {
+        Ok(Self {
+            exe: std::env::current_exe()
+                .map_err(|e| format!("Cannot locate Cant executable: {e}"))?,
+            janet_pin: option_env!("CANT_BUILD_JANET_SHA256"),
         })
-    } else {
-        Ok(Prepared::Single(janet))
     }
-}
 
-fn psychoscript(exe: &Path) -> Result<Arc<PsychoScriptLanguage>, String> {
-    let runner = RunnerExecutable::pin_sibling_psychoscript(exe)?;
-    Ok(Arc::new(PsychoScriptLanguage::with_runner(runner)))
+    pub(super) fn pinned(&self, id: GuestId) -> Result<Arc<dyn GuestLanguage>, String> {
+        let runner = match id {
+            GuestId::Janet => RunnerExecutable::pin_sibling_janet(&self.exe, self.janet_pin)?,
+            GuestId::Monty => RunnerExecutable::pin_sibling_monty(
+                &self.exe,
+                option_env!("CANT_BUILD_MONTY_SHA256"),
+            )?,
+            GuestId::PsychoScript => RunnerExecutable::pin_sibling_psychoscript(&self.exe)?,
+        };
+        Ok(provider(id, runner))
+    }
+
+    fn prepare(&self, id: GuestId, mixed: bool) -> Result<Prepared, String> {
+        let primary = self.pinned(id)?;
+        if mixed {
+            // Config preflight requires Janet as the primary in mixed mode.
+            Ok(Prepared::Mixed {
+                janet: primary,
+                js: self.pinned(GuestId::PsychoScript)?,
+            })
+        } else {
+            Ok(Prepared::Single(primary))
+        }
+    }
 }
 
 /// Reject inherited managed selectors before discovery can spawn a daemon.
@@ -239,8 +261,13 @@ mod tests {
 
     #[test]
     fn guest_selection_and_steel_migration_error() {
-        assert_eq!(parse("janet").unwrap(), GuestId::Janet);
-        assert_eq!(parse("monty").unwrap(), GuestId::Monty);
+        assert_eq!(
+            GuestId::ALL.map(GuestId::as_str),
+            cant_protocol::daemon::SUPPORTED_GUEST_LANGUAGES
+        );
+        for guest in GuestId::ALL {
+            assert_eq!(parse(guest.as_str()).unwrap(), guest);
+        }
         let err = parse("steel").unwrap_err();
         assert!(
             err.contains("Steel") && err.contains("janet") && err.contains("monty"),
@@ -306,7 +333,6 @@ mod tests {
     #[test]
     fn psychoscript_requires_durable_storage_and_unmanaged_direct_access() {
         let js = GuestId::PsychoScript;
-        assert_eq!(parse("psychoscript").unwrap(), js);
         assert!(active(js, GuestId::Janet).is_err());
         assert!(active(GuestId::Monty, js).is_err());
         let root = tempfile::tempdir().unwrap();
@@ -376,6 +402,14 @@ mod tests {
             attach(Some("ws-1".into())),
             Ok(Destination::Attach { .. })
         ));
+    }
+
+    fn janet(exe: &Path, pin: Option<&str>, mixed: bool) -> Result<Prepared, String> {
+        Package {
+            exe: exe.to_owned(),
+            janet_pin: pin,
+        }
+        .prepare(GuestId::Janet, mixed)
     }
 
     #[test]

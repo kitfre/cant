@@ -1,6 +1,7 @@
 //! Authenticated sidecar zstd checkpoints per REPL workspace. Only a committed
 //! Clean row with a verified sidecar file is restorable; neither cancellation nor
 //! a failed save resurrects old bytes.
+mod check;
 mod identity;
 pub(super) mod sidecar;
 #[cfg(test)]
@@ -595,19 +596,207 @@ fn valid(frontier: Frontier, attempt: u64) -> bool {
     attempt > 0 && frontier.attempt == attempt && frontier.serial <= i32::MAX as u32
 }
 
+// The disk representation has no live scope guard or selected runner. Decode
+// it identically for a guarded load and for the offline snapshot check.
+struct StoredCursor {
+    epoch: [u8; 16],
+    revision: u64,
+    attempt: u64,
+    tag: [u8; 32],
+}
+
 struct CleanMeta {
-    cursor: Cursor,
+    stored: StoredCursor,
     header: Vec<u8>,
     reservations: Vec<u8>,
-    stored_tag: [u8; 32],
     blob_id: String,
     raw_bytes: u64,
     compressed_bytes: u64,
 }
 
 enum LoadMeta {
-    Ready(Load),
-    NeedSidecar(CleanMeta),
+    Empty,
+    Lost(Reason),
+    Evicted(StoredCursor, String),
+    Clean(CleanMeta),
+}
+
+fn read_meta(tx: &Transaction<'_>, seal: &Seal, lang: &str, s: &Scope) -> Result<LoadMeta> {
+    match shape(tx, lang, s)? {
+        None => return Ok(LoadMeta::Empty),
+        Some(false) => return Ok(LoadMeta::Lost(Reason::Invalid)),
+        Some(true) => (),
+    }
+    let mut stmt = tx.prepare(
+        "SELECT owner IS ?3 AND slot IS ?5 AND lease IS ?6,
+                phase, epoch, revision, attempt, header, reservations, tag,
+                blob_id, raw_bytes, compressed_bytes, evicted_reason
+         FROM repl_checkpoints
+         WHERE language=?7 AND sid=?1 AND cwd=?2 AND home IS ?4",
+    )?;
+    let mut rows = stmt.query(params![
+        s.sid,
+        s.cwd,
+        s.owner,
+        s.partition.channel(),
+        s.slot(),
+        s.version(),
+        lang
+    ])?;
+    let row = rows.next()?.ok_or(Fault::Stale)?;
+    let meta = decode_meta(row, seal, lang, s).unwrap_or(LoadMeta::Lost(Reason::Invalid));
+    if rows.next()?.is_some() {
+        return Err(Fault::Invalid);
+    }
+    Ok(meta)
+}
+
+// Called after shape() has bounded the variable-length columns in this transaction.
+fn decode_meta(row: &rusqlite::Row<'_>, seal: &Seal, lang: &str, s: &Scope) -> Result<LoadMeta> {
+    if !row.get::<_, bool>(0)? {
+        return Err(Fault::Invalid);
+    }
+    let phase = row.get_ref(1)?.as_str().map_err(|_| Fault::Invalid)?;
+    match phase {
+        "flight" => return Ok(LoadMeta::Lost(Reason::InFlight)),
+        "unavailable" => return Ok(LoadMeta::Lost(Reason::Unavailable)),
+        "evicted" | "clean" => (),
+        _ => return Err(Fault::Invalid),
+    }
+    let stored = StoredCursor {
+        epoch: row.get(2)?,
+        revision: row.get(3)?,
+        attempt: row.get(4)?,
+        tag: row.get(7)?,
+    };
+    if stored.revision == 0 {
+        return Err(Fault::Invalid);
+    }
+    if phase == "evicted" {
+        if stored.attempt != 0 {
+            return Err(Fault::Invalid);
+        }
+        let reason: String = row
+            .get::<_, Option<String>>(11)?
+            .unwrap_or_else(|| "checkpoint pruned".into());
+        seal.authenticate_evicted(
+            EvictedAuthFields {
+                language: lang,
+                sid: &s.sid,
+                cwd: &s.cwd,
+                owner: s.owner.as_deref(),
+                home: s.partition.channel(),
+                slot: s.slot(),
+                lease: s.version(),
+                epoch: &stored.epoch,
+                revision: stored.revision,
+                phase: "evicted",
+                reason: &reason,
+            },
+            Some(&stored.tag),
+        )?;
+        return Ok(LoadMeta::Evicted(stored, reason));
+    }
+    let blob_id: String = row.get(8)?;
+    let raw_bytes = row.get(9)?;
+    let compressed_bytes = row.get(10)?;
+    if stored.attempt == 0
+        || !sidecar::valid_blob_id(&blob_id)
+        || raw_bytes == 0
+        || compressed_bytes == 0
+    {
+        return Err(Fault::Invalid);
+    }
+    Ok(LoadMeta::Clean(CleanMeta {
+        stored,
+        header: row.get(5)?,
+        reservations: row.get(6)?,
+        blob_id,
+        raw_bytes,
+        compressed_bytes,
+    }))
+}
+
+impl CleanMeta {
+    fn verify(
+        self,
+        dir: &Path,
+        seal: &Seal,
+        lang: &str,
+        scope: &Scope,
+        offers: &[Offer],
+    ) -> Result<Verified> {
+        let Self {
+            stored,
+            header,
+            reservations,
+            blob_id,
+            raw_bytes,
+            compressed_bytes,
+        } = self;
+        let legacy = sidecar::is_legacy_v2_blob_id(&blob_id);
+        let body = sidecar::read_sidecar_bounded(
+            dir,
+            &blob_id,
+            raw_bytes,
+            (!legacy).then_some(compressed_bytes),
+            MAX_BODY_HARD,
+        )?;
+        let StoredCursor {
+            epoch,
+            revision,
+            attempt,
+            tag,
+        } = stored;
+        let parts: [&[u8]; 3] = [&header, &reservations, &body];
+        let authenticated = offers.iter().any(|&offer| {
+            if legacy {
+                seal.verify_v2(
+                    (scope, offer, epoch, revision, "clean", attempt),
+                    parts,
+                    &tag,
+                )
+            } else {
+                seal.authenticate(
+                    AuthV3Fields {
+                        language: lang,
+                        scope,
+                        offer,
+                        epoch,
+                        revision,
+                        phase: "clean",
+                        attempt,
+                        blob_id: Some(&blob_id),
+                        raw_bytes,
+                        compressed_bytes,
+                    },
+                    parts,
+                    Some(&tag),
+                )
+            }
+            .is_ok()
+        });
+        if !authenticated {
+            return Err(Fault::Invalid);
+        }
+        let Header {
+            frontier,
+            generation,
+            usage,
+        } = serde_json::from_slice(&header).map_err(|_| Fault::Invalid)?;
+        if !valid(frontier, attempt) || generation == 0 {
+            return Err(Fault::Invalid);
+        }
+        Ok(Verified(
+            frontier,
+            ResumeMeta {
+                generation,
+                usage,
+                reservations,
+            },
+            body,
+        ))
+    }
 }
 
 type Action = dyn FnOnce(&mut Connection, &Registry, &PersistenceConfig, &BlobStore) + Send;
@@ -743,300 +932,71 @@ impl StateStore {
         let captured = guard.clone();
         let meta = self
             .checkpoint(guard, move |tx, _, seal, _| {
-                let fresh_cursor = Cursor {
-                    guard: captured,
-                    offer,
-                    epoch: *uuid::Uuid::new_v4().as_bytes(),
-                    revision: 0,
-                    phase: "empty",
-                    attempt: 0,
-                    tag: [0; 32],
-                };
-                let s = fresh_cursor.guard.scope();
-                let lang = fresh_cursor.guard.language();
-                match shape(tx, lang, s)? {
-                    None => return Ok(LoadMeta::Ready(Load::Empty(fresh_cursor))),
-                    Some(false) => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                    Some(true) => (),
+                let s = captured.scope();
+                let lang = captured.language();
+                let meta = read_meta(tx, seal, lang, s)?;
+                if matches!(meta, LoadMeta::Clean(_)) {
+                    // Only a live load refreshes LRU, never an offline check.
+                    let _ = tx.execute(
+                        "UPDATE repl_checkpoints SET last_used_at_ms=?1
+                         WHERE language=?2 AND sid=?3 AND cwd=?4 AND home IS ?5 AND phase='clean'",
+                        params![now_ms() as i64, lang, s.sid, s.cwd, s.partition.channel()],
+                    );
                 }
-                let mut stmt = tx.prepare(
-                    "SELECT owner IS ?3 AND slot IS ?5 AND lease IS ?6,
-                        phase, epoch, revision, attempt, header, reservations, tag,
-                        blob_id, raw_bytes, compressed_bytes, evicted_reason
-                     FROM repl_checkpoints
-                     WHERE language=?7 AND sid=?1 AND cwd=?2 AND home IS ?4",
-                )?;
-                let mut rows = stmt.query(params![
-                    s.sid,
-                    s.cwd,
-                    s.owner,
-                    s.partition.channel(),
-                    s.slot(),
-                    s.version(),
-                    lang
-                ])?;
-                let row = rows.next()?.ok_or(Fault::Stale)?;
-                let scope_matches: bool = row.get(0)?;
-                if !scope_matches {
-                    return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid)));
-                }
-                let phase_str = match row.get_ref(1)?.as_str() {
-                    Ok(p) => p,
-                    Err(_) => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                };
-                match phase_str {
-                    "flight" => return Ok(LoadMeta::Ready(Load::Lost(Reason::InFlight))),
-                    "unavailable" => return Ok(LoadMeta::Ready(Load::Lost(Reason::Unavailable))),
-                    "evicted" => {
-                        let epoch: [u8; 16] = match row.get(2) {
-                            Ok(v) => v,
-                            Err(_) => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                        };
-                        let revision: u64 = match row
-                            .get::<_, i64>(3)
-                            .ok()
-                            .and_then(|v| u64::try_from(v).ok())
-                        {
-                            Some(v) if v > 0 => v,
-                            _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                        };
-                        let attempt: u64 = match row
-                            .get::<_, i64>(4)
-                            .ok()
-                            .and_then(|v| u64::try_from(v).ok())
-                        {
-                            Some(0) => 0,
-                            _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                        };
-                        let stored_tag: [u8; 32] = match row
-                            .get_ref(7)?
-                            .as_blob()
-                            .ok()
-                            .and_then(|b| b.try_into().ok())
-                        {
-                            Some(t) => t,
-                            None => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                        };
-                        let reason: String = row
-                            .get::<_, Option<String>>(11)?
-                            .unwrap_or_else(|| "checkpoint pruned".into());
-                        if seal
-                            .authenticate_evicted(
-                                EvictedAuthFields {
-                                    language: lang,
-                                    sid: &s.sid,
-                                    cwd: &s.cwd,
-                                    owner: s.owner.as_deref(),
-                                    home: s.partition.channel(),
-                                    slot: s.slot(),
-                                    lease: s.version(),
-                                    epoch: &epoch,
-                                    revision,
-                                    phase: "evicted",
-                                    reason: &reason,
-                                },
-                                Some(&stored_tag),
-                            )
-                            .is_err()
-                        {
-                            return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid)));
-                        }
-                        // Preserve the verified `phase='evicted'` row until the first `begin()`
-                        // transitions it via CAS so transient launch retries still report the notice.
-                        let mut evicted_cursor = fresh_cursor;
-                        evicted_cursor.epoch = epoch;
-                        evicted_cursor.revision = revision;
-                        evicted_cursor.phase = "evicted";
-                        evicted_cursor.attempt = attempt;
-                        evicted_cursor.tag = stored_tag;
-                        return Ok(LoadMeta::Ready(Load::Evicted {
-                            cursor: evicted_cursor,
-                            reason,
-                        }));
-                    }
-                    "clean" => {}
-                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                }
-
-                let mut cursor = fresh_cursor;
-                cursor.phase = "clean";
-                cursor.epoch = match row.get(2) {
-                    Ok(v) => v,
-                    Err(_) => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                };
-                cursor.revision = match row
-                    .get::<_, i64>(3)
-                    .ok()
-                    .and_then(|v| u64::try_from(v).ok())
-                {
-                    Some(v) if v > 0 => v,
-                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                };
-                cursor.attempt = match row
-                    .get::<_, i64>(4)
-                    .ok()
-                    .and_then(|v| u64::try_from(v).ok())
-                {
-                    Some(v) if v > 0 => v,
-                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                };
-                let header = match row.get_ref(5)?.as_blob() {
-                    Ok(b) if b.len() <= MAX_HEADER => b.to_vec(),
-                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                };
-                let reservations = match row.get_ref(6)?.as_blob() {
-                    Ok(b) if b.len() <= MAX_RESERVATIONS => b.to_vec(),
-                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                };
-                let stored_tag: [u8; 32] = match row
-                    .get_ref(7)?
-                    .as_blob()
-                    .ok()
-                    .and_then(|b| b.try_into().ok())
-                {
-                    Some(t) => t,
-                    None => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                };
-                let blob_id = match row.get::<_, Option<String>>(8)? {
-                    Some(id) if sidecar::valid_blob_id(&id) => id,
-                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                };
-                let raw_bytes: u64 = match row
-                    .get::<_, i64>(9)
-                    .ok()
-                    .and_then(|v| u64::try_from(v).ok())
-                {
-                    Some(n) if (1..=MAX_BODY_HARD as u64).contains(&n) => n,
-                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                };
-                let max_comp = sidecar::max_compressed_bytes(MAX_BODY_HARD);
-                let compressed_bytes: u64 = match row
-                    .get::<_, i64>(10)
-                    .ok()
-                    .and_then(|v| u64::try_from(v).ok())
-                {
-                    Some(n) if (1..=max_comp).contains(&n) => n,
-                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
-                };
-                drop(rows);
-                drop(stmt);
-
-                // Refresh LRU timestamp on clean load.
-                let s = cursor.guard.scope();
-                let _ = tx.execute(
-                    "UPDATE repl_checkpoints SET last_used_at_ms=?1
-                     WHERE language=?2 AND sid=?3 AND cwd=?4 AND home IS ?5 AND phase='clean'",
-                    params![
-                        now_ms() as i64,
-                        cursor.guard.language(),
-                        s.sid,
-                        s.cwd,
-                        s.partition.channel()
-                    ],
-                );
-
-                Ok(LoadMeta::NeedSidecar(CleanMeta {
-                    cursor,
-                    header,
-                    reservations,
-                    stored_tag,
-                    blob_id,
-                    raw_bytes,
-                    compressed_bytes,
-                }))
+                Ok(meta)
             })
             .await?;
 
-        let CleanMeta {
-            mut cursor,
-            header,
-            reservations,
-            stored_tag,
-            blob_id,
-            raw_bytes,
-            compressed_bytes,
-        } = match meta {
-            LoadMeta::Ready(load) => return Ok(load),
-            LoadMeta::NeedSidecar(clean) => clean,
+        let cursor = |phase, stored: &StoredCursor| Cursor {
+            guard: guard.clone(),
+            offer,
+            epoch: stored.epoch,
+            revision: stored.revision,
+            phase,
+            attempt: stored.attempt,
+            tag: stored.tag,
         };
-
-        let Some(checkpoints_dir) = self.checkpoints_dir() else {
+        let clean = match meta {
+            LoadMeta::Empty => {
+                return Ok(Load::Empty(cursor(
+                    "empty",
+                    &StoredCursor {
+                        epoch: *uuid::Uuid::new_v4().as_bytes(),
+                        revision: 0,
+                        attempt: 0,
+                        tag: [0; 32],
+                    },
+                )))
+            }
+            LoadMeta::Lost(reason) => return Ok(Load::Lost(reason)),
+            // Preserve the tombstone until begin() transitions it via CAS.
+            LoadMeta::Evicted(stored, reason) => {
+                return Ok(Load::Evicted {
+                    cursor: cursor("evicted", &stored),
+                    reason,
+                })
+            }
+            LoadMeta::Clean(clean) => clean,
+        };
+        let Some(dir) = self.checkpoints_dir() else {
             return Ok(Load::Lost(Reason::Invalid));
         };
         let registry = std::sync::Arc::clone(&self.janet);
-        let guard_check = guard.clone();
-
+        let cursor = cursor("clean", &clean.stored);
         tokio::task::spawn_blocking(move || {
-            if guard_check.is_revoked() {
+            let guard = &cursor.guard;
+            if guard.is_revoked() {
                 return Err(Fault::Stale);
             }
-            let Some(seal) = registry.seal() else {
-                return Err(Fault::Private);
-            };
-            let is_legacy_v2 = sidecar::is_legacy_v2_blob_id(&blob_id);
-            let expected_comp = (!is_legacy_v2).then_some(compressed_bytes);
-            let Ok(body) = sidecar::read_sidecar_bounded(
-                &checkpoints_dir,
-                &blob_id,
-                raw_bytes,
-                expected_comp,
-                MAX_BODY_HARD,
-            ) else {
-                return Ok(Load::Lost(Reason::Invalid));
-            };
-            let verified_tag = if is_legacy_v2 {
-                seal.verify_v2(
-                    (
-                        cursor.guard.scope(),
-                        cursor.offer,
-                        cursor.epoch,
-                        cursor.revision,
-                        cursor.phase,
-                        cursor.attempt,
-                    ),
-                    [&header, &reservations, &body],
-                    &stored_tag,
-                )
-            } else {
-                cursor.auth_v3(
-                    seal,
-                    Some(&blob_id),
-                    raw_bytes,
-                    compressed_bytes,
-                    [&header, &reservations, &body],
-                    Some(&stored_tag),
-                )
-            };
-            let Ok(tag) = verified_tag else {
-                return Ok(Load::Lost(Reason::Invalid));
-            };
-            cursor.tag = tag;
-            let Ok(Header {
-                frontier,
-                generation,
-                usage,
-            }) = serde_json::from_slice(&header)
+            let seal = registry.seal().ok_or(Fault::Private)?;
+            let Ok(verified) = clean.verify(&dir, seal, guard.language(), guard.scope(), &[offer])
             else {
                 return Ok(Load::Lost(Reason::Invalid));
             };
-            if !valid(frontier, cursor.attempt) || generation == 0 {
-                return Ok(Load::Lost(Reason::Invalid));
-            }
-            if guard_check.is_revoked() {
+            if guard.is_revoked() {
                 return Err(Fault::Stale);
             }
-            Ok(Load::Clean(
-                cursor,
-                Verified(
-                    frontier,
-                    ResumeMeta {
-                        generation,
-                        usage,
-                        reservations,
-                    },
-                    body,
-                ),
-            ))
+            Ok(Load::Clean(cursor, verified))
         })
         .await
         .map_err(|_| Fault::Store)?

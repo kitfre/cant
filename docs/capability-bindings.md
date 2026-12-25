@@ -38,6 +38,28 @@ A display name is not a wire path, and an operation need not have the same
 name as its exact tool.
 Janet's slash/kebab spelling and keyword arguments are guest-specific.
 
+## Offline reference
+
+```sh
+cant sdk catalog                                    # JSON for all compiled guests
+cant sdk catalog --language psychoscript             # same shape, one guest
+cant sdk catalog --language monty --markdown > monty.md
+```
+
+`guests` follows `GuestId::ALL`. Each entry has `id`, `name`, `programFormat` and
+`bindings`. Look up `binding` in discovery, use `callable` in source and consult
+`signature` for arguments. For example, PsychoScript's `files.read` is called as
+`cant().files.read`. Each binding also includes the dotted `apiPath`, exact
+`toolName` and `description`. Compare guests by API path, not by native name.
+
+The reference projects all built-ins together without starting a daemon or
+checking for runner binaries. It does **not** reflect permissions, guest policy
+or client extensions. Use live search and describe to check available calls.
+
+`scripts/skills.py` uses these same guest IDs and display names for native guide
+links. Supply `skill-sources/<id>/` pages and matching template branches for each
+guest, then [regenerate and check the guides](skill-projection.md#regenerating-the-checked-in-files).
+
 ## Monty SDK
 
 `from cant import files, FileRead` gives the namespace and its read result type.
@@ -74,9 +96,10 @@ A provider is compiled in, not loaded from a user script. Keep the interpreter
 out of the host process. Follow `crates/lang-janet` and `crates/lang-monty` for
 projection and `crates/cli/{janet,monty}` for the separate runner binaries.
 
-1. Implement `GuestLanguage` from `crates/host/src/language.rs`: stable ID,
-   display name, program format, runner command, collision key, projection and
-   guest-specific help/metadata. For example, Monty's ID is `monty` but its
+1. Register the guest in `GuestId::ALL` and define its ID, display name and
+   program format in `GuestId`. Return `GuestId::language()` from the provider's
+   `GuestLanguage::identity`. Implement the runner command, collision key,
+   projection and guest-specific help. For example, Monty's ID is `monty` but its
    program format is `python`. Keep these distinct in source and preview routing.
 2. Project the **whole** visible catalog into a `BindingPlan`. Paths competing
    for the same native spelling must have equal `binding_key`s. Derive names,
@@ -91,8 +114,9 @@ projection and `crates/cli/{janet,monty}` for the separate runner binaries.
    history, inspection and output. Keep literal inputs submission-local. Never
    replay effects to reconstruct state. Validate mounts and run explicit room
    computations separately from the live workspace, without host calls.
-4. Wire the ID into config and startup, package the sibling runner, and expose
-   just the selected provider in the daemon's ping. Clients must pin that ID,
+4. Wire the provider into `crates/cli/src/guest.rs` for both startup and
+   offline projection. Keep runner lookup out of projection. Package the sibling
+   runner and advertise only enabled guests in the daemon ping. Clients must pin the ID,
    reject mismatches and present its syntax. Review saved function and mount
    routing, preview format, [skill projections](skill-projection.md), native
    packages and adapter help. A new guest cannot inherit another guest's source.

@@ -9,7 +9,6 @@ import subprocess
 
 
 SOURCES = Path("skill-sources")
-GUESTS = {"janet": "Janet", "monty": "Monty", "psychoscript": "PsychoScript"}
 PROFILES = ("pi", "codex", "antigravity")
 REPL_PAGES = {"index.md", "repl.md", "files.md", "channels.md", "room-env.md", "jobs.md"}
 REPL_HEADER = """---
@@ -33,10 +32,10 @@ Never guess from the harness, switch languages or retry code in another guest.
 """
 
 
-def router():
+def router(guests):
     entries = "\n".join(
         f"- `{guest}` ({name}) → [{name} guide](references/{guest}/index.md)"
-        for guest, name in GUESTS.items()
+        for guest, name in guests.items()
     )
     return ROUTER.format(links=entries)
 
@@ -87,7 +86,7 @@ def guide(cant, guest, profile):
     docs = {p.name: p.read_bytes().decode() for p in sorted((SOURCES / guest).glob("*.md"))}
     siblings = REPL_PAGES - {"index.md"}
     if docs.keys() != REPL_PAGES or not siblings.issubset(links(docs["index.md"])):
-        raise SystemExit(f"Expected six {GUESTS[guest]} pages with sibling links from index.md")
+        raise SystemExit(f"Expected six {guest} pages with sibling links from index.md")
     if profile == "pi":
         return docs
 
@@ -109,7 +108,9 @@ def check_content(root, docs, disabled):
         forbidden = ["<!--cant:", *disabled]
         if name != Path("SKILL.md"):
             guest = name.parent.name
-            forbidden.extend([wrong_guest[guest], r"\A---\r?\n"])
+            forbidden.append(r"\A---\r?\n")
+            if guest in wrong_guest:
+                forbidden.append(wrong_guest[guest])
             if name.name == "SKILL.md":
                 raise SystemExit(f"{root / name}: nested native skill")
             if not text.strip():
@@ -142,12 +143,14 @@ def main():
     pi = json.loads(Path("adapters/pi/package.json").read_bytes())["pi"]
     if pi["skills"] != ["../../skills/repl", "../../skills/pools"]:
         raise SystemExit("Unexpected Pi skill registration")
-    pools = {guest: render(args.cant, "pools.md", guest) for guest in GUESTS}
-    pool_header = pools["janet"][0]
+    catalog = json.loads(subprocess.check_output([args.cant, "sdk", "catalog"]))
+    guests = {g["id"]: g["name"] for g in catalog["guests"]}
+    pools = {guest: render(args.cant, "pools.md", guest) for guest in guests}
+    pool_header = next(iter(pools.values()))[0]
     if any(header != pool_header for header, _ in pools.values()):
         raise SystemExit("Expected one neutral pool header")
     problems = []
-    landing = router()
+    landing = router(guests)
     for profile in PROFILES:
         disabled = disabled_calls(profile)
         parent = Path("skills") if profile == "pi" else Path("adapters") / profile / "skills"
@@ -155,7 +158,7 @@ def main():
             "repl": {Path("SKILL.md"): REPL_HEADER + landing},
             "pools": {Path("SKILL.md"): pool_header + POOL_INTRO + landing},
         }
-        for guest in GUESTS:
+        for guest in guests:
             refs = Path("references") / guest
             bundles["pools"][refs / "index.md"] = pools[guest][1]
             for file, text in guide(args.cant, guest, profile).items():

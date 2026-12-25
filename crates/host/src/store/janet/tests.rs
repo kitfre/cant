@@ -91,6 +91,140 @@ async fn saved(store: &StateStore, g: &ScopeGuard) -> Cursor {
 }
 
 #[tokio::test]
+async fn checkpoint_check_authenticates_without_replaying_or_touching_the_snapshot() {
+    use crate::capability::CapabilityCatalog;
+    let catalog = CapabilityCatalog::new();
+    let disk = Disk::new();
+    let store = disk.open();
+    store.enable_janet().unwrap();
+    let g = scope(&store, "clean");
+    let mut save = image(1, 8);
+    let Save::Image { meta, .. } = &mut save else {
+        unreachable!()
+    };
+    meta.reservations = catalog.empty_checkpoint_reservations();
+    let flight = first(&store, &g).await;
+    store.finish(&g, flight, save).await.unwrap();
+    let live = scope(&store, "live");
+    let flight = first(&store, &live).await;
+    store
+        .finish(&live, flight, Save::Unavailable)
+        .await
+        .unwrap();
+    first(&store, &scope(&store, "pending")).await;
+    store.shutdown();
+
+    let wrong = Offer {
+        stamp: [9; 32],
+        ..OFFER
+    };
+    let offers = |guest| {
+        assert_eq!(guest, GuestId::Janet);
+        std::future::ready(Ok(vec![wrong, OFFER]))
+    };
+    let check = || StateStore::check_checkpoint_snapshot(disk.path(), &catalog, offers);
+    let path = disk.path().join("cant.db");
+    let before = fs::read(&path).unwrap();
+    assert_eq!(
+        check().await.unwrap(),
+        serde_json::json!({
+            "verified": 1, "inFlight": 1, "unavailable": 1, "evicted": 0
+        })
+    );
+    assert!(
+        StateStore::check_checkpoint_snapshot(disk.path(), &catalog, |_| {
+            std::future::ready(Ok(vec![wrong]))
+        })
+        .await
+        .is_err()
+    );
+    let changed = CapabilityCatalog::new();
+    crate::capabilities::register_builtin_capabilities(&changed);
+    assert!(
+        StateStore::check_checkpoint_snapshot(disk.path(), &changed, offers)
+            .await
+            .is_err()
+    );
+    assert!(fs::read(&path).unwrap() == before);
+    for name in ["cant.db-wal", "cant.db-shm", "cant.db-journal"] {
+        assert!(!disk.path().join(name).exists());
+    }
+    let id: String = disk
+        .db()
+        .query_row(
+            "SELECT blob_id FROM repl_checkpoints WHERE phase='clean'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    sidecar::write_sidecar(&disk.path().join("checkpoints"), &id, &[0; 8]).unwrap();
+    assert!(check().await.is_err());
+    sidecar::write_sidecar(&disk.path().join("checkpoints"), &id, &[4; 8]).unwrap();
+    assert!(check().await.is_ok());
+    let key = disk.path().join("janet.key");
+    fs::remove_file(&key).unwrap();
+    assert!(check().await.is_err());
+    assert!(!key.exists());
+}
+
+#[tokio::test]
+async fn checkpoint_check_requires_an_authenticated_tombstone_and_closed_v29_db() {
+    let catalog = crate::capability::CapabilityCatalog::new();
+    let disk = Disk::new();
+    let store = disk.open();
+    store.enable_janet().unwrap();
+    saved(&store, &scope(&store, "cold")).await;
+    store.shutdown();
+    {
+        let mut db = disk.db();
+        let tx = db.transaction().unwrap();
+        let candidates =
+            collect_evictable_candidates(&tx, &Registry::default(), i64::MAX as u64).unwrap();
+        let seal = Seal::try_open_existing(disk.path()).unwrap();
+        mark_hibernated_evicted(&tx, &seal, &candidates[0], "expired").unwrap();
+        tx.commit().unwrap();
+    }
+    let check = || {
+        StateStore::check_checkpoint_snapshot(disk.path(), &catalog, |_| {
+            std::future::ready(Err("unexpected runner probe".into()))
+        })
+    };
+    assert_eq!(check().await.unwrap()["evicted"], 1);
+    let shm = disk.path().join("cant.db-shm");
+    fs::write(&shm, b"index").unwrap();
+    for name in ["cant.db-wal", "cant.db-journal"] {
+        let path = disk.path().join(name);
+        fs::write(&path, b"").unwrap();
+        assert_eq!(check().await.unwrap()["evicted"], 1);
+        assert_eq!(fs::read(&shm).unwrap(), b"index");
+        fs::write(&path, b"pending").unwrap();
+        assert!(check().await.is_err());
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_file(shm).unwrap();
+    for damage in [
+        "evicted_reason='changed'",
+        "phase='unknown', evicted_reason=NULL",
+        "phase='flight', language='unknown'",
+    ] {
+        disk.db()
+            .execute(&format!("UPDATE repl_checkpoints SET {damage}"), [])
+            .unwrap();
+        assert!(check().await.is_err());
+    }
+    disk.db()
+        .execute_batch("DELETE FROM repl_checkpoints; PRAGMA user_version=28")
+        .unwrap();
+    assert!(check().await.is_err());
+    assert_eq!(
+        disk.db()
+            .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+            .unwrap(),
+        28
+    );
+}
+
+#[tokio::test]
 async fn same_locator_partitions_reopen_retire_and_authenticate_independently() {
     let disk = Disk::new();
     let store = disk.open();

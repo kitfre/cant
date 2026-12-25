@@ -199,8 +199,8 @@ impl ReplWorkspace {
                 &d.scope,
                 encoded,
                 |meta| {
-                    let usage_invalid =
-                        self.language.identity().id == "janet" && meta.usage.is_some();
+                    let usage_invalid = self.language.identity().guest() == Some(GuestId::Janet)
+                        && meta.usage.is_some();
                     if meta.generation == 0
                         || meta.generation == u64::MAX
                         || usage_invalid
@@ -343,12 +343,7 @@ async fn standalone_admission_ignores_primary_preludes() {
     };
 
     let sessions = SessionManager::new(Default::default());
-    let guest = GuestId::PsychoScript;
-    let js = Language {
-        id: guest.as_str(),
-        name: guest.name(),
-        program_format: "javascript",
-    };
+    let js = GuestId::PsychoScript.language();
     let request = ReplRequest::Eval {
         code: "42".into(),
         inputs: Default::default(),
