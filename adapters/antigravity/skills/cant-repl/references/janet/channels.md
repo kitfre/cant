@@ -26,8 +26,11 @@ automatic reply.
   working directory isn't permission. Don't reconstruct hidden data.
 - Named rooms default to public. Making a room public exposes its history and
   [room bindings](room-env.md). Opening with `:message` sends immediately.
-- Normally join before posting, only with permission. A live group hub steward
-  can also post to active public sibling rooms without joining.
+- For public coordination, use `channels/send` with the room ID or `#name`.
+  Use a direct thread for private messages. Normally join before posting, only
+  with permission. Live stewards can post without joining between active,
+  persistent ungrouped public rooms or from an active public hub to an active
+  public sibling. These posts show the source room, even for members.
 
 Read recent history sparingly. Even `:unread false` can advance your read
 cursor. Omit that option for unread messages only.

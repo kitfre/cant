@@ -2856,21 +2856,16 @@ impl CommsHub {
         // Stage metadata, never clone the transcript or mutate live inboxes
         // until the channel, message and every addressed notice have committed.
         let mut row = ch.to_row();
-        let origin = if row.members.contains(caller_id) {
-            None
-        } else if matches!(mode, PostMode::Peer)
-            || inner.managed.contains_key(caller_id)
-            || recipients.get(caller_id).is_some()
-        {
-            Some(
-                inner
-                    .hub_origin(caller_id, ch, recipients)
-                    .ok_or("Join this room before sending a message.")?,
-            )
-        } else {
+        let origin = inner.visit_origin(caller_id, ch, recipients);
+        if !row.members.contains(caller_id) && origin.is_none() {
+            if matches!(mode, PostMode::Peer)
+                || inner.managed.contains_key(caller_id)
+                || recipients.get(caller_id).is_some()
+            {
+                return Err("Join this room before sending a message.".into());
+            }
             row.members.insert(caller_id.into());
-            None
-        };
+        }
         row.next_seq += 1;
         row.updated_at = now_ms();
         let seq = row.next_seq;

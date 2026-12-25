@@ -12,23 +12,26 @@ impl ChannelRecord {
 }
 
 impl CommsInner {
-    pub(super) fn hub_origin(
+    pub(super) fn visit_origin(
         &self,
         sender: &str,
         target: &ChannelRecord,
         recipients: Recipients<'_>,
     ) -> Option<MessageOrigin> {
         let source = self.channels.get(recipients.live_steward_home(sender)?)?;
-        if !source.hub
-            || !source.active_member(sender)
+        if !source.active_member(sender)
+            || source.visibility != ChannelVisibility::Public
             || source.id == target.id
             || !target.is_open_room()
             || target.archived_at.is_some()
             || target.visibility != ChannelVisibility::Public
-            || source.group.is_none()
-            || source.group != target.group
         {
             return None;
+        }
+        match (&source.group, &target.group) {
+            (None, None) if !source.ephemeral && !target.ephemeral => {}
+            (Some(a), Some(b)) if source.hub && a == b => {}
+            _ => return None,
         }
         Some(MessageOrigin {
             channel_id: source.id.clone(),

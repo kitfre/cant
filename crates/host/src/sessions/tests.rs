@@ -9491,6 +9491,15 @@ exec sleep 10"#;
 
     #[tokio::test]
     async fn hub_steward_post_wakes_sibling_without_joining_and_replays_original_source() {
+        check_steward_visit(true).await;
+    }
+
+    #[tokio::test]
+    async fn public_steward_visit_wakes_namesake_without_joining_and_replays_original_source() {
+        check_steward_visit(false).await;
+    }
+
+    async fn check_steward_visit(grouped: bool) {
         let mut w = World::new(false, false);
         w.cfg.inline_threshold_bytes = 1024;
         w.cfg.max_blob_bytes = 8192;
@@ -9502,7 +9511,7 @@ exec sleep 10"#;
                 w.fixture.dir.path(),
                 OpenChannelOpts {
                     name: Some("grove".into()),
-                    group: Some("Garden".into()),
+                    group: grouped.then(|| "Garden".into()),
                     ..Default::default()
                 },
             )
@@ -9530,7 +9539,11 @@ exec sleep 10"#;
                 .update_channel(None, None, serde_json::from_value(args).unwrap(), |_| 0)
                 .unwrap()
         };
-        let topic = patch(json!({"channel":w.room, "group":"Garden"}));
+        let topic = if grouped {
+            patch(json!({"channel":w.room, "group":"Garden"}))
+        } else {
+            mgr.comms.channel_summary(None, &w.room).unwrap()
+        };
         assert!(!topic.member_ids.iter().any(|id| id == CHILD));
         let args = json!({"channel":"#orchard", "body":"@chief check the apples"});
         assert!(send.call(&ctx, args.clone()).await.is_err()); // not live
@@ -9538,8 +9551,12 @@ exec sleep 10"#;
         let mut updates = mgr.comms.subscribe_channel_updates();
         let _push = mgr.comms.acquire_push("cli", Some(&w.room));
         let mut notices = mgr.comms.subscribe_events();
-        // The body fits with the local handle alone, but not with hub attribution.
-        let prefix = "[hub #grove · @chief]: @chief ";
+        // The body fits with the local handle alone, but not with source attribution.
+        let prefix = if grouped {
+            "[hub #grove · @chief]: @chief "
+        } else {
+            "[#grove · @chief]: @chief "
+        };
         let body = format!(
             "@chief {}",
             "x".repeat(w.cfg.max_blob_bytes - prefix.len() + 1)
@@ -9553,7 +9570,7 @@ exec sleep 10"#;
             .contains("lossless"));
         let mut events = mgr.subscribe_events();
         let sent = send.call(&ctx, args).await.unwrap();
-        let origin = json!({"channelId":home.id,"channelName":"grove","isHub":true});
+        let origin = json!({"channelId":home.id,"channelName":"grove","isHub":grouped});
         assert_eq!(sent["message"]["origin"], origin);
         let (recipient, DaemonEvent::ChannelMessage { notice }) = notices.try_recv().unwrap()
         else {
@@ -9582,7 +9599,7 @@ exec sleep 10"#;
         wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
         assert!(mgr.session_history(CHIEF).unwrap().1[0]
             .text
-            .ends_with("[hub #grove · @chief]: @chief check the apples"));
+            .ends_with(&format!("{prefix}check the apples")));
         assert!(mgr.session_history(CHILD).unwrap().1.is_empty());
         assert!(w.pending(&mgr).is_empty());
         patch(json!({"channel":home.id,"name":"renamed","hub":false}));
@@ -9591,10 +9608,81 @@ exec sleep 10"#;
 
         let mgr = w.boot();
         let (restored, posts) = mgr.comms.peek_channel(None, &w.room, 10).unwrap();
-        assert!(restored.hub);
+        assert_eq!(restored.hub, grouped);
         assert_eq!(restored.member_ids, topic.member_ids);
         assert_eq!(posts.len(), 1);
         assert_eq!(json!(posts[0].origin), origin);
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn public_steward_visit_checks_both_rooms_even_for_members() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let _steward = attach(&mgr, CHIEF);
+        let _peer = attach(&mgr, CHILD);
+        let hub = &mgr.comms;
+        let cwd = w.fixture.dir.path();
+        let patch = |args| {
+            hub.update_channel(None, None, serde_json::from_value(args).unwrap(), |_| 0)
+                .unwrap()
+        };
+        let send = |sender, channel: &str| {
+            mgr.publish(|recipients| {
+                hub.send_message_with_position(
+                    sender,
+                    cwd,
+                    channel,
+                    "test".into(),
+                    None,
+                    recipients,
+                )
+            })
+        };
+        let room = hub
+            .open_channel(
+                "cli",
+                cwd,
+                OpenChannelOpts {
+                    name: Some("meadow".into()),
+                    ephemeral: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        assert!(send(CHIEF, &room).is_err());
+        patch(json!({"channel":room,"ephemeral":false,"group":"Garden"}));
+        assert!(send(CHIEF, &room).is_err());
+        patch(json!({"channel":room,"group":null}));
+        assert!(send(CHILD, &room).is_err());
+        hub.archive_channel(None, &w.room, true).unwrap();
+        assert!(send(CHIEF, &room).is_err());
+        hub.archive_channel(None, &w.room, false).unwrap();
+        patch(json!({"channel":w.room,"visibility":"private"}));
+        assert!(send(CHIEF, &room).is_err());
+        hub.join_channel(CHIEF, cwd, &room).unwrap();
+        assert!(send(CHIEF, &room).unwrap().message.origin.is_none());
+        patch(json!({"channel":w.room,"visibility":"public"}));
+        let visit = send(CHIEF, &room).unwrap().message.origin.unwrap();
+        assert_eq!(visit.channel_id, w.room);
+        assert!(!visit.is_hub);
+        let dm = hub
+            .open_channel(
+                "cli",
+                cwd,
+                OpenChannelOpts {
+                    to: Some(CHIEF.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(send(CHIEF, &dm.channel.id)
+            .unwrap()
+            .message
+            .origin
+            .is_none());
         w.close(mgr);
     }
 
@@ -9641,6 +9729,9 @@ exec sleep 10"#;
         patch(json!({"channel":id,"group":"Garden","visibility":"private"}));
         assert!(send(CHIEF, id).is_err());
         patch(json!({"channel":id,"visibility":"public"}));
+        patch(json!({"channel":w.room,"visibility":"private"}));
+        assert!(send(CHIEF, id).is_err());
+        patch(json!({"channel":w.room,"visibility":"public"}));
         assert!(send(CHILD, id).is_err());
         let dm = hub
             .open_channel(

@@ -2,6 +2,12 @@
 
 This document covers the local daemon socket protocols used by trusted clients and workbenches (such as Kea) to extend the REPL, render structured previews, publish room documents, and handle dynamic capability updates.
 
+## Public room visits
+
+For public coordination, send to the destination room ID or `#name`. For private messages, use a direct thread. A live steward can post without joining between active, persistent, ungrouped public rooms, or from an active public group hub to an active public sibling. Only the destination receives the post. Membership and mention routing are unchanged.
+
+Eligible posts, even from destination members, carry a server-stamped `origin` on the message and notice: `{"channelId":"ch-1","channelName":"orchard","isHub":false}`. Use `channelId` when the name is absent. This snapshot survives renames and hub changes. Never infer a source from the handle: both stewards can have the same name. Same-room posts and DMs have no `origin`.
+
 ## Client-mounted helpers and previews
 
 A trusted local client can install helpers over the daemon socket. Send only the version matching the active guest. For example, these requests define the same card format:

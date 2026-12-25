@@ -798,7 +798,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_send".into(),
             api_path: vec!["channels".into(), "send".into()],
-            description: "Send a message to a channel by ID or #room name. A live group hub steward can post to active public sibling rooms without joining. Reports per-recipient transport (pushed, woken, queued) or managed turn status (persisted, deferred, notAddressed, failed).".into(),
+            description: "Send by channel ID or #room name. For public coordination, target the room; for private messages, use a direct thread. Live public-room stewards can post without joining between active, persistent ungrouped public rooms or from a public hub to active public siblings. These posts show the source room. Reports per-recipient transport (pushed, woken, queued) or managed turn status (persisted, deferred, notAddressed, failed).".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
