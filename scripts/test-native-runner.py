@@ -41,13 +41,8 @@ def exercise(cant, stage, language):
         moved_runner = runner.with_suffix(".disabled")
         runner.rename(moved_runner)
         try:
-            if language == "janet":
-                missing = call("daemon", expect=1)
-                expected_err = "Cannot pin Janet runner"
-            else:
-                missing = call("repl", code, expect=1)
-                expected_err = "runner not found"
-            assert expected_err in missing, missing
+            missing = call("daemon", expect=1)
+            assert f"Cannot pin cant-{language} runner" in missing, missing
         finally:
             moved_runner.rename(runner)
         assert "⇒ 5" in call("repl", code)

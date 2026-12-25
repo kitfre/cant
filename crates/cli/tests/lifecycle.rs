@@ -2147,7 +2147,7 @@ fn set_guest_language_preflight_failures_leave_daemon_and_config_untouched() {
 
 #[test]
 fn ephemeral_channel_create_promote_discard_over_live_daemon_socket() {
-    let dir = TestDir::new("ephemeral-channel-lifecycle");
+    let dir = TestDir::new("ephemeral");
     let socket = dir.0.join("cant.sock");
     let data = dir.0.join("data");
     let cfg_path = dir.0.join("config.json");
