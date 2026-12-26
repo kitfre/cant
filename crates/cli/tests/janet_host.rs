@@ -10,10 +10,7 @@ use cant_host::{
 };
 use cant_lang_janet::JanetLanguage;
 use cant_protocol::{
-    daemon::{
-        AdapterScope, DaemonResponse, ExternalCapabilitySpec, ReplRequest, ReplToolResponse,
-        WorkspaceKey,
-    },
+    daemon::{AdapterScope, ExternalCapabilitySpec, ReplRequest, ReplToolResponse, WorkspaceKey},
     runner::{ChildMessage, HostCallRequest, DEFAULT_MAX_PROTOCOL_BYTES, MAX_INPUTS_BYTES},
 };
 use serde_json::{json, Value};
@@ -91,7 +88,7 @@ struct Gate {
     mgr: ReplManager,
     hub: Arc<AdapterHub>,
     session: Arc<AdapterSession>,
-    rx: mpsc::Receiver<DaemonResponse>,
+    rx: mpsc::Receiver<cant_protocol::daemon::WsServerFrame>,
     reads: Arc<AtomicUsize>,
     enqueued: Vec<Value>,
 }
@@ -213,7 +210,7 @@ done
                     return reply;
                 }
                 Some(msg) = self.rx.recv() => {
-                    let DaemonResponse::InvokeCapability { caller_session_id, call_id, tool_name, args } = msg else { panic!("unexpected adapter message") };
+                    let cant_protocol::daemon::WsServerFrame::InvokeCapability { caller_session_id, call_id, tool_name, args } = msg else { panic!("unexpected adapter message") };
                     assert_eq!(caller_session_id.as_deref(), Some(SID));
                     assert_eq!(tool_name, "demo.read");
                     self.enqueued.push(args.clone());

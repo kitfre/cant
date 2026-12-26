@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
 import { isAbsolute, resolve } from "node:path";
 import type { ReplRequest, ReplToolResponse, ToolInfo } from "./client.ts";
+import { encodeHttpRpcRequest, HttpResponseParser, upgradeWebSocket } from "./v2-wire.ts";
 
 export const MANAGED_NAMES = { janet: "Janet", psychoscript: "PsychoScript" } as const;
 export type ManagedGuest = keyof typeof MANAGED_NAMES;
@@ -111,13 +112,13 @@ function operation(request: ReplRequest): Fields {
 	return body;
 }
 
-// Exactly one outstanding reply per socket. The empty adapter has no legal
-// inbound traffic after its ACK. Cancellation never retries a partial write.
-function connect(path: string, closed: AbortSignal, retire: () => void) {
+// Exactly one outstanding reply per HTTP/1.1 keep-alive socket.
+// Cancellation never retries a partial write.
+function connectHttp(path: string, closed: AbortSignal, retire: () => void, keepAlive: boolean) {
 	const socket = createConnection(path);
+	const parser = new HttpResponseParser(MAX_FRAME);
 	const decoder = new TextDecoder("utf-8", { fatal: true });
 	let pending: { resolve: (reply: Fields) => void; reject: () => void } | undefined;
-	let bytes = 0, text = "";
 	let timer: NodeJS.Timeout | undefined;
 	let disposed = false;
 
@@ -134,19 +135,17 @@ function connect(path: string, closed: AbortSignal, retire: () => void) {
 	socket.on("error", lost).on("end", lost).on("close", lost);
 	socket.on("data", (chunk: Buffer) => {
 		try {
-			bytes += chunk.length;
-			const lf = chunk.indexOf(10);
-			check(pending && bytes <= MAX_FRAME && (lf < 0 || lf === chunk.length - 1));
-			text += decoder.decode(chunk, { stream: lf < 0 });
-			if (lf < 0) {
+			check(pending);
+			const responses = parser.push(chunk);
+			check(responses.length <= 1 && (responses.length === 0 || parser.bufferedBytes === 0));
+			if (responses.length === 0) {
 				timer ??= setTimeout(retire, TIMEOUT);
 				return;
 			}
+			const text = decoder.decode(responses[0]!.body);
 			const reply = fields(JSON.parse(text));
 			clearTimeout(timer);
 			timer = undefined;
-			bytes = 0;
-			text = "";
 			pending.resolve(reply);
 			pending = undefined;
 		} catch {
@@ -155,18 +154,73 @@ function connect(path: string, closed: AbortSignal, retire: () => void) {
 	});
 
 	function send(payload: Fields): Promise<Fields> {
-		const line = `${JSON.stringify(payload)}\n`;
-		check(!pending && !closed.aborted && Buffer.byteLength(line) <= MAX_FRAME);
+		const body = Buffer.from(JSON.stringify(payload), "utf8");
+		check(!pending && !closed.aborted && body.length <= MAX_FRAME);
 		return new Promise((resolve, reject) => {
 			pending = { resolve, reject };
 			// Includes connection time. No timer while waiting for guest work.
 			timer = setTimeout(retire, TIMEOUT);
-			socket.write(line, error => {
+			socket.write(encodeHttpRpcRequest(body, keepAlive), error => {
 				if (error) lost();
-				else if (pending?.resolve === resolve && !bytes) {
+				else if (pending?.resolve === resolve && parser.bufferedBytes === 0) {
 					clearTimeout(timer);
 					timer = undefined;
 				}
+			});
+		});
+	}
+	return { send, dispose };
+}
+
+// Persistent RFC 6455 WebSocket for AttachManagedV1.
+// The empty adapter has no legal inbound traffic after its single ACK.
+function connectAdapterWs(path: string, closed: AbortSignal, retire: () => void) {
+	const socket = createConnection(path);
+	let pending: { resolve: (reply: Fields) => void; reject: () => void } | undefined;
+	let disposed = false;
+
+	function dispose() {
+		disposed = true;
+		closed.removeEventListener("abort", dispose);
+		socket.destroy();
+		pending?.reject();
+		pending = undefined;
+	}
+	closed.addEventListener("abort", dispose, { once: true });
+	const lost = () => { if (!disposed) retire(); };
+
+	const ready = upgradeWebSocket(
+		socket,
+		{
+			onText(text) {
+				try {
+					check(pending);
+					const frame = fields(JSON.parse(text));
+					check(frame.kind === "response" && frame.id === "attach");
+					const reply = fields(frame.response);
+					const cur = pending;
+					pending = undefined;
+					cur.resolve(reply);
+				} catch {
+					retire();
+				}
+			},
+			onError() { lost(); },
+			onClose() { lost(); },
+		},
+		{ maxFrameBytes: MAX_FRAME, timeoutMs: TIMEOUT },
+	);
+	ready.catch(() => lost());
+
+	async function send(payload: Fields): Promise<Fields> {
+		const envelope = JSON.stringify({ kind: "request", id: "attach", request: payload });
+		check(!pending && !closed.aborted && Buffer.byteLength(envelope) <= MAX_FRAME);
+		const ws = await ready;
+		check(!closed.aborted);
+		return new Promise((resolve, reject) => {
+			pending = { resolve, reject };
+			ws.sendText(envelope, error => {
+				if (error) lost();
 			});
 		});
 	}
@@ -206,14 +260,16 @@ export function takeManaged(env: NodeJS.ProcessEnv, cwd: string): ManagedClient 
 	type Phase = "new" | "negotiated" | "attached";
 	let phase: Phase | "busy" = "new";
 
-	const run = async <T>(expected: Phase, signal: AbortSignal, action: (send: ReturnType<typeof connect>["send"]) => Promise<T>): Promise<T> => {
+	const run = async <T>(expected: Phase, signal: AbortSignal, action: (send: (payload: Fields) => Promise<Fields>) => Promise<T>): Promise<T> => {
 		let deadline: NodeJS.Timeout | undefined;
 		try {
 			check(phase === expected && !closed.aborted && !signal.aborted);
 			phase = "busy";
 			signal.addEventListener("abort", close, { once: true });
 			if (expected !== "attached") deadline = setTimeout(close, TIMEOUT);
-			const wire = connect(path, closed, close);
+			const wire = expected === "negotiated"
+				? connectAdapterWs(path, closed, close)
+				: connectHttp(path, closed, close, expected === "new");
 			const result = await action(async payload => {
 				const reply = await wire.send(payload);
 				check(!closed.aborted && !JSON.stringify(reply).includes(launch));

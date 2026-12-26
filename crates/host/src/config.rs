@@ -101,6 +101,9 @@ pub struct CantConfig {
     /// Durable context frame log, observation masking, and per-harness auto-rotation.
     #[serde(default, skip_serializing_if = "ContextConfig::is_default")]
     pub context: ContextConfig,
+    /// Optional loopback-only HTTP/WebSocket listener (`http.listen`).
+    #[serde(default, skip_serializing_if = "HttpConfig::is_empty")]
+    pub http: HttpConfig,
     /// Non-pool consumers still get their historical best-effort settings. Never
     /// authorize a pool (or write defaults back) after a failed parse.
     #[serde(skip)]
@@ -120,8 +123,71 @@ pub struct CantConfig {
     /// Set when `config.json` could not be read or its `persistence` subsection failed to parse/validate.
     #[serde(skip)]
     pub persistence_parse_error: bool,
+    /// Set when `config.json` has an invalid `http` section (e.g. non-loopback listen address).
+    #[serde(skip)]
+    pub http_parse_error: bool,
     #[serde(skip)]
     pub loaded_from: Option<PathBuf>,
+}
+
+/// Optional loopback-only HTTP/WebSocket listener settings (`http` section in `config.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HttpConfig {
+    /// Loopback TCP address (e.g. `"127.0.0.1:7420"` or `"[::1]:7420"`).
+    /// Non-loopback bind addresses are rejected until scoped capability tokens ship.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+}
+
+impl HttpConfig {
+    pub fn is_empty(&self) -> bool {
+        self.listen.is_none()
+    }
+
+    pub fn parse_loopback_addr(raw: &str) -> Result<std::net::SocketAddr, String> {
+        let trimmed = raw.trim();
+        let addr: std::net::SocketAddr = trimmed.parse().map_err(|e| {
+            format!("Invalid HTTP listen address '{trimmed}' (expected host:port like 127.0.0.1:7420): {e}")
+        })?;
+        if !addr.ip().is_loopback() {
+            return Err(format!(
+                "Refusing non-loopback HTTP listen address '{addr}': scoped capability tokens are deferred; bind 127.0.0.1 / [::1] and expose via Tailscale Serve or SSH."
+            ));
+        }
+        Ok(addr)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref raw) = self.listen {
+            Self::parse_loopback_addr(raw)?;
+        }
+        Ok(())
+    }
+
+    pub fn resolved_listen(
+        &self,
+        cli_override: Option<&str>,
+    ) -> Result<Option<std::net::SocketAddr>, String> {
+        if let Some(raw) = cli_override.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::parse_loopback_addr(raw).map(Some);
+        }
+        if let Ok(raw) = std::env::var("CANT_HTTP_LISTEN") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Self::parse_loopback_addr(trimmed).map(Some);
+            }
+        }
+        match self
+            .listen
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Self::parse_loopback_addr(raw).map(Some),
+            None => Ok(None),
+        }
+    }
 }
 
 fn default_auto_rotate_percent() -> Option<u8> {
@@ -954,6 +1020,7 @@ impl CantConfig {
                 && config.sessions.validate().is_ok()
                 && config.context.validate().is_ok()
                 && config.persistence.validate().is_ok()
+                && config.http.validate().is_ok()
             {
                 return config;
             }
@@ -1009,6 +1076,12 @@ impl CantConfig {
                 .and_then(|p| p.validate().map_err(|_| ()))
                 .is_err()
         });
+        let http_bad = fields.get("http").is_some_and(|v| {
+            serde_json::from_value::<HttpConfig>(v.clone())
+                .map_err(|_| ())
+                .and_then(|h| h.validate().map_err(|_| ()))
+                .is_err()
+        });
         if pool_bad {
             fields.remove("pool");
             fields.remove("poolDir");
@@ -1025,8 +1098,16 @@ impl CantConfig {
         if persistence_bad {
             fields.remove("persistence");
         }
-        let any_known_bad =
-            pool_bad || llm_bad || sessions_bad || context_bad || persistence_bad || language_bad;
+        if http_bad {
+            fields.remove("http");
+        }
+        let any_known_bad = pool_bad
+            || llm_bad
+            || sessions_bad
+            || context_bad
+            || persistence_bad
+            || http_bad
+            || language_bad;
         if !any_known_bad {
             fields.remove("pool");
             fields.remove("poolDir");
@@ -1034,6 +1115,7 @@ impl CantConfig {
             fields.remove("sessions");
             fields.remove("context");
             fields.remove("persistence");
+            fields.remove("http");
         }
         match serde_json::from_value::<Self>(value) {
             Ok(mut config) => {
@@ -1042,6 +1124,7 @@ impl CantConfig {
                 config.sessions_parse_error = sessions_bad || !any_known_bad;
                 config.context_parse_error = context_bad || !any_known_bad;
                 config.persistence_parse_error = persistence_bad || !any_known_bad;
+                config.http_parse_error = http_bad || !any_known_bad;
                 config.language_parse_error = language_bad || !any_known_bad;
                 config.language_steel_removed = language_steel;
                 config
@@ -1058,6 +1141,7 @@ impl CantConfig {
             sessions_parse_error: true,
             context_parse_error: true,
             persistence_parse_error: true,
+            http_parse_error: true,
             ..Self::default()
         }
     }
@@ -1068,6 +1152,7 @@ impl CantConfig {
             || self.sessions_parse_error
             || self.context_parse_error
             || self.persistence_parse_error
+            || self.http_parse_error
             || self.language_parse_error
     }
 

@@ -85,7 +85,7 @@ pub(super) async fn run(root: &Path, seed: bool, scenario: Scenario) {
         tokio::select! {
             () = &mut client => break,
             Some(msg) = rx.recv() => {
-                let Response::InvokeCapability { call_id, caller_session_id, tool_name, args } = msg else {
+                let cant_protocol::daemon::WsServerFrame::InvokeCapability { call_id, caller_session_id, tool_name, args } = msg else {
                     panic!("unexpected adapter message");
                 };
                 assert_eq!(caller_session_id.as_deref(), Some(VIEWER));

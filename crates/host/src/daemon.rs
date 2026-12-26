@@ -1,5 +1,5 @@
-//! Local Unix-socket daemon (`cant daemon`) with request/response RPC,
-//! live event subscriptions (`Subscribe`), and bidirectional reverse-RPC (`AttachAdapter`).
+//! Cant Protocol v2 daemon (`cant daemon`): unified HTTP/1.1 + RFC 6455 WebSocket
+//! control plane over local Unix domain sockets and opt-in loopback TCP.
 
 use crate::comms::env::CasExpectation;
 use crate::config::{CantConfig, GuestId};
@@ -7,23 +7,30 @@ use crate::jobs::NotifyMode;
 use crate::language::{Exposure, Managed};
 use crate::repl::{ReplManager, ReplTarget};
 use crate::sessions::DocumentCaller;
+use crate::transport::client::WsClient;
+use crate::transport::event_log::EventLog;
+use crate::transport::idempotency::IdempotencyStore;
+use crate::transport::server::ServerState;
+use crate::transport::DaemonEndpoint;
 use cant_protocol::daemon::{
-    DaemonEvent, DaemonRequest, DaemonResponse, ReplToolResponse, RoomBindingRevision,
+    DaemonEvent, DaemonRequest, DaemonResponse, HealthResponse, ReplToolResponse,
+    RoomBindingRevision, WsClientFrame, WsServerFrame,
 };
 use cant_protocol::display::Display;
-use cant_protocol::runner::{encode_frame, DEFAULT_MAX_PROTOCOL_BYTES};
+use cant_protocol::runner::DEFAULT_MAX_PROTOCOL_BYTES;
 use serde::Deserialize;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 fn describe_repl_request(
     request: &cant_protocol::daemon::ReplRequest,
@@ -314,10 +321,28 @@ pub async fn run_daemon_supervised<F>(
 where
     F: FnOnce() -> Result<Arc<ReplManager>, String>,
 {
+    run_daemon_supervised_with_http(socket_path, None, make_manager).await
+}
+
+pub async fn run_daemon_supervised_with_http<F>(
+    socket_path: &Path,
+    http_listen: Option<SocketAddr>,
+    make_manager: F,
+) -> Result<DaemonExit, String>
+where
+    F: FnOnce() -> Result<Arc<ReplManager>, String>,
+{
+    if let Some(addr) = http_listen {
+        if !addr.ip().is_loopback() {
+            return Err(format!(
+                "Refusing non-loopback HTTP listen address '{addr}': bind 127.0.0.1 / [::1] until scoped capability tokens ship."
+            ));
+        }
+    }
     let guard = DaemonSocketGuard::bind(socket_path).await?;
     let manager = make_manager()?;
     let notifier = Arc::new(crate::systemd::Notifier::from_env());
-    run_with_relaunch_notifier(guard, manager, notifier, launch_replacement).await
+    run_with_relaunch_notifier(guard, manager, notifier, http_listen, launch_replacement).await
 }
 
 pub async fn run_daemon_with_guard(
@@ -334,20 +359,27 @@ pub(crate) async fn run_with_relaunch<F: std::future::Future<Output = Result<(),
     relaunch: impl FnMut(PathBuf, std::process::Command) -> F,
 ) -> Result<DaemonExit, String> {
     let notifier = Arc::new(crate::systemd::Notifier::disabled());
-    run_with_relaunch_notifier(guard, manager, notifier, relaunch).await
+    run_with_relaunch_notifier(guard, manager, notifier, None, relaunch).await
 }
 
 async fn run_with_relaunch_notifier<F: std::future::Future<Output = Result<(), String>>>(
     mut guard: DaemonSocketGuard,
     mut manager: Arc<ReplManager>,
     notifier: Arc<crate::systemd::Notifier>,
+    http_listen: Option<SocketAddr>,
     mut relaunch: impl FnMut(PathBuf, std::process::Command) -> F,
 ) -> Result<DaemonExit, String> {
     let socket = guard.socket_path.clone();
     loop {
         let shutdown = CancellationToken::new();
-        let restart =
-            serve_epoch(&guard, &manager, Arc::clone(&notifier), shutdown.clone()).await?;
+        let restart = serve_epoch(
+            &guard,
+            &manager,
+            Arc::clone(&notifier),
+            http_listen,
+            shutdown.clone(),
+        )
+        .await?;
         if restart {
             notifier.notify_stopping("Draining complete; restarting");
         } else {
@@ -466,6 +498,7 @@ async fn serve_epoch(
     guard: &DaemonSocketGuard,
     manager: &Arc<ReplManager>,
     notifier: Arc<crate::systemd::Notifier>,
+    http_listen: Option<SocketAddr>,
     shutdown: CancellationToken,
 ) -> Result<bool, String> {
     use tokio::signal::unix::{signal, SignalKind};
@@ -522,6 +555,32 @@ async fn serve_epoch(
             }
         });
     }
+    let tcp_listener = if let Some(addr) = http_listen {
+        if !addr.ip().is_loopback() {
+            return Err(format!(
+                "Refusing non-loopback HTTP listen address '{addr}'"
+            ));
+        }
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("Failed to bind HTTP/WS listener on {addr}: {e}"))?;
+        if let Ok(local) = listener.local_addr() {
+            eprintln!("[cantd] Protocol v2 HTTP/WS listening on http://{local}");
+        }
+        Some(listener)
+    } else {
+        None
+    };
+    let event_log = Arc::new(EventLog::new());
+    let collector = event_log.spawn_collector(manager, shutdown.clone());
+    let idempotency = Arc::new(IdempotencyStore::new());
+    let server_state = Arc::new(ServerState::new(
+        Arc::clone(manager),
+        Arc::clone(&notifier),
+        Arc::clone(&event_log),
+        idempotency,
+        shutdown.clone(),
+    ));
     let watchdog = notifier.watchdog_interval().map(|interval| {
         spawn_systemd_watchdog(
             guard.socket_path.clone(),
@@ -543,11 +602,9 @@ async fn serve_epoch(
             accept_res = guard.listener().accept() => {
                 match accept_res {
                     Ok((stream, _)) => {
-                        let mgr = Arc::clone(manager);
-                        let shutdown = shutdown.clone();
-                        let client_notifier = Arc::clone(&notifier);
+                        let st = Arc::clone(&server_state);
                         tokio::spawn(async move {
-                            handle_client_with_notifier(stream, mgr, client_notifier, shutdown).await;
+                            crate::transport::server::serve_connection(stream, st).await;
                         });
                     }
                     Err(e) => {
@@ -555,10 +612,26 @@ async fn serve_epoch(
                     }
                 }
             }
+            tcp_res = async { tcp_listener.as_ref().unwrap().accept().await }, if tcp_listener.is_some() => {
+                match tcp_res {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nodelay(true);
+                        let st = Arc::clone(&server_state);
+                        tokio::spawn(async move {
+                            crate::transport::server::serve_connection(stream, st).await;
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("[cantd] TCP accept error: {e}");
+                    }
+                }
+            }
         }
     };
-    // Stop watchdog before reporting STOPPING=1 or unlinking the socket.
+    // Stop watchdog & event collector before reporting STOPPING=1 or unlinking the socket.
     shutdown.cancel();
+    collector.abort();
+    let _ = collector.await;
     if let Some(watchdog) = watchdog {
         watchdog.abort();
         let _ = watchdog.await;
@@ -597,714 +670,703 @@ pub(crate) async fn handle_client(
     manager: Arc<ReplManager>,
     shutdown: CancellationToken,
 ) {
-    handle_client_with_notifier(
-        stream,
+    let event_log = Arc::new(EventLog::new());
+    let collector = event_log.spawn_collector(&manager, shutdown.clone());
+    let state = Arc::new(ServerState::new(
         manager,
         Arc::new(crate::systemd::Notifier::disabled()),
+        event_log,
+        Arc::new(IdempotencyStore::new()),
         shutdown,
-    )
-    .await;
+    ));
+    crate::transport::server::serve_connection(stream, state).await;
+    collector.abort();
+    let _ = collector.await;
 }
 
-async fn handle_client_with_notifier(
-    stream: UnixStream,
-    manager: Arc<ReplManager>,
-    notifier: Arc<crate::systemd::Notifier>,
-    shutdown: CancellationToken,
-) {
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
+pub(crate) struct DispatchOutcome<'a> {
+    pub response: DaemonResponse,
+    pub ack: Option<TaskTrackerToken>,
+    pub pooled_start: bool,
+    pub repl_response: Option<Arc<OnceLock<crate::sessions::DrainTicket>>>,
+    pub reply_socket: Option<crate::sessions::reply_routes::Socket<'a>>,
+}
 
-    loop {
-        line.clear();
-        let read = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return,
-            read = reader.read_line(&mut line) => read,
-        };
-        let n = match read {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        if n > DEFAULT_MAX_PROTOCOL_BYTES {
-            let _ = write_response(
-                &mut write_half,
-                &mut DaemonResponse::Error {
-                    message: "Request frame exceeds byte limit.".into(),
-                },
-            )
-            .await;
-            break;
+pub(crate) enum ReplySocketCleanup {
+    StopSession {
+        manager: Arc<ReplManager>,
+        session_id: String,
+    },
+    ReleaseSlot {
+        manager: Arc<ReplManager>,
+        slot_id: cant_protocol::pool::SlotId,
+        lease_id: cant_protocol::pool::LeaseId,
+    },
+}
+
+impl ReplySocketCleanup {
+    pub(crate) fn from_response(
+        resp: &DaemonResponse,
+        pooled_start: bool,
+        manager: &Arc<ReplManager>,
+    ) -> Option<Self> {
+        match resp {
+            DaemonResponse::SessionStarted { session } if pooled_start => Some(Self::StopSession {
+                manager: Arc::clone(manager),
+                session_id: session.id.clone(),
+            }),
+            DaemonResponse::WorkspacePool {
+                reply: cant_protocol::pool::PoolReply::Granted { grant },
+            } => Some(Self::ReleaseSlot {
+                manager: Arc::clone(manager),
+                slot_id: grant.slot_id.clone(),
+                lease_id: grant.lease_id.clone(),
+            }),
+            _ => None,
         }
-        let req: DaemonRequest = match serde_json::from_str(line.trim_end()) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = write_response(
-                    &mut write_half,
-                    &mut DaemonResponse::Error {
-                        message: format!("Invalid request: {e}"),
-                    },
-                )
-                .await;
-                continue;
-            }
-        };
+    }
+}
 
-        // Long-lived streaming modes take over the connection.
-        match req {
-            DaemonRequest::Subscribe {
-                session_id,
-                include_channels,
-                include_channel_updates,
-                include_workspace_pool,
-                include_output,
-            } => {
-                run_subscription(
-                    SubscriptionFilter {
-                        session_id,
-                        include_channels,
-                        include_channel_updates,
-                        include_workspace_pool,
-                        include_output,
-                    },
-                    reader,
-                    write_half,
-                    manager,
-                    shutdown,
-                )
-                .await;
-                return;
-            }
-            DaemonRequest::AttachAdapter { .. } | DaemonRequest::AttachManagedV1 { .. } => {
-                if run_adapter_connection(
-                    req,
-                    line.as_bytes(),
-                    reader,
-                    &mut write_half,
-                    &manager,
-                    &shutdown,
-                )
-                .await
-                .is_err()
-                {
-                    // Detach before reporting a protocol fault, even if the peer stopped reading.
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        write_response(
-                            &mut write_half,
-                            &mut DaemonResponse::Error {
-                                message: "Adapter attachment or message rejected.".into(),
-                            },
-                        ),
-                    )
+pub(crate) async fn rollback_undelivered_response(cleanup: ReplySocketCleanup) {
+    match cleanup {
+        ReplySocketCleanup::StopSession {
+            manager,
+            session_id,
+        } => {
+            let _ = manager.sessions().stop_session(&session_id);
+        }
+        ReplySocketCleanup::ReleaseSlot {
+            manager,
+            slot_id,
+            lease_id,
+        } => {
+            if let Ok(pool) = manager.sessions().pool().manager() {
+                let _ = pool
+                    .release(slot_id, lease_id, crate::pool::WriterStatus::Quiescent)
                     .await;
-                }
-                return;
             }
-            _ => {}
         }
+    }
+}
 
-        // Borrow the variant-specific field before moving the common fields in the shared arm.
-        let keep_key = match &req {
-            DaemonRequest::ChannelResetKeeping { keep_key, .. } => Some(keep_key.clone()),
-            _ => None,
-        };
-        let compute_data = match req {
-            DaemonRequest::RoomComputeData { ref data, .. } => Some(data.as_str()),
-            _ => None,
-        };
-        let expectation = match req {
-            DaemonRequest::RoomEnvCompareAndSet { expected_rev, .. } => {
-                expected_rev.map_or(CasExpectation::Absent, CasExpectation::Rev)
-            }
-            _ => CasExpectation::Any,
-        };
-        let target = match req {
-            DaemonRequest::ReplAttached {
-                ref workspace_id, ..
-            } => ReplTarget::Attached(workspace_id),
-            DaemonRequest::ReplRoomV1 { ref route, .. } => ReplTarget::Room(route),
-            DaemonRequest::ReplManagedV1 { ref launch, .. } => ReplTarget::Managed(launch),
-            _ => ReplTarget::Plain,
-        };
-        let pooled_start = matches!(&req, DaemonRequest::SessionStartPooled { .. });
-        let _response_guard = matches!(
-            &req,
-            DaemonRequest::RequestDaemonRestart { .. }
-                | DaemonRequest::SessionReplUpgradeApply { .. }
-                | DaemonRequest::SetGuestLanguage { restart: true, .. }
-        )
-        .then(|| manager.sessions().response_guard());
-        // Keep an idle restart's ticket through reply delivery, not just evaluation.
-        let repl_response;
-        let mut ack = None;
-        let mut reply_socket = None;
-        let mut resp = match req {
-            DaemonRequest::Ping => DaemonResponse::Pong {
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                pid: std::process::id(),
-                languages: vec![manager.language().identity().id.into()],
-                drivers: manager.jobs().drivers.ids(),
-                supervised: notifier.is_supervised(),
-            },
-            DaemonRequest::CheckManagedLaunchV1 {
-                driver,
-                session_id,
-                cwd,
-                launch,
-            } => {
-                if matches!(driver.as_str(), "agy" | "codex")
-                    && manager
-                        .sessions()
-                        .managed_launch_language(&session_id, &cwd, &driver, &launch)
-                        .is_ok_and(|language| language.integration().managed == Managed::MixedOnly)
-                {
-                    DaemonResponse::Ok
-                } else {
-                    DaemonResponse::Error {
-                        message: "Stale managed REPL launch".into(),
-                    }
-                }
-            }
-            DaemonRequest::CheckAgyLaunchV1 {
-                session_id,
-                cwd,
-                launch,
-            } => {
-                match manager
+pub(crate) async fn dispatch_rpc<'a>(
+    req: DaemonRequest,
+    line: &str,
+    manager: &'a Arc<ReplManager>,
+    notifier: &crate::systemd::Notifier,
+    shutdown: &CancellationToken,
+) -> Option<DispatchOutcome<'a>> {
+    // Borrow the variant-specific field before moving the common fields in the shared arm.
+    let keep_key = match &req {
+        DaemonRequest::ChannelResetKeeping { keep_key, .. } => Some(keep_key.clone()),
+        _ => None,
+    };
+    let compute_data = match req {
+        DaemonRequest::RoomComputeData { ref data, .. } => Some(data.as_str()),
+        _ => None,
+    };
+    let expectation = match req {
+        DaemonRequest::RoomEnvCompareAndSet { expected_rev, .. } => {
+            expected_rev.map_or(CasExpectation::Absent, CasExpectation::Rev)
+        }
+        _ => CasExpectation::Any,
+    };
+    let target = match req {
+        DaemonRequest::ReplAttached {
+            ref workspace_id, ..
+        } => ReplTarget::Attached(workspace_id),
+        DaemonRequest::ReplRoomV1 { ref route, .. } => ReplTarget::Room(route),
+        DaemonRequest::ReplManagedV1 { ref launch, .. } => ReplTarget::Managed(launch),
+        _ => ReplTarget::Plain,
+    };
+    let pooled_start = matches!(&req, DaemonRequest::SessionStartPooled { .. });
+    // Keep restart/upgrade/drain acknowledgements alive until the response flushes.
+    let mut repl_response = None;
+    let mut ack = matches!(
+        &req,
+        DaemonRequest::RequestDaemonRestart { .. }
+            | DaemonRequest::SessionReplUpgradeApply { .. }
+            | DaemonRequest::SetGuestLanguage { restart: true, .. }
+    )
+    .then(|| manager.sessions().response_guard());
+    let mut reply_socket = None;
+    let resp = match req {
+        DaemonRequest::Ping => DaemonResponse::Pong {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            languages: vec![manager.language().identity().id.into()],
+            drivers: manager.jobs().drivers.ids(),
+            supervised: notifier.is_supervised(),
+        },
+        DaemonRequest::CheckManagedLaunchV1 {
+            driver,
+            session_id,
+            cwd,
+            launch,
+        } => {
+            if matches!(driver.as_str(), "agy" | "codex")
+                && manager
                     .sessions()
-                    .check_agy_launch(&session_id, &cwd, &launch)
-                {
-                    Ok(()) => DaemonResponse::Ok,
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::Status => {
-                let workspaces = manager.list_workspaces().await;
-                let auto_rotate_percent = manager.sessions().global_auto_rotate_percent();
-                let st = Arc::clone(manager.store());
-                match tokio::task::spawn_blocking(move || st.restart_totals(None)).await {
-                    Ok(Ok(repl_restarts)) => DaemonResponse::Status {
-                        status: cant_protocol::daemon::DaemonStatusSnapshot {
-                            version: env!("CARGO_PKG_VERSION").to_string(),
-                            pid: std::process::id(),
-                            workspaces,
-                            repl_restarts,
-                            auto_rotate_percent,
-                        },
-                    },
-                    Ok(Err(message)) => DaemonResponse::Error { message },
-                    Err(e) => DaemonResponse::Error {
-                        message: format!("status task failed: {e}"),
-                    },
-                }
-            }
-            DaemonRequest::Repl { key, request }
-            | DaemonRequest::ReplRoomV1 { key, request, .. }
-            | DaemonRequest::ReplManagedV1 { key, request, .. }
-            | DaemonRequest::ReplAttached { key, request, .. } => 'repl: {
-                if !valid_repl_selector(&line, target) {
-                    break 'repl DaemonResponse::Error {
-                        message: "Conflicting REPL selectors.".into(),
-                    };
-                }
-
-                repl_response = Arc::new(std::sync::OnceLock::new());
-                let is_eval = matches!(request, cant_protocol::daemon::ReplRequest::Eval { .. });
-                let run = manager.run_target(key, request, target, |admission, call| {
-                    let (tool_name, summary, code, lang) =
-                        describe_repl_request(call.request, call.language);
-                    manager.sessions().begin_managed_repl(
-                        admission,
-                        format!("repl-{}", uuid::Uuid::new_v4().simple()),
-                        tool_name,
-                        summary,
-                        code,
-                        lang,
-                    )
-                });
-                let result = tokio::select! {
-                    _ = shutdown.cancelled() => return,
-                    result = crate::sessions::REPL_RESPONSE.scope(repl_response.clone(), run) => result,
-                };
-                match result {
-                    Ok((reply, receipt)) => {
-                        if let Some(receipt) = receipt {
-                            let output =
-                                truncate_repl_event_output(&reply.text, ACTIVITY_OUTPUT_BYTES);
-                            let display = activity_display(receipt.pin_language, is_eval, &reply);
-                            // A stale receipt loses the managed completion and preview,
-                            // not the original caller's response.
-                            manager
-                                .sessions()
-                                .complete_managed_repl(receipt, is_eval, &reply, output, display);
-                        }
-                        DaemonResponse::Repl(reply)
-                    }
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::ListWorkspaces => DaemonResponse::Workspaces {
-                workspaces: manager.list_workspaces().await,
-            },
-            DaemonRequest::ToolInfo {
-                language,
-                disabled_namespaces,
-                session_id,
-            } => match manager
-                .tool_info(&language, &disabled_namespaces, session_id.as_deref())
-                .await
+                    .managed_launch_language(&session_id, &cwd, &driver, &launch)
+                    .is_ok_and(|language| language.integration().managed == Managed::MixedOnly)
             {
-                Ok((description, input_schema)) => DaemonResponse::ToolInfo {
-                    name: "repl".into(),
-                    description,
-                    input_schema,
-                },
+                DaemonResponse::Ok
+            } else {
+                DaemonResponse::Error {
+                    message: "Stale managed REPL launch".into(),
+                }
+            }
+        }
+        DaemonRequest::CheckAgyLaunchV1 {
+            session_id,
+            cwd,
+            launch,
+        } => {
+            match manager
+                .sessions()
+                .check_agy_launch(&session_id, &cwd, &launch)
+            {
+                Ok(()) => DaemonResponse::Ok,
                 Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::Status => {
+            let workspaces = manager.list_workspaces().await;
+            let auto_rotate_percent = manager.sessions().global_auto_rotate_percent();
+            let st = Arc::clone(manager.store());
+            match tokio::task::spawn_blocking(move || st.restart_totals(None)).await {
+                Ok(Ok(repl_restarts)) => DaemonResponse::Status {
+                    status: cant_protocol::daemon::DaemonStatusSnapshot {
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        pid: std::process::id(),
+                        workspaces,
+                        repl_restarts,
+                        auto_rotate_percent,
+                    },
+                },
+                Ok(Err(message)) => DaemonResponse::Error { message },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("status task failed: {e}"),
+                },
+            }
+        }
+        DaemonRequest::Repl { key, request }
+        | DaemonRequest::ReplRoomV1 { key, request, .. }
+        | DaemonRequest::ReplManagedV1 { key, request, .. }
+        | DaemonRequest::ReplAttached { key, request, .. } => 'repl: {
+            if !valid_repl_selector(line, target) {
+                break 'repl DaemonResponse::Error {
+                    message: "Conflicting REPL selectors.".into(),
+                };
+            }
+
+            let slot = Arc::new(std::sync::OnceLock::new());
+            repl_response = Some(Arc::clone(&slot));
+            let is_eval = matches!(request, cant_protocol::daemon::ReplRequest::Eval { .. });
+            let run = manager.run_target(key, request, target, |admission, call| {
+                let (tool_name, summary, code, lang) =
+                    describe_repl_request(call.request, call.language);
+                manager.sessions().begin_managed_repl(
+                    admission,
+                    format!("repl-{}", uuid::Uuid::new_v4().simple()),
+                    tool_name,
+                    summary,
+                    code,
+                    lang,
+                )
+            });
+            let result = tokio::select! {
+                _ = shutdown.cancelled() => return None,
+                result = crate::sessions::REPL_RESPONSE.scope(slot, run) => result,
+            };
+            match result {
+                Ok((reply, receipt)) => {
+                    if let Some(receipt) = receipt {
+                        let output = truncate_repl_event_output(&reply.text, ACTIVITY_OUTPUT_BYTES);
+                        let display = activity_display(receipt.pin_language, is_eval, &reply);
+                        // A stale receipt loses the managed completion and preview,
+                        // not the original caller's response.
+                        manager
+                            .sessions()
+                            .complete_managed_repl(receipt, is_eval, &reply, output, display);
+                    }
+                    DaemonResponse::Repl(reply)
+                }
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::ListWorkspaces => DaemonResponse::Workspaces {
+            workspaces: manager.list_workspaces().await,
+        },
+        DaemonRequest::ToolInfo {
+            language,
+            disabled_namespaces,
+            session_id,
+        } => match manager
+            .tool_info(&language, &disabled_namespaces, session_id.as_deref())
+            .await
+        {
+            Ok((description, input_schema)) => DaemonResponse::ToolInfo {
+                name: "repl".into(),
+                description,
+                input_schema,
             },
-            DaemonRequest::ListJobs { session_id } => DaemonResponse::Jobs {
-                jobs: manager.jobs().list_all_jobs(
-                    session_id
-                        .as_deref()
-                        .map(|s| manager.sessions().job_owner(s))
-                        .as_deref(),
-                ),
-            },
-            DaemonRequest::JobTail {
-                id,
-                max_bytes,
-                session_id,
-            } => match manager.jobs().read_tail(
-                &id,
-                max_bytes,
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ListJobs { session_id } => DaemonResponse::Jobs {
+            jobs: manager.jobs().list_all_jobs(
                 session_id
                     .as_deref()
                     .map(|s| manager.sessions().job_owner(s))
                     .as_deref(),
-            ) {
-                Ok(tail) => DaemonResponse::JobTail {
-                    id,
-                    kind: tail.summary.kind.clone(),
-                    status: tail.summary.status.clone(),
-                    output: tail.output,
-                    summary: Some(tail.summary),
-                },
-                Err(err) => DaemonResponse::Error {
-                    message: err.to_string(),
-                },
+            ),
+        },
+        DaemonRequest::JobTail {
+            id,
+            max_bytes,
+            session_id,
+        } => match manager.jobs().read_tail(
+            &id,
+            max_bytes,
+            session_id
+                .as_deref()
+                .map(|s| manager.sessions().job_owner(s))
+                .as_deref(),
+        ) {
+            Ok(tail) => DaemonResponse::JobTail {
+                id,
+                kind: tail.summary.kind.clone(),
+                status: tail.summary.status.clone(),
+                output: tail.output,
+                summary: Some(tail.summary),
             },
-            DaemonRequest::StartScriptJob {
-                session_id,
-                cwd,
-                script,
-                args,
-                env,
-                notify,
-            } => match NotifyMode::parse(Some(&notify)) {
-                Ok(mode) => {
-                    let cwd_path = PathBuf::from(&cwd);
-                    manager.comms().touch_peer(
-                        &session_id,
-                        &cwd_path,
-                        crate::comms::infer_harness(&session_id),
-                    );
-                    match crate::jobs::background::start_script_job(
-                        manager.sessions(),
-                        manager.jobs(),
-                        session_id,
-                        cwd_path,
-                        script,
-                        args,
-                        env,
-                        mode,
-                    )
-                    .await
-                    {
-                        Ok((job, pid)) => DaemonResponse::ScriptJobStarted { job, pid },
-                        Err(err) => DaemonResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
-                }
-                Err(message) => DaemonResponse::Error { message },
+            Err(err) => DaemonResponse::Error {
+                message: err.to_string(),
             },
-            DaemonRequest::CancelJob { id, session_id } => {
-                match manager.jobs().cancel_any_job(
-                    &id,
-                    session_id
-                        .as_deref()
-                        .map(|s| manager.sessions().job_owner(s))
-                        .as_deref(),
-                ) {
-                    Ok(()) => DaemonResponse::Ok,
+        },
+        DaemonRequest::StartScriptJob {
+            session_id,
+            cwd,
+            script,
+            args,
+            env,
+            notify,
+        } => match NotifyMode::parse(Some(&notify)) {
+            Ok(mode) => {
+                let cwd_path = PathBuf::from(&cwd);
+                manager.comms().touch_peer(
+                    &session_id,
+                    &cwd_path,
+                    crate::comms::infer_harness(&session_id),
+                );
+                match crate::jobs::background::start_script_job(
+                    manager.sessions(),
+                    manager.jobs(),
+                    session_id,
+                    cwd_path,
+                    script,
+                    args,
+                    env,
+                    mode,
+                )
+                .await
+                {
+                    Ok((job, pid)) => DaemonResponse::ScriptJobStarted { job, pid },
                     Err(err) => DaemonResponse::Error {
                         message: err.to_string(),
                     },
                 }
             }
-            DaemonRequest::DismissNotice { session_id, job_id } => {
-                manager
-                    .jobs()
-                    .dismiss_notice(&manager.sessions().job_owner(&session_id), &job_id);
-                DaemonResponse::Ok
-            }
-            DaemonRequest::DrainNotices {
-                session_id,
-                include_passive,
-                cwd,
-                harness,
-            } => {
-                let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
-                let kind = harness.unwrap_or_else(|| crate::comms::infer_harness(&session_id));
-                manager.comms().touch_peer(&session_id, cwd_path, kind);
-                DaemonResponse::Notices {
-                    notices: manager
-                        .jobs()
-                        .drain_notices(&manager.sessions().job_owner(&session_id), include_passive),
-                    channel_messages: manager.comms().drain_notices(&session_id),
-                }
-            }
-            DaemonRequest::ListPeers { include_stale } => DaemonResponse::Peers {
-                peers: manager.comms().list_peers(None, None, include_stale),
-            },
-            DaemonRequest::ListChannels {
-                session_id,
-                include_closed,
-            } => DaemonResponse::Channels {
-                channels: manager
-                    .comms()
-                    .list_channels(session_id.as_deref(), include_closed),
-            },
-            // Trusted local control socket only. Never expose as a REPL capability.
-            DaemonRequest::Conversation {
-                session_id,
-                handle,
-                request,
-            } => match manager.comms().history_page(&session_id, &handle, request) {
-                Ok(response) => DaemonResponse::Conversation { response },
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::ChannelRead {
-                channel,
-                session_id,
-                limit,
-            } => match manager
-                .comms()
-                .peek_channel(session_id.as_deref(), &channel, limit)
-            {
-                Ok((summary, messages)) => DaemonResponse::ChannelMessages {
-                    channel: summary,
-                    messages,
-                },
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::ChannelForget {
-                channel_id,
-                member_id,
-            } => match manager
-                .comms()
-                .forget_channel_member(&channel_id, &member_id)
-            {
-                Ok(()) => DaemonResponse::Ok,
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::ChannelSend {
-                target,
-                body,
-                session_id,
-                handle,
-                cwd,
-                reply_capabilities,
-            } => {
-                let sid = session_id.unwrap_or_else(|| "cli".into());
-                let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
-                let sent = manager.sessions().publish(|recipients| {
-                    let send = || {
-                        manager.comms().send_to_target_with(
-                            &sid,
-                            cwd_path,
-                            handle.as_deref(),
-                            &target,
-                            body,
-                            recipients,
-                        )
-                    };
-                    if !reply_capabilities.is_empty() {
-                        manager
-                            .sessions()
-                            .reply_routes
-                            .send(reply_capabilities, send)
-                            .map(|(result, socket)| {
-                                reply_socket = Some(socket);
-                                result
-                            })
-                    } else {
-                        send()
-                    }
-                });
-                match sent {
-                    Ok(res) => DaemonResponse::ChannelSent {
-                        channel_id: res.channel_id,
-                        message: res.message,
-                        deliveries: res.deliveries,
-                    },
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::ChannelOpenPrivate {
-                session_id,
-                handle,
-                cwd,
-                name,
-                prompts,
-                group,
-                workspaces,
-                ephemeral,
-            } => match manager.comms().create_private_room(
-                &session_id,
-                &handle,
-                Path::new(&cwd),
-                crate::comms::PrivateRoomOpts {
-                    name,
-                    prompts,
-                    group,
-                    workspaces,
-                    topic: None,
-                    ephemeral,
-                },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::CancelJob { id, session_id } => {
+            match manager.jobs().cancel_any_job(
+                &id,
+                session_id
+                    .as_deref()
+                    .map(|s| manager.sessions().job_owner(s))
+                    .as_deref(),
             ) {
-                Ok(channel) => DaemonResponse::ChannelOpened {
-                    channel,
-                    message: None,
-                    deliveries: Vec::new(),
+                Ok(()) => DaemonResponse::Ok,
+                Err(err) => DaemonResponse::Error {
+                    message: err.to_string(),
                 },
-                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::DismissNotice { session_id, job_id } => {
+            manager
+                .jobs()
+                .dismiss_notice(&manager.sessions().job_owner(&session_id), &job_id);
+            DaemonResponse::Ok
+        }
+        DaemonRequest::DrainNotices {
+            session_id,
+            include_passive,
+            cwd,
+            harness,
+        } => {
+            let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
+            let kind = harness.unwrap_or_else(|| crate::comms::infer_harness(&session_id));
+            manager.comms().touch_peer(&session_id, cwd_path, kind);
+            DaemonResponse::Notices {
+                notices: manager
+                    .jobs()
+                    .drain_notices(&manager.sessions().job_owner(&session_id), include_passive),
+                channel_messages: manager.comms().drain_notices(&session_id),
+            }
+        }
+        DaemonRequest::ListPeers { include_stale } => DaemonResponse::Peers {
+            peers: manager.comms().list_peers(None, None, include_stale),
+        },
+        DaemonRequest::ListChannels {
+            session_id,
+            include_closed,
+        } => DaemonResponse::Channels {
+            channels: manager
+                .comms()
+                .list_channels(session_id.as_deref(), include_closed),
+        },
+        // Trusted local control socket only. Never expose as a REPL capability.
+        DaemonRequest::Conversation {
+            session_id,
+            handle,
+            request,
+        } => match manager.comms().history_page(&session_id, &handle, request) {
+            Ok(response) => DaemonResponse::Conversation { response },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ChannelRead {
+            channel,
+            session_id,
+            limit,
+        } => match manager
+            .comms()
+            .peek_channel(session_id.as_deref(), &channel, limit)
+        {
+            Ok((summary, messages)) => DaemonResponse::ChannelMessages {
+                channel: summary,
+                messages,
             },
-            DaemonRequest::ChannelOpen {
-                group,
-                name,
-                topic,
-                workspaces,
-                prompts,
-                message,
-                session_id,
-                handle,
-                cwd,
-                ephemeral,
-            } => {
-                let sid = session_id.unwrap_or_else(|| "cli".into());
-                let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
-                let posting = message.is_some();
-                let open = |recipients: crate::sessions::Recipients<'_>| {
-                    manager.comms().open_channel_with_mode(
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ChannelForget {
+            channel_id,
+            member_id,
+        } => match manager
+            .comms()
+            .forget_channel_member(&channel_id, &member_id)
+        {
+            Ok(()) => DaemonResponse::Ok,
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ChannelSend {
+            target,
+            body,
+            session_id,
+            handle,
+            cwd,
+            reply_capabilities,
+        } => {
+            let sid = session_id.unwrap_or_else(|| "cli".into());
+            let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
+            let sent = manager.sessions().publish(|recipients| {
+                let send = || {
+                    manager.comms().send_to_target_with(
                         &sid,
                         cwd_path,
-                        crate::comms::OpenChannelOpts {
-                            to: None,
-                            group,
-                            name,
-                            members: Vec::new(),
-                            topic,
-                            workspaces,
-                            prompts,
-                            message,
-                            ephemeral,
-                        },
-                        crate::comms::OpenMode::Join,
                         handle.as_deref(),
+                        &target,
+                        body,
                         recipients,
                     )
                 };
-                match if posting {
-                    manager.sessions().publish(open)
+                if !reply_capabilities.is_empty() {
+                    manager
+                        .sessions()
+                        .reply_routes
+                        .send(reply_capabilities, send)
+                        .map(|(result, socket)| {
+                            reply_socket = Some(socket);
+                            result
+                        })
                 } else {
-                    open(Default::default())
-                } {
-                    Ok(res) => DaemonResponse::ChannelOpened {
-                        channel: res.channel,
-                        message: res.message,
-                        deliveries: res.deliveries,
-                    },
-                    Err(message) => DaemonResponse::Error { message },
+                    send()
                 }
-            }
-            DaemonRequest::ChannelSetPrompts {
-                channel,
-                prompts,
-                session_id,
-            } => match manager
-                .comms()
-                .set_channel_prompts(session_id.as_deref(), &channel, prompts)
-            {
-                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::ChannelAddWorkspace {
-                channel,
-                path,
-                label,
-                session_id,
-            } => match manager
-                .comms()
-                .add_workspace(session_id.as_deref(), &channel, &path, label)
-            {
-                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::ChannelRemoveWorkspace {
-                channel,
-                path,
-                session_id,
-            } => match manager
-                .comms()
-                .remove_workspace(session_id.as_deref(), &channel, &path)
-            {
-                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::ChannelSetWorkspaces {
-                channel_id,
-                session_id,
-                workspaces,
-                expected_workspaces_rev,
-            } => match manager.comms().set_workspaces(
-                session_id.as_deref(),
-                &channel_id,
-                workspaces,
-                expected_workspaces_rev,
-            ) {
-                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
-                Err(message) => DaemonResponse::Error { message },
-            },
-            // Trusted local control socket only. Never expose as a REPL/MCP capability.
-            DaemonRequest::SessionReplUpgradePreview {
-                channel_id,
-                session_id,
-            } => {
-                let plan = manager.upgrade_preview(&channel_id, &session_id).await;
-                DaemonResponse::SessionReplUpgradePlan {
-                    channel_id,
-                    session_id,
-                    plan,
-                }
-            }
-            DaemonRequest::SessionReplUpgradeApply {
-                channel_id,
-                session_id,
-                action,
-                revision,
-            } => {
-                match manager
-                    .upgrade_apply(&channel_id, &session_id, action, &revision)
-                    .await
-                {
-                    Ok(summary) => DaemonResponse::SessionReplUpgraded {
-                        channel_id,
-                        session_id,
-                        action,
-                        summary,
-                    },
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::ChannelBouncePreview { channel_id } => {
-                match manager.sessions().bounce_preview(&channel_id) {
-                    Ok((revision, agents)) => DaemonResponse::ChannelBouncePlan {
-                        channel_id,
-                        revision,
-                        agents,
-                    },
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::ChannelBounce {
-                channel_id,
-                revision,
-                documents,
-            } => match crate::sessions::skills::WorkbenchSkills::try_from(documents) {
-                Ok(skills) => match manager
-                    .sessions()
-                    .bounce(&channel_id, &revision, skills)
-                    .await
-                {
-                    Ok(agents) => DaemonResponse::ChannelBounced { channel_id, agents },
-                    Err(message) => DaemonResponse::Error { message },
+            });
+            match sent {
+                Ok(res) => DaemonResponse::ChannelSent {
+                    channel_id: res.channel_id,
+                    message: res.message,
+                    deliveries: res.deliveries,
                 },
                 Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::ChannelSetWorkbenchSkills {
-                channel_id,
-                documents,
-            } => match crate::sessions::skills::WorkbenchSkills::try_from(documents)
-                .and_then(|skills| manager.comms().set_workbench_skills(&channel_id, skills))
-            {
-                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::ChannelUpdate {
-                channel,
-                group,
-                session_id,
+            }
+        }
+        DaemonRequest::ChannelOpenPrivate {
+            session_id,
+            handle,
+            cwd,
+            name,
+            prompts,
+            group,
+            workspaces,
+            ephemeral,
+        } => match manager.comms().create_private_room(
+            &session_id,
+            &handle,
+            Path::new(&cwd),
+            crate::comms::PrivateRoomOpts {
                 name,
-                topic,
-                visibility,
-                pinned,
-                hub,
+                prompts,
+                group,
+                workspaces,
+                topic: None,
                 ephemeral,
-            } => match manager
-                .sessions()
-                .update_channel(
-                    session_id,
-                    crate::comms::ChannelUpdate {
-                        channel,
+            },
+        ) {
+            Ok(channel) => DaemonResponse::ChannelOpened {
+                channel,
+                message: None,
+                deliveries: Vec::new(),
+            },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ChannelOpen {
+            group,
+            name,
+            topic,
+            workspaces,
+            prompts,
+            message,
+            session_id,
+            handle,
+            cwd,
+            ephemeral,
+        } => {
+            let sid = session_id.unwrap_or_else(|| "cli".into());
+            let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
+            let posting = message.is_some();
+            let open = |recipients: crate::sessions::Recipients<'_>| {
+                manager.comms().open_channel_with_mode(
+                    &sid,
+                    cwd_path,
+                    crate::comms::OpenChannelOpts {
+                        to: None,
                         group,
                         name,
+                        members: Vec::new(),
                         topic,
-                        visibility,
-                        pinned,
-                        hub,
+                        workspaces,
+                        prompts,
+                        message,
                         ephemeral,
                     },
+                    crate::comms::OpenMode::Join,
+                    handle.as_deref(),
+                    recipients,
                 )
+            };
+            match if posting {
+                manager.sessions().publish(open)
+            } else {
+                open(Default::default())
+            } {
+                Ok(res) => DaemonResponse::ChannelOpened {
+                    channel: res.channel,
+                    message: res.message,
+                    deliveries: res.deliveries,
+                },
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::ChannelSetPrompts {
+            channel,
+            prompts,
+            session_id,
+        } => match manager
+            .comms()
+            .set_channel_prompts(session_id.as_deref(), &channel, prompts)
+        {
+            Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ChannelAddWorkspace {
+            channel,
+            path,
+            label,
+            session_id,
+        } => match manager
+            .comms()
+            .add_workspace(session_id.as_deref(), &channel, &path, label)
+        {
+            Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ChannelRemoveWorkspace {
+            channel,
+            path,
+            session_id,
+        } => match manager
+            .comms()
+            .remove_workspace(session_id.as_deref(), &channel, &path)
+        {
+            Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ChannelSetWorkspaces {
+            channel_id,
+            session_id,
+            workspaces,
+            expected_workspaces_rev,
+        } => match manager.comms().set_workspaces(
+            session_id.as_deref(),
+            &channel_id,
+            workspaces,
+            expected_workspaces_rev,
+        ) {
+            Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        // Trusted local control socket only. Never expose as a REPL/MCP capability.
+        DaemonRequest::SessionReplUpgradePreview {
+            channel_id,
+            session_id,
+        } => {
+            let plan = manager.upgrade_preview(&channel_id, &session_id).await;
+            DaemonResponse::SessionReplUpgradePlan {
+                channel_id,
+                session_id,
+                plan,
+            }
+        }
+        DaemonRequest::SessionReplUpgradeApply {
+            channel_id,
+            session_id,
+            action,
+            revision,
+        } => {
+            match manager
+                .upgrade_apply(&channel_id, &session_id, action, &revision)
                 .await
             {
-                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+                Ok(summary) => DaemonResponse::SessionReplUpgraded {
+                    channel_id,
+                    session_id,
+                    action,
+                    summary,
+                },
                 Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::ChannelClose {
-                channel,
-                summary,
-                session_id,
-            } => match manager
-                .comms()
-                .close_channel_opt(session_id.as_deref(), &channel, summary)
+            }
+        }
+        DaemonRequest::ChannelBouncePreview { channel_id } => {
+            match manager.sessions().bounce_preview(&channel_id) {
+                Ok((revision, agents)) => DaemonResponse::ChannelBouncePlan {
+                    channel_id,
+                    revision,
+                    agents,
+                },
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::ChannelBounce {
+            channel_id,
+            revision,
+            documents,
+        } => match crate::sessions::skills::WorkbenchSkills::try_from(documents) {
+            Ok(skills) => match manager
+                .sessions()
+                .bounce(&channel_id, &revision, skills)
+                .await
             {
-                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+                Ok(agents) => DaemonResponse::ChannelBounced { channel_id, agents },
                 Err(message) => DaemonResponse::Error { message },
             },
-            DaemonRequest::Skills {
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ChannelSetWorkbenchSkills {
+            channel_id,
+            documents,
+        } => match crate::sessions::skills::WorkbenchSkills::try_from(documents)
+            .and_then(|skills| manager.comms().set_workbench_skills(&channel_id, skills))
+        {
+            Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ChannelUpdate {
+            channel,
+            group,
+            session_id,
+            name,
+            topic,
+            visibility,
+            pinned,
+            hub,
+            ephemeral,
+        } => match manager
+            .sessions()
+            .update_channel(
                 session_id,
-                request,
-            } => match manager.sessions().manage_skills(&session_id, request) {
-                Ok(crate::sessions::skills::SkillManageReply::Ok) => DaemonResponse::Ok,
-                Ok(crate::sessions::skills::SkillManageReply::Catalog(entries)) => {
-                    DaemonResponse::SkillCatalog { entries }
+                crate::comms::ChannelUpdate {
+                    channel,
+                    group,
+                    name,
+                    topic,
+                    visibility,
+                    pinned,
+                    hub,
+                    ephemeral,
+                },
+            )
+            .await
+        {
+            Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ChannelClose {
+            channel,
+            summary,
+            session_id,
+        } => match manager
+            .comms()
+            .close_channel_opt(session_id.as_deref(), &channel, summary)
+        {
+            Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::Skills {
+            session_id,
+            request,
+        } => match manager.sessions().manage_skills(&session_id, request) {
+            Ok(crate::sessions::skills::SkillManageReply::Ok) => DaemonResponse::Ok,
+            Ok(crate::sessions::skills::SkillManageReply::Catalog(entries)) => {
+                DaemonResponse::SkillCatalog { entries }
+            }
+            Ok(crate::sessions::skills::SkillManageReply::Document(doc)) => {
+                DaemonResponse::SkillDocument {
+                    name: doc.name,
+                    origin: doc.origin,
+                    digest: doc.digest,
+                    path: doc.path,
+                    markdown: doc.markdown,
+                    editable: doc.editable,
                 }
-                Ok(crate::sessions::skills::SkillManageReply::Document(doc)) => {
-                    DaemonResponse::SkillDocument {
-                        name: doc.name,
-                        origin: doc.origin,
-                        digest: doc.digest,
-                        path: doc.path,
-                        markdown: doc.markdown,
-                        editable: doc.editable,
-                    }
-                }
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::SessionStart {
+            }
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::SessionStart {
+            driver,
+            cwd,
+            model,
+            channel,
+            handle,
+            parent_session_id,
+            system_prompt,
+            role,
+            workbench_skills,
+        } => match manager
+            .sessions()
+            .start_session(crate::sessions::StartSessionOpts {
+                workbench_skills,
                 driver,
                 cwd,
                 model,
@@ -1313,10 +1375,27 @@ async fn handle_client_with_notifier(
                 parent_session_id,
                 system_prompt,
                 role,
-                workbench_skills,
-            } => match manager
-                .sessions()
-                .start_session(crate::sessions::StartSessionOpts {
+            })
+            .await
+        {
+            Ok(session) => DaemonResponse::SessionStarted { session },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::SessionStartPooled {
+            workspace,
+            driver,
+            cwd,
+            model,
+            channel,
+            handle,
+            parent_session_id,
+            system_prompt,
+            role,
+            workbench_skills,
+        } => match manager
+            .sessions()
+            .start_pooled(
+                crate::sessions::StartSessionOpts {
                     workbench_skills,
                     driver,
                     cwd,
@@ -1326,984 +1405,517 @@ async fn handle_client_with_notifier(
                     parent_session_id,
                     system_prompt,
                     role,
-                })
-                .await
-            {
-                Ok(session) => DaemonResponse::SessionStarted { session },
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::SessionStartPooled {
+                },
                 workspace,
-                driver,
-                cwd,
-                model,
-                channel,
-                handle,
-                parent_session_id,
-                system_prompt,
-                role,
-                workbench_skills,
-            } => match manager
-                .sessions()
-                .start_pooled(
-                    crate::sessions::StartSessionOpts {
-                        workbench_skills,
-                        driver,
-                        cwd,
-                        model,
-                        channel,
-                        handle,
-                        parent_session_id,
-                        system_prompt,
-                        role,
-                    },
-                    workspace,
-                    crate::comms::SessionAdmission::LocalAdmin,
-                )
+                crate::comms::SessionAdmission::LocalAdmin,
+            )
+            .await
+        {
+            Ok(session) => DaemonResponse::SessionStarted { session },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::WorkspacePool { request } => {
+            use crate::capabilities::workspaces::{dispatch, Caller};
+            use cant_protocol::pool::PoolReply;
+            let sessions = manager.sessions();
+            let reply = dispatch(sessions, manager.comms(), Caller::Admin, request)
                 .await
-            {
-                Ok(session) => DaemonResponse::SessionStarted { session },
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::WorkspacePool { request } => {
-                use crate::capabilities::workspaces::{dispatch, Caller};
-                use cant_protocol::pool::PoolReply;
-                let sessions = manager.sessions();
-                let reply = dispatch(sessions, manager.comms(), Caller::Admin, request)
-                    .await
-                    .unwrap_or_else(|failure| PoolReply::Failed {
-                        code: failure.code,
-                        message: failure.message(),
-                    });
-                DaemonResponse::WorkspacePool { reply }
-            }
-            DaemonRequest::SessionPrompt { session_id, prompt } => {
-                match manager.sessions().prompt(&session_id, prompt).await {
-                    Ok(()) => DaemonResponse::Ok,
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::SessionPermissionRespond {
-                session_id,
-                request_id,
-                option_id,
-            } => match manager
-                .sessions()
-                .respond_permission(&session_id, &request_id, option_id)
-            {
+                .unwrap_or_else(|failure| PoolReply::Failed {
+                    code: failure.code,
+                    message: failure.message(),
+                });
+            DaemonResponse::WorkspacePool { reply }
+        }
+        DaemonRequest::SessionPrompt { session_id, prompt } => {
+            match manager.sessions().prompt(&session_id, prompt).await {
                 Ok(()) => DaemonResponse::Ok,
                 Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::SessionCancel { session_id } => {
-                match manager.sessions().cancel_turn(&session_id) {
-                    Ok(()) => DaemonResponse::Ok,
-                    Err(message) => DaemonResponse::Error { message },
-                }
             }
-            DaemonRequest::SessionRename { session_id, handle } => {
-                match manager.sessions().rename_session(&session_id, &handle) {
-                    Ok(session) => DaemonResponse::SessionRenamed { session },
-                    Err(message) => DaemonResponse::Error { message },
-                }
+        }
+        DaemonRequest::SessionPermissionRespond {
+            session_id,
+            request_id,
+            option_id,
+        } => match manager
+            .sessions()
+            .respond_permission(&session_id, &request_id, option_id)
+        {
+            Ok(()) => DaemonResponse::Ok,
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::SessionCancel { session_id } => {
+            match manager.sessions().cancel_turn(&session_id) {
+                Ok(()) => DaemonResponse::Ok,
+                Err(message) => DaemonResponse::Error { message },
             }
-            DaemonRequest::SessionSetModel {
-                session_id,
-                driver,
-                model,
-                force,
-            } => {
-                match manager
-                    .sessions()
-                    .set_runtime_with_options(&session_id, driver.as_deref(), &model, force)
-                    .await
-                {
-                    Ok((session, mode)) => DaemonResponse::SessionModelSet { session, mode },
-                    Err(message) => DaemonResponse::Error { message },
-                }
+        }
+        DaemonRequest::SessionRename { session_id, handle } => {
+            match manager.sessions().rename_session(&session_id, &handle) {
+                Ok(session) => DaemonResponse::SessionRenamed { session },
+                Err(message) => DaemonResponse::Error { message },
             }
-            DaemonRequest::SessionReset { session_id } => {
-                let sessions = Arc::clone(manager.sessions());
-                match tokio::task::spawn_blocking(move || sessions.reset_session(&session_id)).await
-                {
-                    Ok(Ok(session)) => DaemonResponse::SessionReset { session },
-                    Ok(Err(message)) => DaemonResponse::Error { message },
-                    Err(e) => DaemonResponse::Error {
-                        message: format!("Session reset interrupted: {e}"),
-                    },
-                }
-            }
-            DaemonRequest::ModelsList { refresh } => {
-                let models = manager.sessions().list_models(refresh).await;
-                DaemonResponse::ModelsList { models }
-            }
-            DaemonRequest::SessionStop { session_id } => {
-                match manager.sessions().stop_session_settled(&session_id).await {
-                    Ok(()) => DaemonResponse::Ok,
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::SessionRemove { session_id } => {
-                match manager.sessions().remove_session(&session_id) {
-                    Ok(()) => DaemonResponse::Ok,
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::SessionResume {
-                session_id,
-                retry_interrupted,
-            } => match manager
+        }
+        DaemonRequest::SessionSetModel {
+            session_id,
+            driver,
+            model,
+            force,
+        } => {
+            match manager
                 .sessions()
-                .wake_session(&session_id, retry_interrupted)
+                .set_runtime_with_options(&session_id, driver.as_deref(), &model, force)
                 .await
             {
-                Ok(session) => DaemonResponse::SessionStarted { session },
+                Ok((session, mode)) => DaemonResponse::SessionModelSet { session, mode },
                 Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::ListSessions => {
-                let (sessions, pending_permissions) = manager.sessions().list_sessions();
-                DaemonResponse::Sessions {
-                    sessions,
-                    pending_permissions,
-                }
             }
-            DaemonRequest::SessionHistory { session_id } => {
-                match manager.sessions().session_history(&session_id) {
-                    Ok((session, turns)) => DaemonResponse::SessionHistoryResp { session, turns },
-                    Err(message) => DaemonResponse::Error { message },
-                }
+        }
+        DaemonRequest::SessionReset { session_id } => {
+            let sessions = Arc::clone(manager.sessions());
+            match tokio::task::spawn_blocking(move || sessions.reset_session(&session_id)).await {
+                Ok(Ok(session)) => DaemonResponse::SessionReset { session },
+                Ok(Err(message)) => DaemonResponse::Error { message },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("Session reset interrupted: {e}"),
+                },
             }
-            DaemonRequest::SessionActivities { session_id, limit } => {
-                match manager
-                    .sessions()
-                    .session_activities(&session_id, limit.unwrap_or(100))
-                {
-                    Ok(activities) => DaemonResponse::SessionActivities {
-                        session_id,
-                        activities,
-                    },
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::ListPreludes => match manager.sessions().preludes.snapshot() {
-                Ok(preludes) => DaemonResponse::Preludes { preludes },
+        }
+        DaemonRequest::ModelsList { refresh } => {
+            let models = manager.sessions().list_models(refresh).await;
+            DaemonResponse::ModelsList { models }
+        }
+        DaemonRequest::SessionStop { session_id } => {
+            match manager.sessions().stop_session_settled(&session_id).await {
+                Ok(()) => DaemonResponse::Ok,
                 Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::MountPrelude {
-                name,
+            }
+        }
+        DaemonRequest::SessionRemove { session_id } => {
+            match manager.sessions().remove_session(&session_id) {
+                Ok(()) => DaemonResponse::Ok,
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::SessionResume {
+            session_id,
+            retry_interrupted,
+        } => match manager
+            .sessions()
+            .wake_session(&session_id, retry_interrupted)
+            .await
+        {
+            Ok(session) => DaemonResponse::SessionStarted { session },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ListSessions => {
+            let (sessions, pending_permissions) = manager.sessions().list_sessions();
+            DaemonResponse::Sessions {
+                sessions,
+                pending_permissions,
+            }
+        }
+        DaemonRequest::SessionHistory { session_id } => {
+            match manager.sessions().session_history(&session_id) {
+                Ok((session, turns)) => DaemonResponse::SessionHistoryResp { session, turns },
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::SessionActivities { session_id, limit } => {
+            match manager
+                .sessions()
+                .session_activities(&session_id, limit.unwrap_or(100))
+            {
+                Ok(activities) => DaemonResponse::SessionActivities {
+                    session_id,
+                    activities,
+                },
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::ListPreludes => match manager.sessions().preludes.snapshot() {
+            Ok(preludes) => DaemonResponse::Preludes { preludes },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::MountPrelude {
+            name,
+            language,
+            preview_kinds,
+            source,
+            exports,
+        } => {
+            let prelude = cant_protocol::runner::MountedPrelude {
+                name: name.clone(),
                 language,
                 preview_kinds,
                 source,
                 exports,
-            } => {
-                let prelude = cant_protocol::runner::MountedPrelude {
-                    name: name.clone(),
-                    language,
-                    preview_kinds,
-                    source,
-                    exports,
-                    sha256: String::new(),
-                };
-                match manager
-                    .sessions()
-                    .mount_prelude(manager.language(), manager.catalog(), prelude)
-                    .await
-                {
-                    Ok((sha256, updated)) => DaemonResponse::PreludeMounted {
-                        name,
-                        sha256,
-                        updated,
-                    },
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::UnmountPrelude { name } => {
-                match manager.sessions().unmount_prelude(name).await {
-                    Ok(()) => DaemonResponse::Ok,
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::SessionPreviews {
-                session_id,
-                channel_id,
-            } => match manager
+                sha256: String::new(),
+            };
+            match manager
                 .sessions()
-                .session_previews(&session_id, &channel_id)
+                .mount_prelude(manager.language(), manager.catalog(), prelude)
+                .await
             {
-                Ok(entries) => DaemonResponse::SessionPreviews {
-                    channel_id,
-                    entries,
+                Ok((sha256, updated)) => DaemonResponse::PreludeMounted {
+                    name,
+                    sha256,
+                    updated,
                 },
                 Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::UnmountPrelude { name } => {
+            match manager.sessions().unmount_prelude(name).await {
+                Ok(()) => DaemonResponse::Ok,
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::SessionPreviews {
+            session_id,
+            channel_id,
+        } => match manager
+            .sessions()
+            .session_previews(&session_id, &channel_id)
+        {
+            Ok(entries) => DaemonResponse::SessionPreviews {
+                channel_id,
+                entries,
             },
-            DaemonRequest::RoomCompute {
-                session_id,
-                channel_id,
-                key,
-                revision,
-                state,
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::RoomCompute {
+            session_id,
+            channel_id,
+            key,
+            revision,
+            state,
+        }
+        | DaemonRequest::RoomComputeData {
+            session_id,
+            channel_id,
+            key,
+            revision,
+            state,
+            ..
+        } => {
+            let pin = RoomBindingRevision { key, revision };
+            // Kea keeps its write half open until cancellation. EOF or shutdown
+            // drops the runner and slot; nonempty lookahead stays buffered for
+            // the next request and disables only the EOF arm of this select.
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return None,
+                result = manager.sessions().room_compute(
+                    manager.language(), &session_id, &channel_id, &pin, compute_data, state,
+                ) => result,
+            };
+            let RoomBindingRevision { key, revision } = pin;
+            match result {
+                Ok((value, Some(data))) => DaemonResponse::RoomComputeData {
+                    channel_id,
+                    key,
+                    revision,
+                    value,
+                    data,
+                },
+                Ok((value, None)) => DaemonResponse::RoomCompute {
+                    channel_id,
+                    key,
+                    revision,
+                    value,
+                },
+                Err(message) => DaemonResponse::Error { message },
             }
-            | DaemonRequest::RoomComputeData {
-                session_id,
-                channel_id,
-                key,
-                revision,
-                state,
-                ..
-            } => {
-                let pin = RoomBindingRevision { key, revision };
-                // Kea keeps its write half open until cancellation. EOF or shutdown
-                // drops the runner and slot; nonempty lookahead stays buffered for
-                // the next request and disables only the EOF arm of this select.
-                let result = tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => return,
-                    Ok([]) | Err(_) = reader.fill_buf() => return,
-                    result = manager.sessions().room_compute(
-                        manager.language(), &session_id, &channel_id, &pin, compute_data, state,
-                    ) => result,
-                };
-                let RoomBindingRevision { key, revision } = pin;
-                match result {
-                    Ok((value, Some(data))) => DaemonResponse::RoomComputeData {
-                        channel_id,
-                        key,
-                        revision,
-                        value,
-                        data,
-                    },
-                    Ok((value, None)) => DaemonResponse::RoomCompute {
-                        channel_id,
-                        key,
-                        revision,
-                        value,
-                    },
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::RoomDocument {
-                session_id,
-                channel_id,
+        }
+        DaemonRequest::RoomDocument {
+            session_id,
+            channel_id,
+            request,
+        } => match manager
+            .sessions()
+            .room_document(
+                DocumentCaller::LocalKea(session_id),
+                channel_id.clone(),
                 request,
-            } => match manager
-                .sessions()
-                .room_document(
-                    DocumentCaller::LocalKea(session_id),
-                    channel_id.clone(),
-                    request,
-                )
-                .await
+            )
+            .await
+        {
+            Ok(reply) => DaemonResponse::RoomDocument { channel_id, reply },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ChannelPin {
+            channel,
+            pinned,
+            session_id,
+        } => match manager
+            .comms()
+            .pin_channel(session_id.as_deref(), &channel, pinned)
+        {
+            Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ChannelDelete {
+            session_id,
+            channel_id,
+            expected_name,
+            archived_at,
+        } => {
+            let sessions = Arc::clone(manager.sessions());
+            match tokio::task::spawn_blocking(move || {
+                sessions.delete_channel(&session_id, &channel_id, &expected_name, archived_at)?;
+                Ok::<_, String>(channel_id)
+            })
+            .await
             {
-                Ok(reply) => DaemonResponse::RoomDocument { channel_id, reply },
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::ChannelPin {
-                channel,
-                pinned,
-                session_id,
-            } => match manager
-                .comms()
-                .pin_channel(session_id.as_deref(), &channel, pinned)
+                Ok(Ok(channel_id)) => DaemonResponse::ChannelDeleted { channel_id },
+                Ok(Err(message)) => DaemonResponse::Error { message },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("Channel deletion interrupted: {e}"),
+                },
+            }
+        }
+        DaemonRequest::ChannelDeleteEphemeral {
+            session_id,
+            channel_id,
+        } => {
+            let sessions = Arc::clone(manager.sessions());
+            match tokio::task::spawn_blocking(move || {
+                sessions.delete_ephemeral_channel(&session_id, &channel_id)?;
+                Ok::<_, String>(channel_id)
+            })
+            .await
             {
-                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::ChannelDelete {
-                session_id,
-                channel_id,
-                expected_name,
-                archived_at,
-            } => {
-                let sessions = Arc::clone(manager.sessions());
-                match tokio::task::spawn_blocking(move || {
-                    sessions.delete_channel(
-                        &session_id,
-                        &channel_id,
-                        &expected_name,
-                        archived_at,
-                    )?;
-                    Ok::<_, String>(channel_id)
-                })
-                .await
-                {
-                    Ok(Ok(channel_id)) => DaemonResponse::ChannelDeleted { channel_id },
-                    Ok(Err(message)) => DaemonResponse::Error { message },
-                    Err(e) => DaemonResponse::Error {
-                        message: format!("Channel deletion interrupted: {e}"),
-                    },
-                }
+                Ok(Ok(channel_id)) => DaemonResponse::ChannelDeleted { channel_id },
+                Ok(Err(message)) => DaemonResponse::Error { message },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("Ephemeral channel deletion interrupted: {e}"),
+                },
             }
-            DaemonRequest::ChannelDeleteEphemeral {
-                session_id,
-                channel_id,
-            } => {
-                let sessions = Arc::clone(manager.sessions());
-                match tokio::task::spawn_blocking(move || {
-                    sessions.delete_ephemeral_channel(&session_id, &channel_id)?;
-                    Ok::<_, String>(channel_id)
-                })
-                .await
-                {
-                    Ok(Ok(channel_id)) => DaemonResponse::ChannelDeleted { channel_id },
-                    Ok(Err(message)) => DaemonResponse::Error { message },
-                    Err(e) => DaemonResponse::Error {
-                        message: format!("Ephemeral channel deletion interrupted: {e}"),
-                    },
-                }
-            }
-            DaemonRequest::ChannelReset {
-                session_id,
-                channel_id,
-            }
-            | DaemonRequest::ChannelResetKeeping {
-                session_id,
-                channel_id,
-                ..
-            } => {
-                let sessions = Arc::clone(manager.sessions());
-                match tokio::task::spawn_blocking(move || {
-                    sessions.reset_channel(&session_id, &channel_id, keep_key.as_deref())
-                })
-                .await
-                {
-                    Ok(Ok((channel, pruned_session_ids, reset_sessions))) => {
-                        DaemonResponse::ChannelReset {
-                            channel,
-                            pruned_session_ids,
-                            reset_sessions,
-                        }
+        }
+        DaemonRequest::ChannelReset {
+            session_id,
+            channel_id,
+        }
+        | DaemonRequest::ChannelResetKeeping {
+            session_id,
+            channel_id,
+            ..
+        } => {
+            let sessions = Arc::clone(manager.sessions());
+            match tokio::task::spawn_blocking(move || {
+                sessions.reset_channel(&session_id, &channel_id, keep_key.as_deref())
+            })
+            .await
+            {
+                Ok(Ok((channel, pruned_session_ids, reset_sessions))) => {
+                    DaemonResponse::ChannelReset {
+                        channel,
+                        pruned_session_ids,
+                        reset_sessions,
                     }
-                    Ok(Err(message)) => DaemonResponse::Error { message },
-                    Err(e) => DaemonResponse::Error {
-                        message: format!("Channel reset interrupted: {e}"),
-                    },
                 }
+                Ok(Err(message)) => DaemonResponse::Error { message },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("Channel reset interrupted: {e}"),
+                },
             }
-            DaemonRequest::ChannelArchive {
-                channel,
-                archived,
-                session_id,
-            } => match manager
-                .comms()
-                .archive_channel(session_id.as_deref(), &channel, archived)
+        }
+        DaemonRequest::ChannelArchive {
+            channel,
+            archived,
+            session_id,
+        } => match manager
+            .comms()
+            .archive_channel(session_id.as_deref(), &channel, archived)
+        {
+            Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::SearchMessages { query, limit } => {
+            let st = Arc::clone(manager.store());
+            let lim = limit.unwrap_or(30);
+            match tokio::task::spawn_blocking(move || st.search_messages(&query, lim)).await {
+                Ok(Ok(hits)) => DaemonResponse::SearchResults { hits },
+                Ok(Err(message)) => DaemonResponse::Error { message },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("search task failed: {e}"),
+                },
+            }
+        }
+        DaemonRequest::StorageStatus => {
+            let st = Arc::clone(manager.store());
+            match tokio::task::spawn_blocking(move || st.storage_stats()).await {
+                Ok(Ok(status)) => DaemonResponse::StorageStatus { status },
+                Ok(Err(message)) => DaemonResponse::Error { message },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("storage status failed: {e}"),
+                },
+            }
+        }
+        DaemonRequest::StorageGc { dry_run } => {
+            let st = Arc::clone(manager.store());
+            let sessions = Arc::clone(manager.sessions());
+            match tokio::task::spawn_blocking(move || {
+                let pruned = sessions.prune_expired_ephemeral_channels_now(dry_run)?;
+                let mut report = st.run_gc_without_ephemeral(dry_run, true)?;
+                report.expired_ephemeral_rooms = pruned.len();
+                Ok::<_, String>(report)
+            })
+            .await
             {
-                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
-                Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::SearchMessages { query, limit } => {
-                let st = Arc::clone(manager.store());
-                let lim = limit.unwrap_or(30);
-                match tokio::task::spawn_blocking(move || st.search_messages(&query, lim)).await {
-                    Ok(Ok(hits)) => DaemonResponse::SearchResults { hits },
-                    Ok(Err(message)) => DaemonResponse::Error { message },
-                    Err(e) => DaemonResponse::Error {
-                        message: format!("search task failed: {e}"),
-                    },
-                }
+                Ok(Ok(report)) => DaemonResponse::StorageGc { report },
+                Ok(Err(message)) => DaemonResponse::Error { message },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("storage gc failed: {e}"),
+                },
             }
-            DaemonRequest::StorageStatus => {
-                let st = Arc::clone(manager.store());
-                match tokio::task::spawn_blocking(move || st.storage_stats()).await {
-                    Ok(Ok(status)) => DaemonResponse::StorageStatus { status },
-                    Ok(Err(message)) => DaemonResponse::Error { message },
-                    Err(e) => DaemonResponse::Error {
-                        message: format!("storage status failed: {e}"),
-                    },
-                }
-            }
-            DaemonRequest::StorageGc { dry_run } => {
-                let st = Arc::clone(manager.store());
-                let sessions = Arc::clone(manager.sessions());
-                match tokio::task::spawn_blocking(move || {
-                    let pruned = sessions.prune_expired_ephemeral_channels_now(dry_run)?;
-                    let mut report = st.run_gc_without_ephemeral(dry_run, true)?;
-                    report.expired_ephemeral_rooms = pruned.len();
-                    Ok::<_, String>(report)
-                })
-                .await
-                {
-                    Ok(Ok(report)) => DaemonResponse::StorageGc { report },
-                    Ok(Err(message)) => DaemonResponse::Error { message },
-                    Err(e) => DaemonResponse::Error {
-                        message: format!("storage gc failed: {e}"),
-                    },
-                }
-            }
-            DaemonRequest::RoomEnvSnapshot {
-                channel,
-                session_id,
-            } => match manager
+        }
+        DaemonRequest::RoomEnvSnapshot {
+            channel,
+            session_id,
+        } => match manager
+            .comms()
+            .room_env_snapshot(session_id.as_deref(), &channel)
+        {
+            Ok(snapshot) => DaemonResponse::RoomEnv { snapshot },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::RoomEnvSet {
+            channel,
+            name,
+            value,
+            doc,
+            shared,
+            session_id,
+        }
+        | DaemonRequest::RoomEnvCompareAndSet {
+            channel,
+            name,
+            value,
+            doc,
+            shared,
+            session_id,
+            ..
+        } => {
+            let opts = crate::comms::env::RoomSetOpts {
+                name,
+                kind: cant_protocol::daemon::RoomBindingKind::Value { value },
+                doc,
+                shared,
+                expectation,
+            };
+            match manager
                 .comms()
-                .room_env_snapshot(session_id.as_deref(), &channel)
+                .room_env_set_snapshot(session_id.as_deref(), &channel, opts)
             {
                 Ok(snapshot) => DaemonResponse::RoomEnv { snapshot },
                 Err(message) => DaemonResponse::Error { message },
-            },
-            DaemonRequest::RoomEnvSet {
-                channel,
-                name,
-                value,
-                doc,
-                shared,
-                session_id,
-            }
-            | DaemonRequest::RoomEnvCompareAndSet {
-                channel,
-                name,
-                value,
-                doc,
-                shared,
-                session_id,
-                ..
-            } => {
-                let opts = crate::comms::env::RoomSetOpts {
-                    name,
-                    kind: cant_protocol::daemon::RoomBindingKind::Value { value },
-                    doc,
-                    shared,
-                    expectation,
-                };
-                match manager
-                    .comms()
-                    .room_env_set_snapshot(session_id.as_deref(), &channel, opts)
-                {
-                    Ok(snapshot) => DaemonResponse::RoomEnv { snapshot },
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::RequestDaemonRestart {
-                session_id,
-                reason,
-                drain_timeout_secs,
-            } => {
-                match manager.sessions().request_restart(
-                    &session_id,
-                    reason.as_deref(),
-                    drain_timeout_secs,
-                ) {
-                    Ok((already_scheduled, active_turns)) => DaemonResponse::RestartScheduled {
-                        already_scheduled,
-                        active_turns,
-                    },
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            // Local administration only; these are not registered agent capabilities.
-            DaemonRequest::BackendSettings { channel_id } => {
-                backend_settings(&manager, channel_id, None).await
-            }
-            DaemonRequest::SetBackend {
-                channel_id,
-                revision,
-                change,
-            } => backend_settings(&manager, channel_id, Some((revision, change))).await,
-            DaemonRequest::SetGuestLanguage {
-                session_id,
-                language,
-                restart,
-                drain_timeout_secs,
-            } => {
-                match set_guest_language(
-                    &manager,
-                    session_id,
-                    language,
-                    restart,
-                    drain_timeout_secs,
-                )
-                .await
-                {
-                    Ok(response) => response,
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::ClientSignal {
-                session_id,
-                target,
-                kind,
-                reason,
-            } => {
-                match manager.sessions().client_signal(
-                    &session_id,
-                    &target,
-                    &kind,
-                    reason.as_deref(),
-                ) {
-                    Ok(()) => DaemonResponse::ClientSignaled { target, kind },
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::Shutdown | DaemonRequest::DrainShutdown { .. } => {
-                let (duration, restart, force) = match req {
-                    DaemonRequest::DrainShutdown {
-                        drain_ms,
-                        restart,
-                        force,
-                    } => {
-                        // Only hand restart off to the daemon exit path when supervised
-                        // (exiting RESTART_EXIT_CODE=75 for systemd). Unsupervised CLI
-                        // `cant restart` spawns the replacement itself with caller flags.
-                        let sup = notifier.is_supervised();
-                        (Some(drain_ms), restart && sup, force && sup)
-                    }
-                    _ => (None, false, false),
-                };
-                match manager
-                    .sessions()
-                    .request_shutdown_with_restart(duration, restart, force)
-                {
-                    Ok((mut response, token)) => {
-                        if let DaemonResponse::Draining {
-                            ref mut supervised, ..
-                        } = response
-                        {
-                            *supervised = notifier.is_supervised();
-                        }
-                        ack = Some(token);
-                        response
-                    }
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
-            DaemonRequest::UpdateCapabilities { .. }
-            | DaemonRequest::UpdateManagedCapabilitiesV1 { .. }
-            | DaemonRequest::AdapterResult { .. }
-            | DaemonRequest::AdapterWorkerProgress { .. } => DaemonResponse::Error {
-                message: "Adapter messages require an active AttachAdapter connection.".into(),
-            },
-            DaemonRequest::Subscribe { .. }
-            | DaemonRequest::AttachAdapter { .. }
-            | DaemonRequest::AttachManagedV1 { .. } => unreachable!(),
-        };
-
-        if let Some(token) = ack {
-            let sent = tokio::time::timeout(
-                Duration::from_millis(250),
-                write_response(&mut write_half, &mut resp),
-            )
-            .await;
-            drop(token);
-            if matches!(sent, Ok(Ok(()))) && matches!(resp, DaemonResponse::Draining { .. }) {
-                continue;
-            }
-            return;
-        }
-        let result = write_response(&mut write_half, &mut resp).await;
-        if result.is_err() {
-            match &resp {
-                DaemonResponse::SessionStarted { session } if pooled_start => {
-                    let _ = manager.sessions().stop_session(&session.id);
-                }
-                DaemonResponse::WorkspacePool {
-                    reply: cant_protocol::pool::PoolReply::Granted { grant },
-                } => {
-                    if let Ok(pool) = manager.sessions().pool().manager() {
-                        let _ = pool
-                            .release(
-                                grant.slot_id.clone(),
-                                grant.lease_id.clone(),
-                                crate::pool::WriterStatus::Quiescent,
-                            )
-                            .await;
-                    }
-                }
-                _ => (),
             }
         }
-        if let Some(socket) = reply_socket {
-            if result.is_ok() {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => (),
-                    _ = tokio::time::sleep(Duration::from_secs(300)) => (),
-                    _ = serve_reply_socket(socket, reader, write_half) => (),
-                }
-            }
-            return;
-        }
-        if result.is_err() {
-            break;
-        }
-    }
-}
-
-async fn serve_reply_socket(
-    mut socket: crate::sessions::reply_routes::Socket<'_>,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut writer: tokio::net::unix::OwnedWriteHalf,
-) {
-    // The first caller claims this socket. Its turn also cancels idle reads
-    // between calls, so a completed turn doesn't hold a client slot open.
-    let mut turn = CancellationToken::new();
-    loop {
-        let mut call = tokio::select! {
-            biased;
-            _ = turn.cancelled() => return,
-            _ = reader.fill_buf() => return, // EOF or unsolicited input
-            call = &mut socket.call => match call { Ok(call) => call, Err(_) => return },
-        };
-        turn = call.cancel;
-        let result = tokio::select! {
-            biased;
-            _ = turn.cancelled() => return,
-            _ = call.reply.closed() => return,
-            _ = tokio::time::sleep(Duration::from_secs(20)) => return,
-            result = reply_call(call.caller, call.tool, call.args, &mut reader, &mut writer) => result,
-        };
-        let Some(result) = result else { return };
-        if !socket.complete(call.reply, result) {
-            return;
-        }
-    }
-}
-
-async fn reply_call(
-    caller: String,
-    tool: String,
-    args: serde_json::Value,
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
-) -> Option<crate::sessions::reply_routes::Reply> {
-    use tokio::io::AsyncReadExt;
-    let call_id = uuid::Uuid::new_v4().to_string();
-    let mut request = DaemonResponse::InvokeCapability {
-        caller_session_id: Some(caller),
-        call_id: call_id.clone(),
-        tool_name: tool,
-        args,
-    };
-    write_response(writer, &mut request).await.ok()?;
-    let mut line = String::new();
-    reader.take(8192).read_line(&mut line).await.ok()?;
-    if !line.ends_with('\n') {
-        return None;
-    }
-    let DaemonRequest::AdapterResult {
-        call_id: id,
-        ok,
-        value,
-        error,
-    } = serde_json::from_str(&line).ok()?
-    else {
-        return None;
-    };
-    if id != call_id {
-        return None;
-    }
-    Some(if ok {
-        Ok(value.unwrap_or_default())
-    } else {
-        Err(error.unwrap_or_else(|| "Client request failed".into()))
-    })
-}
-
-struct SubscriptionFilter {
-    session_id: Option<String>,
-    include_channels: bool,
-    include_channel_updates: bool,
-    include_workspace_pool: bool,
-    include_output: bool,
-}
-
-impl SubscriptionFilter {
-    #[cfg(test)]
-    fn all(session_id: Option<String>) -> Self {
-        Self {
+        DaemonRequest::RequestDaemonRestart {
             session_id,
-            include_channels: true,
-            include_channel_updates: false,
-            include_workspace_pool: false,
-            include_output: true,
+            reason,
+            drain_timeout_secs,
+        } => {
+            match manager.sessions().request_restart(
+                &session_id,
+                reason.as_deref(),
+                drain_timeout_secs,
+            ) {
+                Ok((already_scheduled, active_turns)) => DaemonResponse::RestartScheduled {
+                    already_scheduled,
+                    active_turns,
+                },
+                Err(message) => DaemonResponse::Error { message },
+            }
         }
-    }
-}
-
-async fn run_subscription(
-    filter: SubscriptionFilter,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
-    manager: Arc<ReplManager>,
-    shutdown: CancellationToken,
-) {
-    let SubscriptionFilter {
-        session_id: session_filter,
-        include_channels,
-        include_channel_updates,
-        include_workspace_pool,
-        include_output,
-    } = filter;
-    // Subscribe before acknowledging so events emitted right after Ok cannot be missed.
-    let mut pool_rx = if include_workspace_pool && session_filter.is_none() {
-        manager.sessions().pool().subscribe().ok()
-    } else {
-        None
+        // Local administration only; these are not registered agent capabilities.
+        DaemonRequest::BackendSettings { channel_id } => {
+            backend_settings(manager, channel_id, None).await
+        }
+        DaemonRequest::SetBackend {
+            channel_id,
+            revision,
+            change,
+        } => backend_settings(manager, channel_id, Some((revision, change))).await,
+        DaemonRequest::SetGuestLanguage {
+            session_id,
+            language,
+            restart,
+            drain_timeout_secs,
+        } => {
+            match set_guest_language(manager, session_id, language, restart, drain_timeout_secs)
+                .await
+            {
+                Ok(response) => response,
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::ClientSignal {
+            session_id,
+            target,
+            kind,
+            reason,
+        } => {
+            match manager
+                .sessions()
+                .client_signal(&session_id, &target, &kind, reason.as_deref())
+            {
+                Ok(()) => DaemonResponse::ClientSignaled { target, kind },
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::Shutdown | DaemonRequest::DrainShutdown { .. } => {
+            let (duration, restart, force) = match req {
+                DaemonRequest::DrainShutdown {
+                    drain_ms,
+                    restart,
+                    force,
+                } => {
+                    // Only hand restart off to the daemon exit path when supervised
+                    // (exiting RESTART_EXIT_CODE=75 for systemd). Unsupervised CLI
+                    // `cant restart` spawns the replacement itself with caller flags.
+                    let sup = notifier.is_supervised();
+                    (Some(drain_ms), restart && sup, force && sup)
+                }
+                _ => (None, false, false),
+            };
+            match manager
+                .sessions()
+                .request_shutdown_with_restart(duration, restart, force)
+            {
+                Ok((mut response, token)) => {
+                    if let DaemonResponse::Draining {
+                        ref mut supervised, ..
+                    } = response
+                    {
+                        *supervised = notifier.is_supervised();
+                    }
+                    ack = Some(token);
+                    response
+                }
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        DaemonRequest::UpdateCapabilities { .. }
+        | DaemonRequest::UpdateManagedCapabilitiesV1 { .. }
+        | DaemonRequest::AttachAdapter { .. }
+        | DaemonRequest::AttachManagedV1 { .. } => DaemonResponse::Error {
+            message: "Adapter messages require a /v2/ws WebSocket connection.".into(),
+        },
     };
-    // Revalidate the thread alias on each job event: a subscription can
-    // outlive the managed driver's native handle.
-    let job_filter = || {
-        session_filter
-            .as_deref()
-            .map(|sid| manager.sessions().job_owner(sid))
-    };
-    let mut rx = manager.jobs().subscribe_split();
-    let mut sessions_rx = manager.sessions().subscribe_events();
-    let mut comms_rx = include_channels.then(|| manager.comms().subscribe_events());
-    // Only the unscoped local workbench can receive deleted IDs: there is no
-    // longer a channel against which to check scoped viewers' membership.
-    let mut deletions = (include_channel_updates && session_filter.is_none())
-        .then(|| manager.comms().subscribe_deletions());
-    let mut channel_updates_rx =
-        include_channel_updates.then(|| manager.comms().subscribe_channel_updates());
-    let mut env_updates_rx =
-        include_channel_updates.then(|| manager.comms().subscribe_env_updates());
-    let _push_guard = if include_channels {
-        session_filter
-            .as_deref()
-            .map(|sid| manager.comms().acquire_push(sid, None))
-    } else {
-        None
-    };
-    if write_response(&mut write_half, &mut DaemonResponse::Ok)
-        .await
-        .is_err()
-    {
-        return;
-    }
-    if let Some(rx) = &mut pool_rx {
-        let snapshot = (**rx.borrow_and_update()).clone();
-        if write_response(
-            &mut write_half,
-            &mut DaemonResponse::Event(cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated {
-                snapshot,
-            }),
-        )
-        .await
-        .is_err()
-        {
-            return;
-        }
-    }
-    if include_channels {
-        if let Some(ref sid) = session_filter {
-            for notice in manager.comms().drain_notices(sid) {
-                let ev = cant_protocol::daemon::DaemonEvent::ChannelMessage { notice };
-                if write_response(&mut write_half, &mut DaemonResponse::Event(ev))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        }
-    }
-    let mut dummy = String::new();
-    loop {
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => break,
-            read_res = reader.read_line(&mut dummy) => {
-                if matches!(read_res, Ok(0) | Err(_)) {
-                    break;
-                }
-                dummy.clear();
-            }
-            changed = async { pool_rx.as_mut().unwrap().changed().await }, if pool_rx.is_some() => {
-                if changed.is_err() {
-                    pool_rx = None;
-                    continue;
-                }
-                let snapshot = (**pool_rx.as_mut().unwrap().borrow_and_update()).clone();
-                let event = cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated { snapshot };
-                if write_response(&mut write_half, &mut DaemonResponse::Event(event)).await.is_err() {
-                    break;
-                }
-            }
-            ev = rx.lifecycle.recv() => {
-                match ev {
-                    Ok((sid, event)) => {
-                        if job_filter().as_deref().is_none_or(|f| f == sid)
-                            && write_response(&mut write_half, &mut DaemonResponse::Event(event))
-                                .await
-                                .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let jobs = manager.jobs().list_all_jobs(job_filter().as_deref());
-                        for job in jobs {
-                            let ev = cant_protocol::daemon::DaemonEvent::JobUpdated { job };
-                            if write_response(&mut write_half, &mut DaemonResponse::Event(ev))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            ev = async { comms_rx.as_mut().unwrap().recv().await }, if comms_rx.is_some() => {
-                match ev {
-                    Ok((sid, event)) => {
-                        let authorized = match &event {
-                            DaemonEvent::ChannelMessage { notice } => manager.comms().can_access_channel(Some(&sid), &notice.channel_id),
-                            DaemonEvent::RoomWatchTriggered { channel_id, .. } => manager.comms().can_access_channel(Some(&sid), channel_id),
-                            _ => false,
-                        };
-                        if session_filter.as_deref() == Some(sid.as_str()) && authorized
-                            && write_response(&mut write_half, &mut DaemonResponse::Event(event))
-                                .await
-                                .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if let Some(ref sid) = session_filter {
-                            for notice in manager.comms().drain_notices(sid) {
-                                let ev = cant_protocol::daemon::DaemonEvent::ChannelMessage { notice };
-                                if write_response(&mut write_half, &mut DaemonResponse::Event(ev))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            ev = async { deletions.as_mut().unwrap().recv().await }, if deletions.is_some() => {
-                // Reconnect for a fresh snapshot if a slow client missed a deletion.
-                let Ok(channel_id) = ev else { break };
-                if write_response(&mut write_half, &mut DaemonResponse::ChannelDeleted { channel_id }).await.is_err() {
-                    break;
-                }
-            }
-            ev = async { channel_updates_rx.as_mut().unwrap().recv().await }, if channel_updates_rx.is_some() => {
-                match ev {
-                    Ok(update) => {
-                        if let Some(ev) = manager
-                            .comms()
-                            .project_channel_update(session_filter.as_deref(), update)
-                        {
-                            if write_response(&mut write_half, &mut DaemonResponse::Event(ev))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        for channel in manager
-                            .comms()
-                            .list_channels(session_filter.as_deref(), false)
-                        {
-                            let ev = cant_protocol::daemon::DaemonEvent::ChannelUpdated {
-                                channel,
-                                last_message: None,
-                            };
-                            if write_response(&mut write_half, &mut DaemonResponse::Event(ev))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            ev = async { env_updates_rx.as_mut().unwrap().recv().await }, if env_updates_rx.is_some() => {
-                match ev {
-                    Ok((channel_id, event)) => {
-                        if manager
-                            .comms()
-                            .can_access_channel(session_filter.as_deref(), &channel_id)
-                            && write_response(&mut write_half, &mut DaemonResponse::Event(event))
-                                .await
-                                .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            ev = sessions_rx.recv() => {
-                match ev {
-                    Ok((sid, event)) => {
-                        if session_filter.as_deref().is_none_or(|f| f == sid)
-                            && write_response(&mut write_half, &mut DaemonResponse::Event(event))
-                                .await
-                                .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let (sessions, pending) = manager.sessions().list_sessions();
-                        for session in sessions {
-                            if session_filter.as_deref().is_none_or(|f| f == session.id)
-                                && write_response(
-                                    &mut write_half,
-                                    &mut DaemonResponse::Event(
-                                        cant_protocol::daemon::DaemonEvent::SessionUpdated { session },
-                                    ),
-                                )
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        for request in pending {
-                            if session_filter
-                                .as_deref()
-                                .is_none_or(|f| f == request.session_id)
-                                && write_response(
-                                    &mut write_half,
-                                    &mut DaemonResponse::Event(
-                                        cant_protocol::daemon::DaemonEvent::SessionPermissionRequested {
-                                            request,
-                                        },
-                                    ),
-                                )
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            ev = rx.output.recv(), if include_output => {
-                match ev {
-                    Ok((sid, event)) => {
-                        if job_filter().as_deref().is_none_or(|f| f == sid)
-                            && write_response(&mut write_half, &mut DaemonResponse::Event(event))
-                                .await
-                                .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }
-    }
+    Some(DispatchOutcome {
+        response: resp,
+        ack,
+        pooled_start,
+        repl_response,
+        reply_socket,
+    })
 }
 
 // A launch belongs only on AttachManagedV1. In particular, a legacy attach
 // must not silently discard a launch (even null) as an unknown field.
-fn unstamped_adapter_frame(frame: &[u8]) -> bool {
+pub(crate) fn unstamped_adapter_frame(frame: &[u8]) -> bool {
     #[derive(serde::Deserialize)]
     struct Envelope {
         #[serde(default, deserialize_with = "field_present")]
@@ -2312,7 +1924,7 @@ fn unstamped_adapter_frame(frame: &[u8]) -> bool {
     serde_json::from_slice::<Envelope>(frame).is_ok_and(|fields| !fields.launch)
 }
 
-struct AdapterConnection<'a> {
+pub(crate) struct AdapterConnection<'a> {
     manager: &'a ReplManager,
     session: Arc<crate::adapter::AdapterSession>,
     // None is legacy; zero precedes the first managed update.
@@ -2326,95 +1938,27 @@ impl Drop for AdapterConnection<'_> {
 }
 
 impl<'a> AdapterConnection<'a> {
-    fn attach(
-        manager: &'a ReplManager,
-        request: DaemonRequest,
-        frame: &[u8],
-        outbound: mpsc::Sender<DaemonResponse>,
-    ) -> Option<(Self, DaemonResponse)> {
-        if manager.language().identity().integration().exposure != Exposure::SessionId
-            || !frame.ends_with(b"\n")
-        {
-            return None;
-        }
-        let (session, rejected_capabilities, revision, rotation_policy_v1) = match request {
-            DaemonRequest::AttachAdapter {
-                rotation_policy_v1,
-                private_room_aware,
-                adapter_id,
-                session_id,
-                scope,
-                capabilities,
-                worker_driver,
-            } if unstamped_adapter_frame(frame) => {
-                {
-                    let sessions = manager.sessions();
-                    sessions.check_legacy_adapter(&session_id).ok()?;
-                    if sessions.janet_launches_enabled()
-                        && worker_driver.as_deref().map(str::trim) == Some("pi")
-                    {
-                        return None;
-                    }
-                }
-                let (session, rejected) = manager.adapters().attach(
-                    adapter_id,
-                    session_id,
-                    scope,
-                    private_room_aware,
-                    worker_driver,
-                    capabilities,
-                    outbound,
-                );
-                let accepted = rotation_policy_v1
-                    && rejected.is_empty()
-                    && manager.adapters().claim_rotation_policy(&session);
-                (session, rejected, None, accepted)
-            }
-            DaemonRequest::AttachManagedV1 {
-                adapter_id,
-                session_id,
-                launch,
-                private_room_aware,
-                capabilities,
-                scope: cant_protocol::daemon::AdapterScope::Session,
-                worker_driver: None,
-            } => {
-                let attach = crate::adapter::ManagedAttach {
-                    adapter_id,
-                    session_id,
-                    launch,
-                    private_room_aware,
-                    capabilities,
-                };
-                let session = manager
-                    .adapters()
-                    .attach_managed(manager.sessions(), attach, outbound)
-                    .ok()?;
-                (session, vec![], Some(0), false)
-            }
-            _ => return None,
-        };
-        let ack = DaemonResponse::AdapterAttached {
-            rotation_policy_v1,
-            adapter_id: session.adapter_id.clone(),
-            rejected_capabilities,
-        };
-        Some((
-            Self {
-                manager,
-                session,
-                revision,
-            },
-            ack,
-        ))
+    pub(crate) fn managed_closed(&self) -> Option<CancellationToken> {
+        self.session.managed_closed().cloned()
     }
 
-    fn incoming(&mut self, frame: &[u8]) -> Result<Option<DaemonResponse>, ()> {
-        let request = match serde_json::from_slice::<DaemonRequest>(frame) {
-            Ok(req) if unstamped_adapter_frame(frame) => req,
-            Err(_) if self.revision.is_none() => return Ok(None),
-            _ => return Err(()),
-        };
+    pub(crate) fn resolve_result(
+        &self,
+        call_id: &str,
+        ok: bool,
+        value: Option<serde_json::Value>,
+        error: Option<String>,
+    ) {
+        self.session.resolve_result(call_id, ok, value, error);
+    }
+
+    pub(crate) fn forward_progress(&self, call_id: &str, chunk: String) {
+        if self.revision.is_none() {
+            self.session.forward_progress(call_id, chunk);
+        }
+    }
+
+    pub(crate) fn handle_update(&mut self, request: DaemonRequest) -> Result<DaemonResponse, ()> {
         match (self.revision, request) {
             (
                 Some(last),
@@ -2427,160 +1971,218 @@ impl<'a> AdapterConnection<'a> {
                     .update_managed(self.manager.sessions(), capabilities)
                     .map_err(|_| ())?;
                 self.revision = Some(revision);
-                Ok(Some(DaemonResponse::ManagedCapabilitiesUpdated {
-                    revision,
-                }))
+                Ok(DaemonResponse::ManagedCapabilitiesUpdated { revision })
             }
             (None, DaemonRequest::UpdateCapabilities { capabilities }) => {
                 let rejected = self.session.set_capabilities(capabilities);
-                Ok((!rejected.is_empty()).then(|| {
+                if rejected.is_empty() {
+                    Ok(DaemonResponse::Ok)
+                } else {
                     let summary = rejected
                         .iter()
                         .map(|r| format!("{} ({:?}): {}", r.tool_name, r.api_path, r.reason))
                         .collect::<Vec<_>>()
                         .join("; ");
-                    DaemonResponse::Error {
+                    Ok(DaemonResponse::Error {
                         message: format!(
                             "Rejected {} external capability spec(s): {summary}",
                             rejected.len()
                         ),
-                    }
-                }))
-            }
-            (
-                _,
-                DaemonRequest::AdapterResult {
-                    call_id,
-                    ok,
-                    value,
-                    error,
-                },
-            ) => {
-                self.session.resolve_result(&call_id, ok, value, error);
-                Ok(None)
-            }
-            (None, DaemonRequest::AdapterWorkerProgress { call_id, chunk }) => {
-                self.session.forward_progress(&call_id, chunk);
-                Ok(None)
-            }
-            (_, DaemonRequest::UpdateManagedCapabilitiesV1 { .. }) | (Some(_), _) => Err(()),
-            _ => Ok(None),
-        }
-    }
-}
-
-async fn run_adapter_connection(
-    request: DaemonRequest,
-    frame: &[u8],
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
-    manager: &ReplManager,
-    shutdown: &CancellationToken,
-) -> Result<(), ()> {
-    use tokio::io::AsyncReadExt;
-
-    let (tx, mut outbound) = mpsc::channel(64);
-    let (mut connection, ack) = AdapterConnection::attach(manager, request, frame, tx).ok_or(())?;
-    let closed = connection
-        .session
-        .managed_closed()
-        .cloned()
-        .unwrap_or_else(|| shutdown.clone());
-
-    // ACKs precede the next read or queued invocation. All writes (including
-    // the first ACK) must be interruptible without retrying a partial frame.
-    let mut next = Some(ack);
-    let limit = DEFAULT_MAX_PROTOCOL_BYTES as u64 + 1;
-    let mut reader = reader.take(limit);
-    let mut line = Vec::new();
-    loop {
-        if let Some(mut response) = next.take() {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return Ok(()),
-                _ = closed.cancelled() => return Ok(()),
-                sent = write_response(writer, &mut response) => if sent.is_err() { return Ok(()); },
-            }
-        }
-        // read_until retains partial bytes if outbound wins the race. Keep
-        // the same byte budget and buffer until the whole NDJSON frame arrives.
-        tokio::select! {
-            _ = shutdown.cancelled() => return Ok(()),
-            _ = closed.cancelled() => return Ok(()),
-            read = reader.read_until(b'\n', &mut line) => {
-                if matches!(read, Err(_) | Ok(0)) || line.len() > DEFAULT_MAX_PROTOCOL_BYTES || !line.ends_with(b"\n") {
-                    return Ok(());
+                    })
                 }
-                next = connection.incoming(&line)?;
-                line.clear();
-                reader.set_limit(limit);
             }
-            Some(response) = outbound.recv() => next = Some(response),
+            _ => Err(()),
         }
     }
 }
 
-// Keep the optional annotation from crowding out the original reply. Only
-// re-encode before any socket I/O; never retry a write or replay the request.
-fn response_frame(resp: &mut DaemonResponse) -> Result<String, String> {
-    let error = match encode_frame(resp, DEFAULT_MAX_PROTOCOL_BYTES) {
-        Ok(frame) => return Ok(frame),
-        Err(error) => error,
-    };
-    let stripped = match resp {
-        DaemonResponse::Event(DaemonEvent::SessionActivity { display, .. }) => {
-            display.take().is_some()
-        }
-        DaemonResponse::SessionActivities { activities, .. } => {
-            let mut removed = false;
-            for row in activities {
-                removed |= row.display.take().is_some();
+pub(crate) fn attach_adapter_connection<'a>(
+    manager: &'a ReplManager,
+    request: DaemonRequest,
+    outbound: mpsc::Sender<WsServerFrame>,
+) -> Option<(AdapterConnection<'a>, DaemonResponse)> {
+    if manager.language().identity().integration().exposure != Exposure::SessionId {
+        return None;
+    }
+    let (session, rejected_capabilities, revision, rotation_policy_v1) = match request {
+        DaemonRequest::AttachAdapter {
+            rotation_policy_v1,
+            private_room_aware,
+            adapter_id,
+            session_id,
+            scope,
+            capabilities,
+            worker_driver,
+        } => {
+            {
+                let sessions = manager.sessions();
+                sessions.check_legacy_adapter(&session_id).ok()?;
+                if sessions.janet_launches_enabled()
+                    && worker_driver.as_deref().map(str::trim) == Some("pi")
+                {
+                    return None;
+                }
             }
-            removed
+            let (session, rejected) = manager.adapters().attach(
+                adapter_id,
+                session_id,
+                scope,
+                private_room_aware,
+                worker_driver,
+                capabilities,
+                outbound,
+            );
+            let accepted = rotation_policy_v1
+                && rejected.is_empty()
+                && manager.adapters().claim_rotation_policy(&session);
+            (session, rejected, None, accepted)
         }
-        DaemonResponse::Repl(reply) => reply
-            .raw_value
-            .as_mut()
-            .filter(|raw| raw.get("kind").is_some_and(|kind| kind == "python"))
-            .and_then(serde_json::Value::as_object_mut)
-            .and_then(|raw| raw.remove("display"))
-            .is_some(),
-        _ => false,
+        DaemonRequest::AttachManagedV1 {
+            adapter_id,
+            session_id,
+            launch,
+            private_room_aware,
+            capabilities,
+            scope: cant_protocol::daemon::AdapterScope::Session,
+            worker_driver: None,
+        } => {
+            let attach = crate::adapter::ManagedAttach {
+                adapter_id,
+                session_id,
+                launch,
+                private_room_aware,
+                capabilities,
+            };
+            let session = manager
+                .adapters()
+                .attach_managed(manager.sessions(), attach, outbound)
+                .ok()?;
+            (session, vec![], Some(0), false)
+        }
+        _ => return None,
     };
-    if stripped {
-        encode_frame(resp, DEFAULT_MAX_PROTOCOL_BYTES)
+    let ack = DaemonResponse::AdapterAttached {
+        rotation_policy_v1,
+        adapter_id: session.adapter_id.clone(),
+        rejected_capabilities,
+    };
+    Some((
+        AdapterConnection {
+            manager,
+            session,
+            revision,
+        },
+        ack,
+    ))
+}
+
+fn encode_bounded_json<T: serde::Serialize>(value: &T, max_bytes: usize) -> Result<String, String> {
+    let encoded = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    if encoded.len() > max_bytes {
+        return Err(format!(
+            "Protocol message exceeds byte limit ({} > {max_bytes})",
+            encoded.len()
+        ));
+    }
+    Ok(encoded)
+}
+
+/// Encode a `DaemonResponse` for `POST /v2/rpc` with oversize `display` stripping and error redaction.
+pub(crate) fn encode_daemon_response(resp: &mut DaemonResponse) -> Result<String, String> {
+    let encoded = match encode_bounded_json(resp, DEFAULT_MAX_PROTOCOL_BYTES) {
+        Ok(s) => s,
+        Err(error) => {
+            let stripped = match resp {
+                DaemonResponse::SessionActivities { activities, .. } => {
+                    let mut removed = false;
+                    for row in activities {
+                        removed |= row.display.take().is_some();
+                    }
+                    removed
+                }
+                DaemonResponse::Repl(reply) => reply
+                    .raw_value
+                    .as_mut()
+                    .filter(|raw| raw.get("kind").is_some_and(|kind| kind == "python"))
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|raw| raw.remove("display"))
+                    .is_some(),
+                _ => false,
+            };
+            if stripped {
+                encode_bounded_json(resp, DEFAULT_MAX_PROTOCOL_BYTES)?
+            } else {
+                return Err(error);
+            }
+        }
+    };
+    if matches!(resp, DaemonResponse::Error { .. }) {
+        Ok(crate::pool::runtime::redact(encoded))
     } else {
-        Err(error)
+        Ok(encoded)
     }
 }
 
-async fn write_response(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
-    resp: &mut DaemonResponse,
-) -> Result<(), String> {
-    let frame = response_frame(resp)?;
-    // Keep direct grant replies intact. Activity is redacted before persistence;
-    // cover echoed credentials in other subscription streams (e.g. job output).
-    let frame = if matches!(
-        resp,
-        DaemonResponse::Event(_) | DaemonResponse::Error { .. }
-    ) {
-        crate::pool::runtime::redact(frame)
-    } else {
-        frame
+/// Encode a `WsServerFrame` for `/v2/ws` with oversize `display` stripping and event/error redaction.
+pub(crate) fn encode_ws_frame(frame: &mut WsServerFrame) -> Result<String, String> {
+    let encoded = match encode_bounded_json(frame, DEFAULT_MAX_PROTOCOL_BYTES) {
+        Ok(s) => s,
+        Err(error) => {
+            let stripped = match frame {
+                WsServerFrame::Event {
+                    event: DaemonEvent::SessionActivity { display, .. },
+                    ..
+                } => display.take().is_some(),
+                WsServerFrame::Response {
+                    response: DaemonResponse::SessionActivities { activities, .. },
+                    ..
+                } => {
+                    let mut removed = false;
+                    for row in activities {
+                        removed |= row.display.take().is_some();
+                    }
+                    removed
+                }
+                WsServerFrame::Response {
+                    response: DaemonResponse::Repl(reply),
+                    ..
+                } => reply
+                    .raw_value
+                    .as_mut()
+                    .filter(|raw| raw.get("kind").is_some_and(|kind| kind == "python"))
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|raw| raw.remove("display"))
+                    .is_some(),
+                _ => false,
+            };
+            if stripped {
+                encode_bounded_json(frame, DEFAULT_MAX_PROTOCOL_BYTES)?
+            } else {
+                return Err(error);
+            }
+        }
     };
-    writer
-        .write_all(frame.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    writer.flush().await.map_err(|e| e.to_string())
+    let should_redact = matches!(
+        frame,
+        WsServerFrame::Event { .. }
+            | WsServerFrame::Error { .. }
+            | WsServerFrame::Response {
+                response: DaemonResponse::Error { .. },
+                ..
+            }
+    );
+    if should_redact {
+        Ok(crate::pool::runtime::redact(encoded))
+    } else {
+        Ok(encoded)
+    }
 }
 
 async fn exchange_on_stream(
-    mut stream: UnixStream,
+    stream: UnixStream,
     request: &DaemonRequest,
 ) -> Result<DaemonResponse, String> {
-    exchange(&mut stream, request).await
+    crate::transport::client::http_rpc_on_unix_stream(stream, request, None).await
 }
 
 /// Keep the verified socket for a subsequent operation, never reconnect by path.
@@ -2588,27 +2190,7 @@ pub(crate) async fn exchange(
     stream: &mut UnixStream,
     request: &DaemonRequest,
 ) -> Result<DaemonResponse, String> {
-    use tokio::io::AsyncReadExt;
-    let frame = encode_frame(request, DEFAULT_MAX_PROTOCOL_BYTES)?;
-    stream
-        .write_all(frame.as_bytes())
-        .await
-        .map_err(|e| format!("Failed writing to cant daemon: {e}"))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| format!("Failed flushing to cant daemon: {e}"))?;
-
-    let mut reader = BufReader::new(stream).take(DEFAULT_MAX_PROTOCOL_BYTES as u64 + 1);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| format!("Failed reading from cant daemon: {e}"))?;
-    if !line.ends_with('\n') {
-        return Err("Incomplete or oversized cant daemon reply.".into());
-    }
-    serde_json::from_str(line.trim_end()).map_err(|e| format!("Malformed daemon response: {e}"))
+    crate::transport::client::http_rpc_keepalive_on_unix_stream(stream, request).await
 }
 
 /// Sends a request to an already-running daemon without spawning one (ideal for fast hooks).
@@ -2892,29 +2474,29 @@ pub async fn restart_daemon(path: &Path, mode: StopMode, expected: GuestId) -> R
     Ok(())
 }
 
-/// Live event subscription stream from the local Cant daemon.
+/// Live event subscription stream over Protocol v2 WebSocket (`GET /v2/ws`).
 pub struct DaemonSubscription {
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    _write_half: tokio::net::unix::OwnedWriteHalf,
+    ws: WsClient,
+    pending: std::collections::VecDeque<DaemonEvent>,
 }
 
 impl DaemonSubscription {
     pub async fn next_event(&mut self) -> Result<Option<DaemonEvent>, String> {
-        let mut line = String::new();
-        let n = self
-            .reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("Failed reading daemon event: {e}"))?;
-        if n == 0 {
-            return Ok(None);
+        if let Some(event) = self.pending.pop_front() {
+            return Ok(Some(event));
         }
-        match serde_json::from_str::<DaemonResponse>(line.trim_end())
-            .map_err(|e| format!("Malformed daemon event: {e}"))?
-        {
-            DaemonResponse::Event(ev) => Ok(Some(ev)),
-            DaemonResponse::Error { message } => Err(message),
-            other => Err(format!("Unexpected daemon subscription frame: {other:?}")),
+        loop {
+            match self.ws.recv_frame().await? {
+                None => return Ok(None),
+                Some(WsServerFrame::Event { event, .. }) => return Ok(Some(event)),
+                Some(WsServerFrame::Synced { .. } | WsServerFrame::ResyncRequired { .. }) => {
+                    continue
+                }
+                Some(WsServerFrame::Error { message, .. }) => return Err(message),
+                Some(other) => {
+                    return Err(format!("Unexpected daemon subscription frame: {other:?}"))
+                }
+            }
         }
     }
 }
@@ -2936,42 +2518,31 @@ pub(crate) async fn subscribe_on_stream(
     include_channels: bool,
     include_output: bool,
 ) -> Result<DaemonSubscription, String> {
-    let (read_half, mut write_half) = stream.into_split();
-    let req = DaemonRequest::Subscribe {
+    let mut ws = WsClient::from_unix_stream(stream).await?;
+    ws.send_frame(&WsClientFrame::Sync {
+        epoch: None,
+        since: None,
         session_id,
         include_channels,
         include_channel_updates: false,
         include_workspace_pool: false,
         include_output,
-    };
-    let frame = encode_frame(&req, DEFAULT_MAX_PROTOCOL_BYTES).map_err(|e| e.to_string())?;
-    write_half
-        .write_all(frame.as_bytes())
-        .await
-        .map_err(|e| format!("Failed sending Subscribe to daemon: {e}"))?;
-    write_half
-        .flush()
-        .await
-        .map_err(|e| format!("Failed flushing Subscribe to daemon: {e}"))?;
-
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| format!("Failed reading Subscribe ack from daemon: {e}"))?;
-    if n == 0 {
-        return Err("Cant daemon closed connection before acknowledging Subscribe.".into());
-    }
-    match serde_json::from_str::<DaemonResponse>(line.trim_end())
-        .map_err(|e| format!("Malformed Subscribe ack: {e}"))?
-    {
-        DaemonResponse::Ok => Ok(DaemonSubscription {
-            reader,
-            _write_half: write_half,
-        }),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("Unexpected Subscribe ack: {other:?}")),
+    })
+    .await?;
+    let mut pending = std::collections::VecDeque::new();
+    loop {
+        match ws.recv_frame().await? {
+            Some(WsServerFrame::Synced { .. }) => return Ok(DaemonSubscription { ws, pending }),
+            Some(WsServerFrame::Event { event, .. }) => pending.push_back(event),
+            Some(WsServerFrame::ResyncRequired { .. }) => continue,
+            Some(WsServerFrame::Error { message, .. }) => return Err(message),
+            Some(other) => return Err(format!("Unexpected Sync ack: {other:?}")),
+            None => {
+                return Err(
+                    "Cant daemon closed WebSocket connection before acknowledging Sync.".into(),
+                )
+            }
+        }
     }
 }
 
@@ -2983,6 +2554,52 @@ pub async fn send_daemon_request(
 ) -> Result<DaemonResponse, String> {
     let stream = connect_or_spawn(socket_path).await?;
     exchange_on_stream(stream, request).await
+}
+
+/// Send a single request to any `DaemonEndpoint` (UDS auto-starts locally; HTTP targets remote/loopback).
+pub async fn send_endpoint_request(
+    endpoint: &DaemonEndpoint,
+    request: &DaemonRequest,
+    idempotency_key: Option<&str>,
+) -> Result<DaemonResponse, String> {
+    match endpoint {
+        DaemonEndpoint::Unix(path) => {
+            let stream = connect_or_spawn(path).await?;
+            crate::transport::client::http_rpc_on_unix_stream(stream, request, idempotency_key)
+                .await
+        }
+        DaemonEndpoint::Http(_) => {
+            crate::transport::client::http_rpc(endpoint, request, idempotency_key).await
+        }
+    }
+}
+
+/// Send a single request to an already-running `DaemonEndpoint` without auto-starting.
+pub async fn send_endpoint_request_if_running(
+    endpoint: &DaemonEndpoint,
+    request: &DaemonRequest,
+    idempotency_key: Option<&str>,
+) -> Result<Option<DaemonResponse>, String> {
+    match endpoint {
+        DaemonEndpoint::Unix(path) => {
+            let Ok(stream) = UnixStream::connect(path).await else {
+                return Ok(None);
+            };
+            crate::transport::client::http_rpc_on_unix_stream(stream, request, idempotency_key)
+                .await
+                .map(Some)
+        }
+        DaemonEndpoint::Http(_) => {
+            crate::transport::client::http_rpc(endpoint, request, idempotency_key)
+                .await
+                .map(Some)
+        }
+    }
+}
+
+/// Query `GET /v2/health` on any `DaemonEndpoint`.
+pub async fn health_endpoint(endpoint: &DaemonEndpoint) -> Result<HealthResponse, String> {
+    crate::transport::client::http_health(endpoint).await
 }
 
 /// Ephemeral per-run / per-repository environment variables that a detached,
@@ -3591,59 +3208,56 @@ pub(crate) mod tests {
             let path = dir.path().join("rpc");
             let old = UnixListener::bind(&path).unwrap();
             let serve = async {
-                let (reader, mut writer) = old.accept().await.unwrap().0.into_split();
-                let mut original = BufReader::new(reader);
-                let mut line = String::new();
-                original.read_line(&mut line).await.unwrap();
+                use crate::transport::client::test_http::{read_http_rpc, write_http_json};
+                let mut original = old.accept().await.unwrap().0;
+                let req = read_http_rpc(&mut original).await;
                 assert!(matches!(
-                    serde_json::from_str(&line),
+                    serde_json::from_value::<DaemonRequest>(req),
                     Ok(DaemonRequest::Ping)
                 ));
-                write_response(
-                    &mut writer,
-                    &mut DaemonResponse::Pong {
+                write_http_json(
+                    &mut original,
+                    &serde_json::to_value(DaemonResponse::Pong {
                         version: "test".into(),
                         pid: 1,
                         languages: vec!["janet".into()],
                         drivers: vec![],
                         supervised: false,
-                    },
+                    })
+                    .unwrap(),
                 )
-                .await
-                .unwrap();
-                let (reader, mut writer) = old.accept().await.unwrap().0.into_split();
-                let mut original = BufReader::new(reader);
-                line.clear();
-                original.read_line(&mut line).await.unwrap();
+                .await;
+                let mut original = old.accept().await.unwrap().0;
+                let req = read_http_rpc(&mut original).await;
                 assert!(matches!(
-                    serde_json::from_str(&line),
+                    serde_json::from_value::<DaemonRequest>(req),
                     Ok(DaemonRequest::Shutdown)
                 ));
                 std::fs::remove_file(&path).unwrap();
                 let winner = UnixListener::bind(&path).unwrap();
-                write_response(&mut writer, &mut DaemonResponse::Ok)
-                    .await
-                    .unwrap();
-                let (reader, mut writer) = winner.accept().await.unwrap().0.into_split();
-                let mut replacement = BufReader::new(reader);
-                line.clear();
-                replacement.read_line(&mut line).await.unwrap();
+                write_http_json(
+                    &mut original,
+                    &serde_json::to_value(DaemonResponse::Ok).unwrap(),
+                )
+                .await;
+                let mut replacement = winner.accept().await.unwrap().0;
+                let req = read_http_rpc(&mut replacement).await;
                 assert!(matches!(
-                    serde_json::from_str(&line),
+                    serde_json::from_value::<DaemonRequest>(req),
                     Ok(DaemonRequest::Ping)
                 ));
-                write_response(
-                    &mut writer,
-                    &mut DaemonResponse::Pong {
+                write_http_json(
+                    &mut replacement,
+                    &serde_json::to_value(DaemonResponse::Pong {
                         version: "test".into(),
                         pid: 1,
                         languages: languages.into_iter().map(String::from).collect(),
                         drivers: vec![],
                         supervised: false,
-                    },
+                    })
+                    .unwrap(),
                 )
-                .await
-                .unwrap();
+                .await;
                 winner
             };
             let (result, _winner) = timeout(Duration::from_secs(3), async {
@@ -3693,18 +3307,151 @@ pub(crate) mod tests {
     }
 
     async fn raw_rpc(manager: &Arc<ReplManager>, payload: &str) -> DaemonResponse {
-        let (server, client) = UnixStream::pair().unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (server, mut client) = UnixStream::pair().unwrap();
         let sd = CancellationToken::new();
         let task = tokio::spawn(handle_client(server, Arc::clone(manager), sd));
-        let (r, mut w) = client.into_split();
-        w.write_all(payload.as_bytes()).await.unwrap();
-        w.write_all(b"\n").await.unwrap();
-        w.shutdown().await.unwrap();
-        let mut reader = BufReader::new(r);
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
+        let req = format!(
+            "POST /v2/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
         task.await.unwrap();
-        serde_json::from_str(line.trim_end()).unwrap()
+        let body_start = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("missing HTTP response header delimiter")
+            + 4;
+        serde_json::from_slice(&buf[body_start..]).unwrap()
+    }
+
+    async fn raw_ws_rpc(manager: &Arc<ReplManager>, raw_req_json: &str) -> DaemonResponse {
+        use cant_protocol::daemon::WsServerFrame;
+        let (server, client) = UnixStream::pair().unwrap();
+        let sd = CancellationToken::new();
+        let task = tokio::spawn(handle_client(server, Arc::clone(manager), sd.clone()));
+        let mut ws = crate::transport::client::WsClient::from_unix_stream(client)
+            .await
+            .unwrap();
+        ws.send_raw_text(format!(
+            r#"{{"kind":"request","id":"raw-1","request":{raw_req_json}}}"#
+        ))
+        .await
+        .unwrap();
+        let resp = match ws.recv_frame().await.unwrap().expect("expected WS reply") {
+            WsServerFrame::Response { response, .. } => response,
+            WsServerFrame::Error { message, .. } => DaemonResponse::Error { message },
+            other => panic!("unexpected WS frame: {other:?}"),
+        };
+        ws.close().await;
+        sd.cancel();
+        let _ = task.await;
+        resp
+    }
+
+    struct TestSub {
+        ws: crate::transport::client::WsClient,
+        pre_synced: std::collections::VecDeque<DaemonEvent>,
+        shutdown: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestSub {
+        async fn connect(
+            manager: &Arc<ReplManager>,
+            session_id: Option<String>,
+            include_channels: bool,
+            include_channel_updates: bool,
+            include_workspace_pool: bool,
+            include_output: bool,
+        ) -> Self {
+            use cant_protocol::daemon::{WsClientFrame, WsServerFrame};
+            let (server, client) = UnixStream::pair().unwrap();
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(handle_client(server, Arc::clone(manager), shutdown.clone()));
+            let mut ws = crate::transport::client::WsClient::from_unix_stream(client)
+                .await
+                .unwrap();
+            ws.send_frame(&WsClientFrame::Sync {
+                epoch: None,
+                since: None,
+                session_id,
+                include_channels,
+                include_channel_updates,
+                include_workspace_pool,
+                include_output,
+            })
+            .await
+            .unwrap();
+            let mut pre_synced = std::collections::VecDeque::new();
+            loop {
+                match ws
+                    .recv_frame()
+                    .await
+                    .unwrap()
+                    .expect("ws closed before synced")
+                {
+                    WsServerFrame::Synced { .. } => break,
+                    WsServerFrame::Event { event, .. } => pre_synced.push_back(event),
+                    other => panic!("unexpected frame before Synced: {other:?}"),
+                }
+            }
+            Self {
+                ws,
+                pre_synced,
+                shutdown,
+                task,
+            }
+        }
+
+        async fn all(manager: &Arc<ReplManager>, session_id: Option<&str>) -> Self {
+            Self::connect(
+                manager,
+                session_id.map(String::from),
+                true,
+                true,
+                true,
+                true,
+            )
+            .await
+        }
+
+        async fn channel_updates(manager: &Arc<ReplManager>, session_id: Option<&str>) -> Self {
+            Self::connect(
+                manager,
+                session_id.map(String::from),
+                false,
+                true,
+                false,
+                false,
+            )
+            .await
+        }
+
+        async fn next_event(&mut self) -> DaemonEvent {
+            if let Some(ev) = self.pre_synced.pop_front() {
+                return ev;
+            }
+            match self
+                .ws
+                .recv_frame()
+                .await
+                .unwrap()
+                .expect("subscription closed prematurely")
+            {
+                cant_protocol::daemon::WsServerFrame::Event { event, .. } => event,
+                other => panic!("expected Event frame, got {other:?}"),
+            }
+        }
+
+        async fn stop(mut self) {
+            self.shutdown.cancel();
+            self.ws.close().await;
+            let _ = self.task.await;
+        }
     }
 
     fn summary(session_id: &str, id: &str, status: &str) -> JobSummary {
@@ -3738,25 +3485,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn noisy_output_never_drops_lifecycle_events() {
         let manager = test_manager();
-        let (server, client) = UnixStream::pair().unwrap();
-        let (srv_r, srv_w) = server.into_split();
-        let shutdown = CancellationToken::new();
-
-        let sub_task = tokio::spawn(run_subscription(
-            SubscriptionFilter::all(Some("s1".into())),
-            BufReader::new(srv_r),
-            srv_w,
-            Arc::clone(&manager),
-            shutdown.clone(),
-        ));
-
-        let mut client_reader = BufReader::new(client);
-        let mut line = String::new();
-        client_reader.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::Ok
-        ));
+        let mut sub = TestSub::all(&manager, Some("s1")).await;
 
         // Emit job start, then flood >256 output chunks before finishing.
         manager.jobs().emit_event(
@@ -3801,33 +3530,13 @@ pub(crate) mod tests {
         let mut statuses = Vec::new();
         let mut saw_completed = false;
         while !saw_completed {
-            line.clear();
-            let n = timeout(Duration::from_secs(2), client_reader.read_line(&mut line))
+            let ev = timeout(Duration::from_secs(2), sub.next_event())
                 .await
-                .expect("timed out waiting for lifecycle event")
-                .unwrap();
-            assert!(n > 0, "subscription closed prematurely");
-            if let DaemonResponse::Event(ev) = serde_json::from_str(line.trim_end()).unwrap() {
-                match ev {
-                    DaemonEvent::JobUpdated { job } => statuses.push(job.status),
-                    DaemonEvent::JobCompleted { .. } => saw_completed = true,
-                    DaemonEvent::JobOutput { .. }
-                    | DaemonEvent::ChannelMessage { .. }
-                    | DaemonEvent::ChannelUpdated { .. }
-                    | DaemonEvent::ChannelReset { .. }
-                    | DaemonEvent::RoomEnvUpdated { .. }
-                    | DaemonEvent::RoomWatchTriggered { .. }
-                    | DaemonEvent::SessionUpdated { .. }
-                    | DaemonEvent::SessionRemoved { .. }
-                    | DaemonEvent::SessionReset { .. }
-                    | DaemonEvent::SessionDelta { .. }
-                    | DaemonEvent::SessionActivity { .. }
-                    | DaemonEvent::SessionPermissionRequested { .. }
-                    | DaemonEvent::SessionPermissionResolved { .. }
-                    | DaemonEvent::WorkspacePoolUpdated { .. }
-                    | DaemonEvent::ClientSignal { .. }
-                    | DaemonEvent::SessionTurnCompleted { .. } => {}
-                }
+                .expect("timed out waiting for lifecycle event");
+            match ev {
+                DaemonEvent::JobUpdated { job } => statuses.push(job.status),
+                DaemonEvent::JobCompleted { .. } => saw_completed = true,
+                _ => {}
             }
         }
 
@@ -3837,32 +3546,13 @@ pub(crate) mod tests {
             "noisy JobOutput must never evict JobUpdated lifecycle events"
         );
 
-        shutdown.cancel();
-        let _ = sub_task.await;
+        sub.stop().await;
     }
 
     #[tokio::test]
     async fn lifecycle_lag_resyncs_current_jobs() {
         let manager = test_manager();
-        let (server, client) = UnixStream::pair().unwrap();
-        let (srv_r, srv_w) = server.into_split();
-        let shutdown = CancellationToken::new();
-
-        let sub_task = tokio::spawn(run_subscription(
-            SubscriptionFilter::all(Some("s1".into())),
-            BufReader::new(srv_r),
-            srv_w,
-            Arc::clone(&manager),
-            shutdown.clone(),
-        ));
-
-        let mut client_reader = BufReader::new(client);
-        let mut line = String::new();
-        client_reader.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::Ok
-        ));
+        let mut sub = TestSub::all(&manager, Some("s1")).await;
 
         // Insert a real tracked job for s1 and emit its start, then overflow the lifecycle buffer with other sessions.
         manager.jobs().delegates.lock().unwrap().insert(
@@ -3895,22 +3585,18 @@ pub(crate) mod tests {
             );
         }
 
-        line.clear();
-        let n = timeout(Duration::from_secs(1), client_reader.read_line(&mut line))
+        let ev = timeout(Duration::from_secs(1), sub.next_event())
             .await
-            .expect("expected lagged subscriber to resync current jobs")
-            .unwrap();
-        assert!(n > 0);
-        match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
-            DaemonResponse::Event(DaemonEvent::JobUpdated { job }) => {
+            .expect("expected lagged subscriber to resync current jobs");
+        match ev {
+            DaemonEvent::JobUpdated { job } => {
                 assert_eq!(job.id, "del-1");
                 assert_eq!(job.status, "running");
             }
             other => panic!("expected resynced JobUpdated for del-1, got {other:?}"),
         }
 
-        shutdown.cancel();
-        let _ = sub_task.await;
+        sub.stop().await;
     }
 
     #[tokio::test]
@@ -3926,25 +3612,7 @@ pub(crate) mod tests {
             .comms()
             .touch_peer("agy-1", Path::new("/repo/agy"), HarnessKind::Antigravity);
 
-        let (server, client) = UnixStream::pair().unwrap();
-        let (srv_r, srv_w) = server.into_split();
-        let shutdown = CancellationToken::new();
-
-        let sub_task = tokio::spawn(run_subscription(
-            SubscriptionFilter::all(Some("pi-1".into())),
-            BufReader::new(srv_r),
-            srv_w,
-            Arc::clone(&manager),
-            shutdown.clone(),
-        ));
-
-        let mut client_reader = BufReader::new(client);
-        let mut line = String::new();
-        client_reader.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::Ok
-        ));
+        let mut sub = TestSub::all(&manager, Some("pi-1")).await;
 
         assert_eq!(
             manager
@@ -3967,22 +3635,18 @@ pub(crate) mod tests {
             )
             .unwrap();
 
-        line.clear();
-        let n = timeout(Duration::from_secs(1), client_reader.read_line(&mut line))
+        let ev = timeout(Duration::from_secs(1), sub.next_event())
             .await
-            .expect("expected pushed ChannelMessage event")
-            .unwrap();
-        assert!(n > 0);
-        match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
-            DaemonResponse::Event(DaemonEvent::ChannelMessage { notice }) => {
+            .expect("expected pushed ChannelMessage event");
+        match ev {
+            DaemonEvent::ChannelMessage { notice } => {
                 assert_eq!(notice.body, "hello from agy");
                 assert_eq!(notice.from_handle, "agy");
             }
             other => panic!("expected ChannelMessage, got {other:?}"),
         }
 
-        shutdown.cancel();
-        let _ = sub_task.await;
+        sub.stop().await;
         assert_eq!(
             manager
                 .comms()
@@ -4020,60 +3684,22 @@ pub(crate) mod tests {
             .unwrap();
 
         // A background job waiter for the same session connects and leaves first.
-        let (server, client) = UnixStream::pair().unwrap();
-        let waiter = tokio::spawn(handle_client(
-            server,
-            Arc::clone(&manager),
-            CancellationToken::new(),
-        ));
-        let ack = exchange_on_stream(
-            client,
-            &DaemonRequest::Subscribe {
-                session_id: Some("pi-2".into()),
-                include_channels: false,
-                include_channel_updates: false,
-                include_workspace_pool: false,
-                include_output: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(ack, DaemonResponse::Ok));
-        waiter.await.unwrap();
+        let waiter =
+            TestSub::connect(&manager, Some("pi-2".into()), false, false, false, false).await;
+        waiter.stop().await;
 
-        let (server, client) = UnixStream::pair().unwrap();
-        let (srv_r, srv_w) = server.into_split();
-        let shutdown = CancellationToken::new();
-        let sub_task = tokio::spawn(run_subscription(
-            SubscriptionFilter::all(Some("pi-2".into())),
-            BufReader::new(srv_r),
-            srv_w,
-            Arc::clone(&manager),
-            shutdown.clone(),
-        ));
-
-        let mut client_reader = BufReader::new(client);
-        let mut line = String::new();
-        client_reader.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::Ok
-        ));
-
-        line.clear();
-        timeout(Duration::from_secs(1), client_reader.read_line(&mut line))
+        let mut sub = TestSub::all(&manager, Some("pi-2")).await;
+        let ev = timeout(Duration::from_secs(1), sub.next_event())
             .await
-            .expect("expected flushed ChannelMessage")
-            .unwrap();
-        match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
-            DaemonResponse::Event(DaemonEvent::ChannelMessage { notice }) => {
+            .expect("expected flushed ChannelMessage");
+        match ev {
+            DaemonEvent::ChannelMessage { notice } => {
                 assert_eq!(notice.body, "queued before connect");
             }
             other => panic!("expected flushed ChannelMessage, got {other:?}"),
         }
 
-        shutdown.cancel();
-        let _ = sub_task.await;
+        sub.stop().await;
     }
 
     #[tokio::test]
@@ -4090,33 +3716,8 @@ pub(crate) mod tests {
             .touch_peer("agy-1", Path::new("/repo/agy"), HarnessKind::Antigravity);
 
         // Session-scoped subscriber (pi-1) and sessionless subscriber (None)
-        let (srv_scoped, cli_scoped) = UnixStream::pair().unwrap();
-        let (srv_global, cli_global) = UnixStream::pair().unwrap();
-        let shutdown = CancellationToken::new();
-
-        let (scoped_r, scoped_w) = srv_scoped.into_split();
-        let scoped_task = tokio::spawn(run_subscription(
-            SubscriptionFilter::all(Some("pi-1".into())),
-            BufReader::new(scoped_r),
-            scoped_w,
-            Arc::clone(&manager),
-            shutdown.clone(),
-        ));
-        let (global_r, global_w) = srv_global.into_split();
-        let global_task = tokio::spawn(run_subscription(
-            SubscriptionFilter::all(None),
-            BufReader::new(global_r),
-            global_w,
-            Arc::clone(&manager),
-            shutdown.clone(),
-        ));
-
-        let mut scoped_reader = BufReader::new(cli_scoped);
-        let mut global_reader = BufReader::new(cli_global);
-        let mut line = String::new();
-        scoped_reader.read_line(&mut line).await.unwrap();
-        line.clear();
-        global_reader.read_line(&mut line).await.unwrap();
+        let mut scoped = TestSub::all(&manager, Some("pi-1")).await;
+        let mut global = TestSub::all(&manager, None).await;
 
         manager
             .comms()
@@ -4132,31 +3733,28 @@ pub(crate) mod tests {
             .unwrap();
 
         // Session-scoped subscriber receives the DM event.
-        line.clear();
-        timeout(Duration::from_secs(1), scoped_reader.read_line(&mut line))
+        let ev = timeout(Duration::from_secs(1), scoped.next_event())
             .await
-            .expect("scoped subscriber should receive ChannelMessage")
-            .unwrap();
-        assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::Event(DaemonEvent::ChannelMessage { .. })
-        ));
+            .expect("scoped subscriber should receive ChannelMessage");
+        assert!(matches!(ev, DaemonEvent::ChannelMessage { .. }));
 
         // Sessionless subscriber must NOT receive channel messages.
-        let mut global_line = String::new();
-        let got_global = timeout(
-            Duration::from_millis(100),
-            global_reader.read_line(&mut global_line),
-        )
+        let got_dm = timeout(Duration::from_millis(100), async {
+            loop {
+                let ev = global.next_event().await;
+                if matches!(ev, DaemonEvent::ChannelMessage { .. }) {
+                    return ev;
+                }
+            }
+        })
         .await;
         assert!(
-            got_global.is_err(),
-            "sessionless subscriber unexpectedly received: {global_line}"
+            got_dm.is_err(),
+            "sessionless subscriber unexpectedly received ChannelMessage: {got_dm:?}"
         );
 
-        shutdown.cancel();
-        let _ = scoped_task.await;
-        let _ = global_task.await;
+        scoped.stop().await;
+        global.stop().await;
     }
 
     #[tokio::test]
@@ -4193,18 +3791,7 @@ pub(crate) mod tests {
             .id;
 
         async fn send_req(manager: &Arc<ReplManager>, req: &DaemonRequest) -> DaemonResponse {
-            let (server, client) = UnixStream::pair().unwrap();
-            let shutdown = CancellationToken::new();
-            let task = tokio::spawn(handle_client(server, Arc::clone(manager), shutdown));
-            let (r, mut w) = client.into_split();
-            let payload = format!("{}\n", serde_json::to_string(req).unwrap());
-            w.write_all(payload.as_bytes()).await.unwrap();
-            w.shutdown().await.unwrap();
-            let mut reader = BufReader::new(r);
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            let _ = task.await;
-            serde_json::from_str(line.trim_end()).unwrap()
+            rpc(manager, req).await
         }
 
         // Sessionless and nonmember reads are rejected for a DM.
@@ -4573,31 +4160,7 @@ pub(crate) mod tests {
         use cant_protocol::daemon::{ChannelVisibility, ChannelWorkspace};
 
         let manager = test_manager();
-        let (sub_srv, sub_cli) = UnixStream::pair().unwrap();
-        let (srv_r, srv_w) = sub_srv.into_split();
-        let shutdown = CancellationToken::new();
-
-        let sub_task = tokio::spawn(run_subscription(
-            SubscriptionFilter {
-                session_id: None,
-                include_channels: false,
-                include_channel_updates: true,
-                include_workspace_pool: false,
-                include_output: false,
-            },
-            BufReader::new(srv_r),
-            srv_w,
-            Arc::clone(&manager),
-            shutdown.clone(),
-        ));
-
-        let mut sub_reader = BufReader::new(sub_cli);
-        let mut line = String::new();
-        sub_reader.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::Ok
-        ));
+        let mut sub = TestSub::channel_updates(&manager, None).await;
 
         let root = tempfile::tempdir().unwrap();
         let demo = root.path().canonicalize().unwrap().display().to_string();
@@ -4633,13 +4196,11 @@ pub(crate) mod tests {
         }
 
         // Expect ChannelUpdated event from open.
-        line.clear();
-        timeout(Duration::from_secs(1), sub_reader.read_line(&mut line))
+        match timeout(Duration::from_secs(1), sub.next_event())
             .await
             .unwrap()
-            .unwrap();
-        match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
-            DaemonResponse::Event(DaemonEvent::ChannelUpdated { channel, .. }) => {
+        {
+            DaemonEvent::ChannelUpdated { channel, .. } => {
                 assert_eq!(channel.workspaces.len(), 1);
             }
             other => panic!("expected ChannelUpdated, got {other:?}"),
@@ -4667,15 +4228,12 @@ pub(crate) mod tests {
         };
         assert_eq!(updated.visibility, ChannelVisibility::Private);
         assert!(updated.pinned && updated.topic.is_none() && updated.group.is_none());
-        line.clear();
-        timeout(Duration::from_secs(1), sub_reader.read_line(&mut line))
-            .await
-            .unwrap()
-            .unwrap();
-        let DaemonResponse::Event(DaemonEvent::ChannelUpdated {
+        let DaemonEvent::ChannelUpdated {
             channel,
             last_message: None,
-        }) = serde_json::from_str(&line).unwrap()
+        } = timeout(Duration::from_secs(1), sub.next_event())
+            .await
+            .unwrap()
         else {
             panic!("expected a room update without a message");
         };
@@ -4700,13 +4258,11 @@ pub(crate) mod tests {
             }
             other => panic!("expected ChannelUpdatedResp, got {other:?}"),
         }
-        line.clear();
-        timeout(Duration::from_secs(1), sub_reader.read_line(&mut line))
+        match timeout(Duration::from_secs(1), sub.next_event())
             .await
             .unwrap()
-            .unwrap();
-        match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
-            DaemonResponse::Event(DaemonEvent::ChannelUpdated { channel, .. }) => {
+        {
+            DaemonEvent::ChannelUpdated { channel, .. } => {
                 assert_eq!(channel.workspaces.len(), 2);
             }
             other => panic!("expected ChannelUpdated after add, got {other:?}"),
@@ -4744,16 +4300,15 @@ pub(crate) mod tests {
             DaemonResponse::Error { .. }
         ));
         // The queued remove may already show the latest summary, but set emits its own event.
+        let mut last = None;
         for _ in 0..2 {
-            line.clear();
-            timeout(Duration::from_secs(1), sub_reader.read_line(&mut line))
-                .await
-                .unwrap()
-                .unwrap();
+            last = Some(
+                timeout(Duration::from_secs(1), sub.next_event())
+                    .await
+                    .unwrap(),
+            );
         }
-        let DaemonResponse::Event(DaemonEvent::ChannelUpdated { channel: live, .. }) =
-            serde_json::from_str(&line).unwrap()
-        else {
+        let Some(DaemonEvent::ChannelUpdated { channel: live, .. }) = last else {
             panic!("expected set event")
         };
         assert_eq!(live.workspaces_rev, 3);
@@ -4775,8 +4330,7 @@ pub(crate) mod tests {
             other => panic!("expected ChannelUpdatedResp on close, got {other:?}"),
         }
 
-        shutdown.cancel();
-        let _ = sub_task.await;
+        sub.stop().await;
     }
 
     #[tokio::test]
@@ -4784,7 +4338,7 @@ pub(crate) mod tests {
         let manager = test_manager();
         let legacy = r#"{"type":"attach_adapter","adapter_id":"bridge","session_id":"visitor","scope":"global","extra":{"launch":"nested"}}"#;
         assert!(matches!(
-            raw_rpc(&manager, legacy).await,
+            raw_ws_rpc(&manager, legacy).await,
             DaemonResponse::AdapterAttached { .. }
         ));
         for frame in [
@@ -4792,72 +4346,107 @@ pub(crate) mod tests {
             legacy.replace("\"extra\"", r#""la\u0075nch":null,"extra""#),
             r#"{"type":"attach_managed_v1","session_id":"visitor","launch":"demo-launch","adapter_id":"bridge","scope":"session","private_room_aware":true,"capabilities":[]}"#.into(),
         ] {
-            assert!(matches!(raw_rpc(&manager, &frame).await, DaemonResponse::Error { message } if !message.contains("demo-launch")));
+            assert!(matches!(raw_ws_rpc(&manager, &frame).await, DaemonResponse::Error { message } if !message.contains("demo-launch")));
         }
     }
 
-    const DEMO_ATTACH: &[u8] = b"{\"type\":\"attach_adapter\",\"adapter_id\":\"bridge\",\"session_id\":\"visitor\",\"worker_driver\":\"demo\"}\n";
+    const DEMO_ATTACH_JSON: &str = r#"{"type":"attach_adapter","adapter_id":"bridge","session_id":"visitor","worker_driver":"demo"}"#;
 
     #[tokio::test]
-    async fn adapter_preserves_partial_reply_across_output_and_refuses_crossed_updates() {
+    async fn adapter_preserves_utf8_reply_across_output_and_refuses_crossed_updates() {
+        use cant_protocol::daemon::{WsClientFrame, WsServerFrame};
         let manager = test_manager();
         let (server, client) = UnixStream::pair().unwrap();
-        let (reader, mut writer) = client.into_split();
-        let mut lines = BufReader::new(reader).lines();
-        let reply =
-            "{\"type\":\"adapter_result\",\"call_id\":\"one\",\"ok\":true,\"value\":\"é\"}\n";
-        let (head, tail) = reply.as_bytes().split_at(reply.find('é').unwrap() + 1);
-        writer.write_all(DEMO_ATTACH).await.unwrap();
-        writer.write_all(head).await.unwrap();
         let task = tokio::spawn(handle_client(
             server,
             manager.clone(),
             CancellationToken::new(),
         ));
         timeout(Duration::from_secs(2), async {
-            let ack = lines.next_line().await.unwrap().unwrap();
-            assert!(matches!(serde_json::from_str(&ack).unwrap(), DaemonResponse::AdapterAttached { .. }));
+            let mut ws = crate::transport::client::WsClient::from_unix_stream(client)
+                .await
+                .unwrap();
+            ws.send_raw_text(format!(
+                r#"{{"kind":"request","id":"a1","request":{DEMO_ATTACH_JSON}}}"#
+            ))
+            .await
+            .unwrap();
+            assert!(matches!(
+                ws.recv_frame().await.unwrap().unwrap(),
+                WsServerFrame::Response {
+                    response: DaemonResponse::AdapterAttached { .. },
+                    ..
+                }
+            ));
             let adapter = manager.adapters().driver_adapter("demo").unwrap();
             let (tx, rx) = tokio::sync::oneshot::channel();
             adapter.pending_caps.lock().unwrap().insert("one".into(), tx);
-            adapter.outbound.try_send(DaemonResponse::Ok).unwrap();
-            let output = lines.next_line().await.unwrap().unwrap();
-            assert!(matches!(serde_json::from_str(&output).unwrap(), DaemonResponse::Ok));
-            writer.write_all(tail).await.unwrap();
+            adapter
+                .outbound
+                .try_send(WsServerFrame::InvokeCapability {
+                    caller_session_id: Some("c1".into()),
+                    call_id: "one".into(),
+                    tool_name: "demo_echo".into(),
+                    args: serde_json::json!({}),
+                })
+                .unwrap();
+            assert!(matches!(
+                ws.recv_frame().await.unwrap().unwrap(),
+                WsServerFrame::InvokeCapability { ref call_id, .. } if call_id == "one"
+            ));
+            ws.send_frame(&WsClientFrame::AdapterResult {
+                call_id: "one".into(),
+                ok: true,
+                value: Some(serde_json::json!("é")),
+                error: None,
+            })
+            .await
+            .unwrap();
             assert_eq!(rx.await.unwrap().unwrap(), "é");
 
-            writer.write_all(b"{\"type\":\"update_managed_capabilities_v1\",\"revision\":1,\"capabilities\":[]}\n").await.unwrap();
-            let error = lines.next_line().await.unwrap().unwrap();
-            assert!(matches!(serde_json::from_str(&error).unwrap(), DaemonResponse::Error {..}));
-            assert!(lines.next_line().await.unwrap().is_none());
+            ws.send_raw_text(
+                r#"{"kind":"request","id":"u1","request":{"type":"update_managed_capabilities_v1","revision":1,"capabilities":[]}}"#
+                    .into(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                ws.recv_frame().await.unwrap().unwrap(),
+                WsServerFrame::Response {
+                    response: DaemonResponse::Error { .. },
+                    ..
+                }
+            ));
+            assert!(ws.recv_frame().await.unwrap().is_none());
             task.await.unwrap();
             assert!(manager.adapters().driver_adapter("demo").is_none());
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
-    async fn adapter_blocked_first_ack_is_cancellable_and_fails_pending_calls() {
+    async fn adapter_is_cancellable_on_shutdown_and_fails_pending_calls() {
+        use cant_protocol::daemon::WsServerFrame;
         let manager = test_manager();
-        let (server, _unread) = UnixStream::pair().unwrap();
-        server.writable().await.unwrap();
-        // Fill the socket before attachment so even the first ACK has to wait.
-        while server.try_write(&[0; 8192]).is_ok() {}
-        let (reader, mut writer) = server.into_split();
+        let (server, client) = UnixStream::pair().unwrap();
         let stop = CancellationToken::new();
-        let serving = run_adapter_connection(
-            serde_json::from_slice(DEMO_ATTACH).unwrap(),
-            DEMO_ATTACH,
-            BufReader::new(reader),
-            &mut writer,
-            &manager,
-            &stop,
-        );
-        tokio::pin!(serving);
-        tokio::select! {
-            biased;
-            _ = &mut serving => panic!("attachment unexpectedly ended"),
-            _ = std::future::ready(()) => {}
-        }
+        let task = tokio::spawn(handle_client(server, manager.clone(), stop.clone()));
+        let mut ws = crate::transport::client::WsClient::from_unix_stream(client)
+            .await
+            .unwrap();
+        ws.send_raw_text(format!(
+            r#"{{"kind":"request","id":"a1","request":{DEMO_ATTACH_JSON}}}"#
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            ws.recv_frame().await.unwrap().unwrap(),
+            WsServerFrame::Response {
+                response: DaemonResponse::AdapterAttached { .. },
+                ..
+            }
+        ));
         let adapter = manager.adapters().driver_adapter("demo").unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
         adapter
@@ -4866,7 +4455,7 @@ pub(crate) mod tests {
             .unwrap()
             .insert("one".into(), tx);
         stop.cancel();
-        timeout(Duration::from_secs(2), serving)
+        timeout(Duration::from_secs(2), task)
             .await
             .unwrap()
             .unwrap();
@@ -4876,6 +4465,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn rotation_policy_v1_socket_negotiates_and_uses_adapter_result() {
+        use cant_protocol::daemon::{WsClientFrame, WsServerFrame};
         use serde_json::{json, Value};
 
         let manager = test_manager();
@@ -4886,39 +4476,69 @@ pub(crate) mod tests {
             CancellationToken::new(),
         ));
         timeout(Duration::from_secs(2), async {
-            let (reader, mut writer) = client.into_split();
-            let mut lines = BufReader::new(reader).lines();
+            let mut ws = crate::transport::client::WsClient::from_unix_stream(client)
+                .await
+                .unwrap();
             let attach = json!({
-                "type":"attach_adapter", "adapter_id":"bridge", "session_id":"visitor",
-                "scope":"global", "rotation_policy_v1":true
+                "kind":"request",
+                "id":"r1",
+                "request": {
+                    "type":"attach_adapter", "adapter_id":"bridge", "session_id":"visitor",
+                    "scope":"global", "rotation_policy_v1":true
+                }
             });
-            writer.write_all(format!("{attach}\n").as_bytes()).await.unwrap();
-            let ack: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(ack, json!({"type":"adapter_attached", "adapter_id":"bridge", "rotation_policy_v1":true}));
+            ws.send_raw_text(attach.to_string()).await.unwrap();
+            let ack_frame = ws.recv_frame().await.unwrap().unwrap();
+            let ack: Value = serde_json::to_value(&ack_frame).unwrap();
+            assert_eq!(
+                ack,
+                json!({
+                    "kind":"response",
+                    "id":"r1",
+                    "response": {"type":"adapter_attached", "adapter_id":"bridge", "rotation_policy_v1":true}
+                })
+            );
 
             for error in [None, Some("declined")] {
-                let decision = manager.adapters().request_rotation("demo", "ch-1", "pi", 72_000, 100_000, 80).unwrap();
-                let frame: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-                let id = frame["call_id"].as_str().unwrap();
-                assert_eq!(frame, json!({
-                    "type":"rotation_policy_v1", "call_id":id, "session_id":"demo", "channel_id":"ch-1",
-                    "driver":"pi", "used_tokens":72_000, "effective_window":100_000, "threshold":80
-                }));
-                let mut reply = json!({"type":"adapter_result", "call_id":id, "ok":true, "value":{"rotate":true}});
-                if let Some(message) = error {
-                    reply["error"] = json!(message);
-                }
-                writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                let decision = manager
+                    .adapters()
+                    .request_rotation("demo", "ch-1", "pi", 72_000, 100_000, 80)
+                    .unwrap();
+                let frame = ws.recv_frame().await.unwrap().unwrap();
+                let frame_json: Value = serde_json::to_value(&frame).unwrap();
+                let id = match &frame {
+                    WsServerFrame::RotationPolicyV1 { call_id, .. } => call_id.clone(),
+                    other => panic!("expected RotationPolicyV1, got {other:?}"),
+                };
+                assert_eq!(
+                    frame_json,
+                    json!({
+                        "kind":"rotation_policy_v1", "call_id":id, "session_id":"demo", "channel_id":"ch-1",
+                        "driver":"pi", "used_tokens":72_000, "effective_window":100_000, "threshold":80
+                    })
+                );
+                ws.send_frame(&WsClientFrame::AdapterResult {
+                    call_id: id,
+                    ok: true,
+                    value: Some(json!({"rotate": true})),
+                    error: error.map(String::from),
+                })
+                .await
+                .unwrap();
                 assert_eq!(decision.await, error.is_none());
             }
-            drop(writer);
+            ws.close().await;
             task.await.unwrap();
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn global_adapter_connection_attaches_and_cleans_up_on_disconnect() {
-        use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
+        use cant_protocol::daemon::{
+            AdapterScope, ExternalCapabilitySpec, WsClientFrame, WsServerFrame,
+        };
 
         let manager = test_manager();
         let (server, client) = UnixStream::pair().unwrap();
@@ -4929,7 +4549,9 @@ pub(crate) mod tests {
             shutdown.clone(),
         ));
 
-        let (r, mut w) = client.into_split();
+        let mut ws = crate::transport::client::WsClient::from_unix_stream(client)
+            .await
+            .unwrap();
         let req = DaemonRequest::AttachAdapter {
             rotation_policy_v1: false,
             private_room_aware: true,
@@ -4946,17 +4568,24 @@ pub(crate) mod tests {
             }],
             worker_driver: None,
         };
-        let payload = format!("{}\n", serde_json::to_string(&req).unwrap());
-        w.write_all(payload.as_bytes()).await.unwrap();
+        ws.send_frame(&WsClientFrame::Request {
+            id: "a1".into(),
+            idempotency_key: None,
+            request: req,
+        })
+        .await
+        .unwrap();
 
-        let mut reader = BufReader::new(r);
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
+        let ack = ws.recv_frame().await.unwrap().unwrap();
+        let serialized = serde_json::to_string(&ack).unwrap();
         assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::AdapterAttached { .. }
+            ack,
+            WsServerFrame::Response {
+                response: DaemonResponse::AdapterAttached { .. },
+                ..
+            }
         ));
-        assert!(!line.contains("rotation_policy_v1"));
+        assert!(!serialized.contains("rotation_policy_v1"));
 
         // Visible from any unrelated session while connected.
         assert_eq!(
@@ -4967,9 +4596,9 @@ pub(crate) mod tests {
             1
         );
 
-        // Dropping the adapter socket disconnects and cleans up the global adapter.
-        drop(w);
-        drop(reader);
+        // Disconnecting unregisters the adapter automatically.
+        ws.close().await;
+        drop(ws);
         timeout(Duration::from_secs(2), task)
             .await
             .unwrap()
@@ -4982,7 +4611,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn adapter_attach_and_update_report_rejected_invalid_capabilities() {
-        use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
+        use cant_protocol::daemon::{
+            AdapterScope, ExternalCapabilitySpec, WsClientFrame, WsServerFrame,
+        };
 
         let manager = test_manager();
         let shutdown = CancellationToken::new();
@@ -4993,7 +4624,9 @@ pub(crate) mod tests {
             shutdown.clone(),
         ));
 
-        let (r, mut w) = client.into_split();
+        let mut ws = crate::transport::client::WsClient::from_unix_stream(client)
+            .await
+            .unwrap();
         let attach = DaemonRequest::AttachAdapter {
             rotation_policy_v1: true,
             private_room_aware: true,
@@ -5020,18 +4653,23 @@ pub(crate) mod tests {
             ],
             worker_driver: None,
         };
-        w.write_all(format!("{}\n", serde_json::to_string(&attach).unwrap()).as_bytes())
-            .await
-            .unwrap();
+        ws.send_frame(&WsClientFrame::Request {
+            id: "a1".into(),
+            idempotency_key: None,
+            request: attach,
+        })
+        .await
+        .unwrap();
 
-        let mut reader = BufReader::new(r);
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
-            DaemonResponse::AdapterAttached {
-                rotation_policy_v1: false,
-                adapter_id,
-                rejected_capabilities,
+        match ws.recv_frame().await.unwrap().unwrap() {
+            WsServerFrame::Response {
+                response:
+                    DaemonResponse::AdapterAttached {
+                        rotation_policy_v1: false,
+                        adapter_id,
+                        rejected_capabilities,
+                    },
+                ..
             } => {
                 assert_eq!(adapter_id, "emu-ui");
                 assert_eq!(rejected_capabilities.len(), 1);
@@ -5056,20 +4694,25 @@ pub(crate) mod tests {
                 positional: None,
             }],
         };
-        w.write_all(format!("{}\n", serde_json::to_string(&update).unwrap()).as_bytes())
-            .await
-            .unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
-            DaemonResponse::Error { message } => {
+        ws.send_frame(&WsClientFrame::Request {
+            id: "u1".into(),
+            idempotency_key: None,
+            request: update,
+        })
+        .await
+        .unwrap();
+        match ws.recv_frame().await.unwrap().unwrap() {
+            WsServerFrame::Response {
+                response: DaemonResponse::Error { message },
+                ..
+            } => {
                 assert!(message.contains("ui/set-chrome"), "{message}");
             }
             other => panic!("expected Error response, got {other:?}"),
         }
 
-        drop(w);
-        drop(reader);
+        ws.close().await;
+        drop(ws);
         timeout(Duration::from_secs(2), task)
             .await
             .unwrap()
@@ -5145,37 +4788,14 @@ pub(crate) mod tests {
             .announce("carol", cwd, Some("carol"), None, None)
             .unwrap();
 
-        let (server, client) = UnixStream::pair().unwrap();
-        let (srv_r, srv_w) = server.into_split();
-        let shutdown = CancellationToken::new();
-        let sub_task = tokio::spawn(run_subscription(
-            SubscriptionFilter {
-                session_id: Some("carol".into()),
-                include_channels: false,
-                include_channel_updates: true,
-                include_workspace_pool: false,
-                include_output: false,
-            },
-            BufReader::new(srv_r),
-            srv_w,
-            Arc::clone(&manager),
-            shutdown.clone(),
-        ));
-
-        let mut reader = BufReader::new(client);
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(&line).unwrap(),
-            DaemonResponse::Ok
-        ));
+        let mut sub = TestSub::channel_updates(&manager, Some("carol")).await;
 
         // A private room and its updates must not be visible in a scoped subscription.
         let (server, client) = UnixStream::pair().unwrap();
         let task = tokio::spawn(handle_client(
             server,
             Arc::clone(&manager),
-            shutdown.clone(),
+            CancellationToken::new(),
         ));
         let req = DaemonRequest::ChannelOpenPrivate {
             group: None,
@@ -5252,19 +4872,14 @@ pub(crate) mod tests {
 
         let mut events = Vec::new();
         for _ in 0..3 {
-            line.clear();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                reader.read_line(&mut line),
-            )
-            .await
-            .expect("expected ChannelUpdated event")
-            .unwrap();
-            match serde_json::from_str::<DaemonResponse>(&line).unwrap() {
-                DaemonResponse::Event(DaemonEvent::ChannelUpdated {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), sub.next_event())
+                .await
+                .expect("expected ChannelUpdated event");
+            match ev {
+                DaemonEvent::ChannelUpdated {
                     channel,
                     last_message,
-                }) => events.push((channel, last_message)),
+                } => events.push((channel, last_message)),
                 other => panic!("expected ChannelUpdated, got {other:?}"),
             }
         }
@@ -5283,8 +4898,7 @@ pub(crate) mod tests {
         assert_eq!(events[2].0.id, room_id);
         assert!(events[2].0.closed);
 
-        shutdown.cancel();
-        let _ = sub_task.await;
+        sub.stop().await;
     }
 
     #[tokio::test]
@@ -5564,29 +5178,7 @@ pub(crate) mod tests {
     async fn session_remove_rpc_deletes_session_and_broadcasts_removed() {
         let (_dir, manager) = restored_session();
         let store = manager.store();
-        let (sub_srv, sub_cli) = UnixStream::pair().unwrap();
-        let (srv_r, srv_w) = sub_srv.into_split();
-        let shutdown = CancellationToken::new();
-        let sub_task = tokio::spawn(run_subscription(
-            SubscriptionFilter {
-                session_id: None,
-                include_channels: false,
-                include_channel_updates: false,
-                include_workspace_pool: false,
-                include_output: false,
-            },
-            BufReader::new(srv_r),
-            srv_w,
-            Arc::clone(&manager),
-            shutdown.clone(),
-        ));
-        let mut sub_reader = BufReader::new(sub_cli);
-        let mut line = String::new();
-        sub_reader.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::Ok
-        ));
+        let mut sub = TestSub::connect(&manager, None, false, false, false, false).await;
 
         let set_resp = rpc(
             &manager,
@@ -5606,14 +5198,12 @@ pub(crate) mod tests {
             } if session.id == "sess_dead" && session.model.as_deref() == Some("fixture-switched")
         ));
 
-        line.clear();
-        timeout(Duration::from_secs(2), sub_reader.read_line(&mut line))
+        let ev = timeout(Duration::from_secs(2), sub.next_event())
             .await
-            .unwrap()
             .unwrap();
         assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::Event(DaemonEvent::SessionUpdated { ref session })
+            ev,
+            DaemonEvent::SessionUpdated { ref session }
                 if session.id == "sess_dead"
                     && session.model.as_deref() == Some("fixture-switched")
         ));
@@ -5627,14 +5217,12 @@ pub(crate) mod tests {
         .await;
         assert!(matches!(resp, DaemonResponse::Ok));
 
-        line.clear();
-        timeout(Duration::from_secs(2), sub_reader.read_line(&mut line))
+        let ev = timeout(Duration::from_secs(2), sub.next_event())
             .await
-            .unwrap()
             .unwrap();
         assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::Event(DaemonEvent::SessionRemoved { ref session_id })
+            ev,
+            DaemonEvent::SessionRemoved { ref session_id }
                 if session_id == "sess_dead"
         ));
 
@@ -5647,8 +5235,7 @@ pub(crate) mod tests {
         .await;
         assert!(matches!(missing, DaemonResponse::Error { .. }));
 
-        shutdown.cancel();
-        let _ = sub_task.await;
+        sub.stop().await;
         store.flush();
         store.shutdown();
     }
@@ -6028,7 +5615,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn ephemeral_channel_rpcs_promote_discard_and_periodic_gc() {
         use cant_protocol::daemon::DaemonEvent;
-        use tokio::io::AsyncBufReadExt;
         use tokio::time::timeout;
 
         let dir = tempfile::tempdir().unwrap();
@@ -6049,29 +5635,7 @@ pub(crate) mod tests {
             Arc::new(store),
         ));
 
-        let (sub_srv, sub_cli) = UnixStream::pair().unwrap();
-        let (srv_r, srv_w) = sub_srv.into_split();
-        let shutdown = CancellationToken::new();
-        let sub_task = tokio::spawn(run_subscription(
-            SubscriptionFilter {
-                session_id: None,
-                include_channels: false,
-                include_channel_updates: true,
-                include_workspace_pool: false,
-                include_output: false,
-            },
-            BufReader::new(srv_r),
-            srv_w,
-            Arc::clone(&manager),
-            shutdown.clone(),
-        ));
-        let mut sub_reader = BufReader::new(sub_cli);
-        let mut line = String::new();
-        sub_reader.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::Ok
-        ));
+        let mut sub = TestSub::channel_updates(&manager, None).await;
 
         // 1. Open persistent room & verify one-way ephemeral guards.
         let DaemonResponse::ChannelOpened {
@@ -6291,24 +5855,21 @@ pub(crate) mod tests {
             DaemonResponse::ChannelDeleted { ref channel_id } if channel_id == &discard_me.id
         ));
 
-        async fn wait_deleted(reader: &mut BufReader<UnixStream>, expected: &str) {
-            let mut buf = String::new();
+        async fn wait_deleted(sub: &mut TestSub, expected: &str) {
             loop {
-                buf.clear();
-                timeout(Duration::from_secs(2), reader.read_line(&mut buf))
+                let ev = timeout(Duration::from_secs(2), sub.next_event())
                     .await
-                    .expect("timed out waiting for ChannelDeleted")
-                    .unwrap();
-                match serde_json::from_str::<DaemonResponse>(buf.trim_end()).unwrap() {
-                    DaemonResponse::ChannelDeleted { channel_id } if channel_id == expected => {
+                    .expect("timed out waiting for ChannelDeleted");
+                match ev {
+                    DaemonEvent::ChannelDeleted { channel_id } if channel_id == expected => {
                         return;
                     }
-                    DaemonResponse::Event(DaemonEvent::ChannelUpdated { .. }) => continue,
-                    other => panic!("unexpected subscription frame: {other:?}"),
+                    DaemonEvent::ChannelUpdated { .. } => continue,
+                    other => panic!("unexpected subscription event: {other:?}"),
                 }
             }
         }
-        wait_deleted(&mut sub_reader, &discard_me.id).await;
+        wait_deleted(&mut sub, &discard_me.id).await;
 
         // 4. Periodic live GC (spawn_ephemeral_gc) prunes expired ephemeral channel and notifies subscriber.
         let DaemonResponse::ChannelOpened { channel: stale, .. } = rpc(
@@ -6331,8 +5892,7 @@ pub(crate) mod tests {
             panic!("expected stale ephemeral ChannelOpened");
         };
         // Shut down manager1, age `stale` past the 1h TTL in SQLite, and boot manager2 to exercise live periodic GC.
-        shutdown.cancel();
-        let _ = sub_task.await;
+        sub.stop().await;
         manager.store().flush();
         manager.store().shutdown();
         drop(manager);
@@ -6355,36 +5915,15 @@ pub(crate) mod tests {
             ))),
             Arc::new(store2),
         ));
-        let (sub_srv2, sub_cli2) = UnixStream::pair().unwrap();
-        let (srv_r2, srv_w2) = sub_srv2.into_split();
+        let mut sub2 = TestSub::channel_updates(&manager2, None).await;
         let stop2 = CancellationToken::new();
-        let sub_task2 = tokio::spawn(run_subscription(
-            SubscriptionFilter {
-                session_id: None,
-                include_channels: false,
-                include_channel_updates: true,
-                include_workspace_pool: false,
-                include_output: false,
-            },
-            BufReader::new(srv_r2),
-            srv_w2,
-            Arc::clone(&manager2),
-            stop2.clone(),
-        ));
-        let mut sub_reader2 = BufReader::new(sub_cli2);
-        line.clear();
-        sub_reader2.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::Ok
-        ));
 
         let gc_task = spawn_ephemeral_gc(
             Arc::clone(manager2.sessions()),
             Duration::from_millis(20),
             stop2.clone(),
         );
-        wait_deleted(&mut sub_reader2, &stale.id).await;
+        wait_deleted(&mut sub2, &stale.id).await;
         assert!(manager2.comms().channel_summary(None, &stale.id).is_none());
         assert!(manager2
             .comms()
@@ -6397,7 +5936,7 @@ pub(crate) mod tests {
 
         stop2.cancel();
         let _ = gc_task.await;
-        let _ = sub_task2.await;
+        sub2.stop().await;
         manager2.store().shutdown();
     }
 
@@ -6536,29 +6075,7 @@ pub(crate) mod tests {
         assert!(!stale_row.effective_enabled);
 
         // Attach a live ChannelUpdated subscriber to assert ZERO broadcasts and ZERO body leakage.
-        let (sub_srv, sub_cli) = UnixStream::pair().unwrap();
-        let (srv_r, srv_w) = sub_srv.into_split();
-        let stop = CancellationToken::new();
-        let sub_task = tokio::spawn(run_subscription(
-            SubscriptionFilter {
-                session_id: None,
-                include_channels: false,
-                include_channel_updates: true,
-                include_workspace_pool: false,
-                include_output: false,
-            },
-            BufReader::new(srv_r),
-            srv_w,
-            Arc::clone(&manager),
-            stop.clone(),
-        ));
-        let mut sub_reader = BufReader::new(sub_cli);
-        let mut line = String::new();
-        sub_reader.read_line(&mut line).await.unwrap();
-        assert!(matches!(
-            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
-            DaemonResponse::Ok
-        ));
+        let mut sub = TestSub::channel_updates(&manager, None).await;
 
         // Scenario 1: Heal stale Steel template with fresh Janet template via local-admin RPC.
         let DaemonResponse::ChannelUpdatedResp { channel: updated } = rpc(
@@ -6601,23 +6118,19 @@ pub(crate) mod tests {
             .await,
             DaemonResponse::ChannelUpdatedResp { .. }
         ));
-        line.clear();
-        timeout(Duration::from_secs(1), sub_reader.read_line(&mut line))
+        let ev = timeout(Duration::from_secs(1), sub.next_event())
             .await
-            .unwrap()
             .unwrap();
-        assert!(!line.contains("SECRET_JANET_MOUNT_BODY"));
-        assert!(!line.contains("kea-apps"));
-        let DaemonResponse::Event(DaemonEvent::ChannelUpdated { channel: ev_ch, .. }) =
-            serde_json::from_str(line.trim_end()).unwrap()
-        else {
-            panic!("expected ChannelUpdated for ChannelPin fence, got {line}");
+        let serialized = serde_json::to_string(&ev).unwrap();
+        assert!(!serialized.contains("SECRET_JANET_MOUNT_BODY"));
+        assert!(!serialized.contains("kea-apps"));
+        let DaemonEvent::ChannelUpdated { channel: ev_ch, .. } = ev else {
+            panic!("expected ChannelUpdated for ChannelPin fence, got {ev:?}");
         };
         assert!(ev_ch.pinned);
         assert_eq!(ev_ch.id, room.id);
 
-        stop.cancel();
-        let _ = sub_task.await;
+        sub.stop().await;
 
         // Verify fresh Janet skill is immediately enabled AND scoped_skills/overrides are untouched.
         let after = list_skills(&manager, &room.id).await;

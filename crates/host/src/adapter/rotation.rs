@@ -59,7 +59,7 @@ impl AdapterHub {
             .insert(pending.call_id.clone(), tx);
         adapter
             .outbound
-            .try_send(DaemonResponse::RotationPolicyV1 {
+            .try_send(WsServerFrame::RotationPolicyV1 {
                 call_id: pending.call_id.clone(),
                 session_id: session_id.into(),
                 channel_id: channel_id.into(),
@@ -97,7 +97,7 @@ mod tests {
         id: &str,
         scope: AdapterScope,
         driver: Option<String>,
-    ) -> (Arc<AdapterSession>, mpsc::Receiver<DaemonResponse>) {
+    ) -> (Arc<AdapterSession>, mpsc::Receiver<WsServerFrame>) {
         let (tx, rx) = mpsc::channel(1);
         let (session, _) = hub.attach(id.into(), "bridge".into(), scope, false, driver, vec![], tx);
         (session, rx)
@@ -107,8 +107,8 @@ mod tests {
         hub.request_rotation("demo", "ch-1", "pi", 72_000, 100_000, 80)
     }
 
-    fn call_id(rx: &mut mpsc::Receiver<DaemonResponse>) -> String {
-        let DaemonResponse::RotationPolicyV1 { call_id, .. } = rx.try_recv().unwrap() else {
+    fn call_id(rx: &mut mpsc::Receiver<WsServerFrame>) -> String {
+        let WsServerFrame::RotationPolicyV1 { call_id, .. } = rx.try_recv().unwrap() else {
             panic!("expected rotation request")
         };
         call_id

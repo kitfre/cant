@@ -9,7 +9,7 @@ use cant_host::capabilities::register_builtin_capabilities;
 use cant_host::capability::CapabilityCatalog;
 use cant_host::config::{CantConfig, GuestId};
 use cant_host::daemon::{
-    default_socket_path, restart_daemon, send_daemon_request, send_daemon_request_if_running,
+    default_socket_path, restart_daemon, send_daemon_request_if_running, send_endpoint_request,
     send_guest_request, stop_daemon, StopMode,
 };
 use cant_host::jobs::driver::{
@@ -19,6 +19,7 @@ use cant_host::jobs::JobManager;
 use cant_host::mcp::{interactive_jobs, run_mcp_stdio, GuestPin, McpOptions, McpTarget};
 use cant_host::repl::ReplManager;
 use cant_host::store::StateStore;
+use cant_host::transport::DaemonEndpoint;
 use cant_protocol::daemon::{
     forwarded_env, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey, WorkspaceSummary,
     SUB_LLM_ENV,
@@ -43,12 +44,19 @@ struct Cli {
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
 
+    /// Target a Protocol v2 HTTP/WS daemon URL (e.g. http://127.0.0.1:7420; defaults to $CANT_URL)
+    #[arg(long, global = true, conflicts_with = "socket")]
+    url: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Args)]
 struct DaemonArgs {
+    /// Optional loopback-only TCP HTTP/WS listen address (e.g. 127.0.0.1:7420; also $CANT_HTTP_LISTEN or config http.listen)
+    #[arg(long, value_name = "ADDR")]
+    listen: Option<String>,
     /// Permanently confirm the configured guest for eligible legacy sessions in $CANT_DATA_DIR
     #[arg(long, value_name = "janet|monty", value_parser = parse_legacy_guest)]
     adopt_legacy_guest: Option<GuestId>,
@@ -503,16 +511,33 @@ async fn main() -> std::process::ExitCode {
 async fn run_top(cli: Cli) -> Result<std::process::ExitCode, String> {
     if let Commands::Daemon(args) = cli.command {
         let cfg = CantConfig::load();
+        if cli.url.is_some() {
+            return Err(
+                "--url cannot be used with `cant daemon` (use --listen to enable HTTP/WS)".into(),
+            );
+        }
         let socket = cli.socket.unwrap_or_else(default_socket_path);
+        let env_listen = std::env::var("CANT_HTTP_LISTEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        if args.listen.is_none() && env_listen.is_none() && cfg.http_parse_error {
+            return Err(
+                "Invalid `http` configuration in config.json (http.listen must be a loopback host:port like 127.0.0.1:7420)"
+                    .into(),
+            );
+        }
+        let http_listen = cfg.http.resolved_listen(args.listen.as_deref())?;
         args.validate(
             &cfg,
             std::env::var_os("CANT_DATA_DIR").as_deref(),
             std::env::var_os("CANT_CONFIG").as_deref(),
         )?;
         guest::preflight(&cfg, &socket)?;
-        return match cant_host::daemon::run_daemon_supervised(&socket, || {
-            build_manager(&cfg, &socket, args)
-        })
+        return match cant_host::daemon::run_daemon_supervised_with_http(
+            &socket,
+            http_listen,
+            || build_manager(&cfg, &socket, args),
+        )
         .await?
         {
             cant_host::daemon::DaemonExit::Shutdown => Ok(std::process::ExitCode::SUCCESS),
@@ -526,6 +551,28 @@ async fn run_top(cli: Cli) -> Result<std::process::ExitCode, String> {
 
 async fn run(cli: Cli) -> Result<(), String> {
     let cfg = std::cell::LazyCell::new(CantConfig::load);
+    let url_env = if cli.socket.is_none() {
+        cli.url.clone().or_else(|| {
+            std::env::var("CANT_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+    } else {
+        None
+    };
+    let endpoint = match url_env {
+        Some(raw) => DaemonEndpoint::parse_http(&raw)?,
+        None => DaemonEndpoint::Unix(cli.socket.clone().unwrap_or_else(default_socket_path)),
+    };
+    let is_remote_url = matches!(endpoint, DaemonEndpoint::Http(_));
+    let require_local = |cmd: &str| -> Result<(), String> {
+        if is_remote_url {
+            return Err(format!(
+                "`cant {cmd}` requires a local Unix socket; omit `--url` / `CANT_URL`."
+            ));
+        }
+        Ok(())
+    };
     let socket = cli.socket.unwrap_or_else(default_socket_path);
 
     match cli.command {
@@ -539,7 +586,10 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())
         }
         Commands::Skills(SkillCommand::Render { language }) => render_skill(&language),
-        Commands::CheckpointCheck { data_dir } => checkpoint_check::run(&data_dir).await,
+        Commands::CheckpointCheck { data_dir } => {
+            require_local("checkpoint-check")?;
+            checkpoint_check::run(&data_dir).await
+        }
         Commands::Daemon(_) => unreachable!("handled in run_top"),
         Commands::Mcp {
             session,
@@ -548,6 +598,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             language,
             background_tool,
         } => {
+            require_local("mcp")?;
             let configured = guest::configured(&cfg)?;
             if session.is_some() || language == Some(GuestId::Janet) {
                 cfg.require_full_config(GuestId::Janet)?;
@@ -600,33 +651,40 @@ async fn run(cli: Cli) -> Result<(), String> {
             };
             run_mcp_stdio(&socket, options).await
         }
-        Commands::Hook { kind } => match kind {
-            HookCommand::SessionStart { host } => {
-                if hook::should_silence_session_start() {
-                    println!("{{}}");
-                    Ok(())
-                } else {
-                    let effective_strict = hook::resolve_strict(true, cfg.strict);
-                    hook::run_session_start(&socket, host, effective_strict).await
+        Commands::Hook { kind } => {
+            require_local("hook")?;
+            match kind {
+                HookCommand::SessionStart { host } => {
+                    if hook::should_silence_session_start() {
+                        println!("{{}}");
+                        Ok(())
+                    } else {
+                        let effective_strict = hook::resolve_strict(true, cfg.strict);
+                        hook::run_session_start(&socket, host, effective_strict).await
+                    }
                 }
+                HookCommand::PreTool { strict, host } => {
+                    let effective_strict = hook::resolve_strict(strict, cfg.strict);
+                    hook::run_pre_tool(effective_strict, host)
+                }
+                HookCommand::PreInvocation { host } => {
+                    hook::run_pre_invocation(&socket, host).await
+                }
+                HookCommand::PostTool { host } => hook::run_post_tool(&socket, host).await,
+                HookCommand::Stop { host } => hook::run_stop(&socket, host).await,
             }
-            HookCommand::PreTool { strict, host } => {
-                let effective_strict = hook::resolve_strict(strict, cfg.strict);
-                hook::run_pre_tool(effective_strict, host)
+        }
+        Commands::Ping => {
+            match send_endpoint_request(&endpoint, &DaemonRequest::Ping, None).await {
+                Ok(resp) => {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    Ok(())
+                }
+                Err(e) => Err(e),
             }
-            HookCommand::PreInvocation { host } => hook::run_pre_invocation(&socket, host).await,
-            HookCommand::PostTool { host } => hook::run_post_tool(&socket, host).await,
-            HookCommand::Stop { host } => hook::run_stop(&socket, host).await,
-        },
-        Commands::Ping => match send_daemon_request(&socket, &DaemonRequest::Ping).await {
-            Ok(resp) => {
-                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-                Ok(())
-            }
-            Err(e) => Err(e),
-        },
+        }
         Commands::Status { json } => {
-            match send_daemon_request(&socket, &DaemonRequest::Status).await {
+            match send_endpoint_request(&endpoint, &DaemonRequest::Status, None).await {
                 Ok(DaemonResponse::Status { status }) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&status).unwrap());
@@ -677,8 +735,12 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Commands::Peers { all } => {
-            match send_daemon_request(&socket, &DaemonRequest::ListPeers { include_stale: all })
-                .await
+            match send_endpoint_request(
+                &endpoint,
+                &DaemonRequest::ListPeers { include_stale: all },
+                None,
+            )
+            .await
             {
                 Ok(DaemonResponse::Peers { peers }) => {
                     if peers.is_empty() {
@@ -710,12 +772,13 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Channels { session, action } => {
             match action.unwrap_or(ChannelsCommand::List { all: false }) {
                 ChannelsCommand::List { all } => {
-                    match send_daemon_request(
-                        &socket,
+                    match send_endpoint_request(
+                        &endpoint,
                         &DaemonRequest::ListChannels {
                             session_id: session,
                             include_closed: all,
                         },
+                        None,
                     )
                     .await
                     {
@@ -761,7 +824,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                         channel_id: channel_id.clone(),
                         member_id: member_id.clone(),
                     };
-                    match send_daemon_request(&socket, &request).await? {
+                    match send_endpoint_request(&endpoint, &request, None).await? {
                         DaemonResponse::Ok => {
                             println!("Removed {member_id} from {channel_id}.");
                             Ok(())
@@ -771,13 +834,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                     }
                 }
                 ChannelsCommand::Read { channel, limit } => {
-                    match send_daemon_request(
-                        &socket,
+                    match send_endpoint_request(
+                        &endpoint,
                         &DaemonRequest::ChannelRead {
                             channel,
                             session_id: session,
                             limit,
                         },
+                        None,
                     )
                     .await
                     {
@@ -813,8 +877,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             let cwd = std::env::current_dir()
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned());
-            match send_daemon_request(
-                &socket,
+            match send_endpoint_request(
+                &endpoint,
                 &DaemonRequest::ChannelSend {
                     reply_capabilities: vec![],
                     target,
@@ -823,6 +887,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     handle: Some(handle),
                     cwd,
                 },
+                None,
             )
             .await
             {
@@ -843,12 +908,13 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Commands::Pool { action, status } => {
+            require_local("pool")?;
             let action = action.unwrap_or(pool_cli::PoolCommand::Status(status));
             pool_cli::run(&socket, cfg.clone(), action).await
         }
         Commands::Storage { action } => match action.unwrap_or(StorageCommand::Status) {
             StorageCommand::Status => {
-                match send_daemon_request(&socket, &DaemonRequest::StorageStatus).await {
+                match send_endpoint_request(&endpoint, &DaemonRequest::StorageStatus, None).await {
                     Ok(DaemonResponse::StorageStatus { status }) => {
                         let mb = |b: u64| format!("{:.2} MiB", b as f64 / (1024.0 * 1024.0));
                         println!(
@@ -956,7 +1022,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
             }
             StorageCommand::Gc { dry_run } => {
-                match send_daemon_request(&socket, &DaemonRequest::StorageGc { dry_run }).await {
+                match send_endpoint_request(&endpoint, &DaemonRequest::StorageGc { dry_run }, None)
+                    .await
+                {
                     Ok(DaemonResponse::StorageGc { report }) => {
                         let mode = if report.dry_run { "dry-run" } else { "applied" };
                         let mb = |b: u64| format!("{:.2} MiB", b as f64 / (1024.0 * 1024.0));
@@ -984,7 +1052,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         },
         Commands::Workspaces => {
-            match send_daemon_request(&socket, &DaemonRequest::ListWorkspaces).await {
+            match send_endpoint_request(&endpoint, &DaemonRequest::ListWorkspaces, None).await {
                 Ok(resp) => {
                     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
                     Ok(())
@@ -1000,7 +1068,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 async {
                     let session_id = if attach {
                         let response =
-                            send_daemon_request(&socket, &DaemonRequest::ListWorkspaces).await?;
+                            send_endpoint_request(&endpoint, &DaemonRequest::ListWorkspaces, None)
+                                .await?;
                         Some(
                             lookup_attached_session(response, None, session, None)
                                 .await?
@@ -1009,8 +1078,12 @@ async fn run(cli: Cli) -> Result<(), String> {
                     } else {
                         session
                     };
-                    match send_daemon_request(&socket, &DaemonRequest::ListJobs { session_id })
-                        .await
+                    match send_endpoint_request(
+                        &endpoint,
+                        &DaemonRequest::ListJobs { session_id },
+                        None,
+                    )
+                    .await
                     {
                         Ok(DaemonResponse::Jobs { jobs }) => {
                             if jobs.is_empty() {
@@ -1033,13 +1106,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .await
             }
             JobsCommand::Tail { id, max_bytes } => {
-                match send_daemon_request(
-                    &socket,
+                match send_endpoint_request(
+                    &endpoint,
                     &DaemonRequest::JobTail {
                         id,
                         max_bytes,
                         session_id: None,
                     },
+                    None,
                 )
                 .await
                 {
@@ -1063,12 +1137,13 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
             }
             JobsCommand::Cancel { id } => {
-                match send_daemon_request(
-                    &socket,
+                match send_endpoint_request(
+                    &endpoint,
                     &DaemonRequest::CancelJob {
                         id: id.clone(),
                         session_id: None,
                     },
+                    None,
                 )
                 .await
                 {
@@ -1082,10 +1157,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         },
-        Commands::Shutdown(args) => stop_daemon(&socket, args.mode(StopMode::Immediate))
-            .await
-            .map(|()| println!("Cant daemon shut down.")),
+        Commands::Shutdown(args) => {
+            require_local("shutdown")?;
+            stop_daemon(&socket, args.mode(StopMode::Immediate))
+                .await
+                .map(|()| println!("Cant daemon shut down."))
+        }
         Commands::Restart(args) => {
+            require_local("restart")?;
             // Don't stop a working daemon if its replacement cannot select a guest.
             guest::prepare(&cfg, &socket)?;
             restart_daemon(
@@ -1110,6 +1189,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             origin,
             code,
         } => {
+            require_local("repl")?;
             let configured = guest::configured(&cfg)?;
             let selected = language.unwrap_or(configured);
             if selected.requires_checkpoints() {
@@ -1662,21 +1742,58 @@ mod tests {
         }
     }
 
+    async fn read_mock_http_rpc(stream: &mut tokio::net::UnixStream) -> DaemonRequest {
+        use tokio::io::AsyncReadExt;
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            let n = stream.read(&mut b).await.unwrap();
+            assert_ne!(n, 0, "unexpected EOF reading mock HTTP headers");
+            head.push(b[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let len: usize = String::from_utf8_lossy(&head)
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+            .expect("missing Content-Length");
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn write_mock_http_resp(stream: &mut tokio::net::UnixStream, resp: &DaemonResponse) {
+        use tokio::io::AsyncWriteExt;
+        let body = serde_json::to_vec(resp).unwrap();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
     #[tokio::test]
     async fn repl_connection_keeps_running_only_after_discovery() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncReadExt;
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("fixture.sock");
         let connection = Connection::for_guests(&socket, GuestId::Janet, GuestId::Monty);
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let fixture = async {
             for guest in ["monty", "janet"] {
-                let mut io = BufReader::new(listener.accept().await.unwrap().0);
-                let mut line = String::new();
-                io.read_line(&mut line).await.unwrap();
+                let mut io = listener.accept().await.unwrap().0;
                 assert!(matches!(
-                    serde_json::from_str(&line),
-                    Ok(DaemonRequest::Ping)
+                    read_mock_http_rpc(&mut io).await,
+                    DaemonRequest::Ping
                 ));
                 let pong = DaemonResponse::Pong {
                     version: "demo".into(),
@@ -1685,12 +1802,12 @@ mod tests {
                     drivers: vec![],
                     supervised: false,
                 };
-                let frame = format!("{}\n", serde_json::to_string(&pong).unwrap());
-                io.get_mut().write_all(frame.as_bytes()).await.unwrap();
+                write_mock_http_resp(&mut io, &pong).await;
+                let mut trailing = [0u8; 16];
                 assert_eq!(
-                    io.read_line(&mut line).await.unwrap(),
+                    io.read(&mut trailing).await.unwrap(),
                     0,
-                    "unexpected second frame: {line}"
+                    "unexpected second request"
                 );
             }
         };
@@ -1742,7 +1859,6 @@ mod tests {
 
     #[tokio::test]
     async fn stale_attach_does_not_retry_or_relist() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("fixture.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -1756,21 +1872,13 @@ mod tests {
         };
         let fixture = async {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut line = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut line)
-                .await
-                .unwrap();
-            assert!(
-                matches!(serde_json::from_str::<DaemonRequest>(&line).unwrap(),
+            assert!(matches!(read_mock_http_rpc(&mut stream).await,
                 DaemonRequest::ReplAttached { key, workspace_id, request: ReplRequest::Reset }
-                    if workspace_id == "ws-original" && key.session_id == "pi-active" && key.cwd == "/workspace/demo" && key.language == "janet")
-            );
+                    if workspace_id == "ws-original" && key.session_id == "pi-active" && key.cwd == "/workspace/demo" && key.language == "janet"));
             let reply = DaemonResponse::Error {
                 message: "stale".into(),
             };
-            let frame = format!("{}\n", serde_json::to_string(&reply).unwrap());
-            stream.write_all(frame.as_bytes()).await.unwrap();
+            write_mock_http_resp(&mut stream, &reply).await;
         };
         let request = send_repl(
             Connection::Auto(&socket, GuestId::Janet),

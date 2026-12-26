@@ -24,7 +24,7 @@ impl AdapterHub {
         &self,
         sessions: &SessionManager,
         attach: ManagedAttach,
-        outbound: mpsc::Sender<DaemonResponse>,
+        outbound: mpsc::Sender<WsServerFrame>,
     ) -> Result<Arc<AdapterSession>, String> {
         // Validate outside admission and hub locks. A connection only owns
         // a child token; replacing it must not cancel its parent launch.
@@ -48,7 +48,7 @@ impl AdapterHub {
     fn prepare_managed(
         &self,
         attach: ManagedAttach,
-        outbound: mpsc::Sender<DaemonResponse>,
+        outbound: mpsc::Sender<WsServerFrame>,
         closed: CancellationToken,
     ) -> Result<Registration, String> {
         let session = Arc::new(AdapterSession {

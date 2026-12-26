@@ -244,21 +244,6 @@ async fn reset_between_admission_and_result_suppresses_only_managed_completion()
         .is_empty());
 }
 
-async fn written(mut resp: DaemonResponse) -> (Result<(), String>, String) {
-    use tokio::io::AsyncReadExt;
-    let (server, mut client) = UnixStream::pair().unwrap();
-    let mut bytes = String::new();
-    let (sent, read) = tokio::join!(
-        async {
-            let (_, mut writer) = server.into_split();
-            write_response(&mut writer, &mut resp).await
-        },
-        client.read_to_string(&mut bytes)
-    );
-    read.unwrap();
-    (sent, bytes)
-}
-
 #[tokio::test]
 async fn display_fallback_keeps_the_exact_plain_frame_on_all_three_carriers() {
     let display = activity_display(TEST_MONTY, true, &reply()).unwrap();
@@ -289,9 +274,10 @@ async fn display_fallback_keeps_the_exact_plain_frame_on_all_three_carriers() {
     };
     let mut direct = reply();
     direct.raw_value.as_mut().unwrap()["extra"] = json!("");
+
+    // 1. Direct DaemonResponse carriers (Repl & SessionActivities).
     for mut resp in [
         DaemonResponse::Repl(direct),
-        DaemonResponse::Event(event),
         DaemonResponse::SessionActivities {
             session_id: "demo".into(),
             activities: vec![row.clone(), row],
@@ -303,9 +289,6 @@ async fn display_fallback_keeps_the_exact_plain_frame_on_all_three_carriers() {
                 DaemonResponse::Repl(_) => {
                     wire["rawValue"].as_object_mut().unwrap().remove("display");
                 }
-                DaemonResponse::Event(_) => {
-                    wire.as_object_mut().unwrap().remove("display");
-                }
                 _ => {
                     for row in wire["activities"].as_array_mut().unwrap() {
                         row.as_object_mut().unwrap().remove("display");
@@ -314,30 +297,55 @@ async fn display_fallback_keeps_the_exact_plain_frame_on_all_three_carriers() {
             }
             wire
         };
-        let small = response_frame(&mut resp).unwrap();
+        let small = encode_daemon_response(&mut resp).unwrap();
         assert!(small.contains("display/v1"));
         let size = serde_json::to_vec(&plain(&resp)).unwrap().len();
         let pad = "x".repeat(DEFAULT_MAX_PROTOCOL_BYTES - size);
         match &mut resp {
             DaemonResponse::Repl(r) => r.raw_value.as_mut().unwrap()["extra"] = json!(pad),
-            DaemonResponse::Event(DaemonEvent::SessionActivity { code, .. }) => *code = Some(pad),
             DaemonResponse::SessionActivities { activities, .. } => activities[0].code = Some(pad),
             _ => unreachable!(),
         }
         let expected = plain(&resp);
-        assert!(encode_frame(&resp, DEFAULT_MAX_PROTOCOL_BYTES).is_err());
-        let (result, frame) = written(resp).await;
-        result.unwrap();
-        assert_eq!(frame.len(), DEFAULT_MAX_PROTOCOL_BYTES + 1);
-        assert!(frame.ends_with('\n'));
+        assert!(serde_json::to_string(&resp).unwrap().len() > DEFAULT_MAX_PROTOCOL_BYTES);
+        let frame = encode_daemon_response(&mut resp).unwrap();
+        assert_eq!(frame.len(), DEFAULT_MAX_PROTOCOL_BYTES);
         assert_eq!(serde_json::from_str::<Value>(&frame).unwrap(), expected);
     }
-    // Even without the annotation the payload cannot fit. Nothing was sent.
+
+    // 2. WebSocket Event carrier (SessionActivity).
+    {
+        let mut ws_frame = WsServerFrame::Event {
+            seq: Some(1),
+            event,
+        };
+        let plain = |f: &WsServerFrame| {
+            let mut wire = serde_json::to_value(f).unwrap();
+            wire["event"].as_object_mut().unwrap().remove("display");
+            wire
+        };
+        let small = encode_ws_frame(&mut ws_frame).unwrap();
+        assert!(small.contains("display/v1"));
+        let size = serde_json::to_vec(&plain(&ws_frame)).unwrap().len();
+        let pad = "x".repeat(DEFAULT_MAX_PROTOCOL_BYTES - size);
+        if let WsServerFrame::Event {
+            event: DaemonEvent::SessionActivity { code, .. },
+            ..
+        } = &mut ws_frame
+        {
+            *code = Some(pad);
+        }
+        let expected = plain(&ws_frame);
+        assert!(serde_json::to_string(&ws_frame).unwrap().len() > DEFAULT_MAX_PROTOCOL_BYTES);
+        let frame = encode_ws_frame(&mut ws_frame).unwrap();
+        assert_eq!(frame.len(), DEFAULT_MAX_PROTOCOL_BYTES);
+        assert_eq!(serde_json::from_str::<Value>(&frame).unwrap(), expected);
+    }
+
+    // Even without the annotation the payload cannot fit.
     let mut too_big = reply();
     too_big
         .text
         .push_str(&"x".repeat(DEFAULT_MAX_PROTOCOL_BYTES));
-    let (result, frame) = written(DaemonResponse::Repl(too_big)).await;
-    assert!(result.is_err());
-    assert!(frame.is_empty());
+    assert!(encode_daemon_response(&mut DaemonResponse::Repl(too_big)).is_err());
 }

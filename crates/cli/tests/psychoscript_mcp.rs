@@ -6,14 +6,13 @@ use cant_protocol::daemon::{
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     os::unix::fs::{symlink, PermissionsExt},
     process::Stdio,
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
     process::Command,
     time::{sleep, timeout},
 };
@@ -144,22 +143,35 @@ async fn exercise() -> std::io::Result<()> {
     );
 
     // A global provider can receive callbacks only as the live MCP caller.
-    let mut provider = BufReader::new(UnixStream::connect(&socket).await?).lines();
+    let mut provider = cant_host::transport::client::WsClient::connect_unix(&socket)
+        .await
+        .map_err(io::Error::other)?;
     let attach = json!({
-        "type":"attach_adapter", "adapter_id":"demo", "session_id":"workbench", "scope":"global",
-        "capabilities":[{
-            "toolName":"board/receipt", "apiPath":["board","receipt"], "description":"Record a receipt",
-            "paramsSchema":{"type":"object","properties":{"id":{"type":"string"},"summary":{"type":"string"}},"additionalProperties":false}
-        }]
+        "kind":"request", "id":"attach-1",
+        "request": {
+            "type":"attach_adapter", "adapter_id":"demo", "session_id":"workbench", "scope":"global",
+            "capabilities":[{
+                "toolName":"board/receipt", "apiPath":["board","receipt"], "description":"Record a receipt",
+                "paramsSchema":{"type":"object","properties":{"id":{"type":"string"},"summary":{"type":"string"}},"additionalProperties":false}
+            }]
+        }
     });
     provider
-        .get_mut()
-        .write_all(format!("{attach}\n").as_bytes())
-        .await?;
-    let ack: Response = serde_json::from_str(&provider.next_line().await?.unwrap()).unwrap();
-    assert!(
-        matches!(ack, Response::AdapterAttached { rejected_capabilities, .. } if rejected_capabilities.is_empty())
-    );
+        .send_raw_text(attach.to_string())
+        .await
+        .map_err(io::Error::other)?;
+    let ack = provider
+        .recv_frame()
+        .await
+        .map_err(io::Error::other)?
+        .unwrap();
+    assert!(matches!(
+        ack,
+        cant_protocol::daemon::WsServerFrame::Response {
+            response: Response::AdapterAttached { rejected_capabilities, .. },
+            ..
+        } if rejected_capabilities.is_empty()
+    ));
     let invoke = json!({"code":"cant().board.receipt({id:'r1',summary:'verified'})"});
 
     for (driver, other) in [("agy", "codex"), ("codex", "agy")] {
@@ -239,27 +251,31 @@ async fn exercise() -> std::io::Result<()> {
         {
             let req = eval(&mut mcp, invoke.clone());
             tokio::pin!(req);
-            let line = tokio::select! {
-                line = provider.next_line() => line?.unwrap(),
+            let frame = tokio::select! {
+                frame = provider.recv_frame() => frame.map_err(io::Error::other)?.unwrap(),
                 early = &mut req => panic!("Expected a callback: {early}"),
             };
-            let Response::InvokeCapability {
+            let cant_protocol::daemon::WsServerFrame::InvokeCapability {
                 caller_session_id,
                 call_id,
                 tool_name,
                 args,
-            } = serde_json::from_str(&line).unwrap()
+            } = frame
             else {
-                panic!("{line}");
+                panic!("{frame:?}");
             };
             assert_eq!(caller_session_id.as_deref(), Some(session_id.as_str()));
             assert_eq!(tool_name, "board/receipt");
             assert_eq!(args, json!({"id":"r1","summary":"verified"}));
-            let result = json!({"type":"adapter_result","call_id":call_id,"ok":true,"value":43});
             provider
-                .get_mut()
-                .write_all(format!("{result}\n").as_bytes())
-                .await?;
+                .send_frame(&cant_protocol::daemon::WsClientFrame::AdapterResult {
+                    call_id,
+                    ok: true,
+                    value: Some(json!(43)),
+                    error: None,
+                })
+                .await
+                .map_err(io::Error::other)?;
             assert_ok(req.await, "⇒ 43");
         }
 

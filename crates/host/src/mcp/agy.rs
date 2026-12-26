@@ -202,22 +202,21 @@ mod tests {
         };
         for accepted in [true, false] {
             let server = async {
-                let mut io = BufReader::new(listener.accept().await.unwrap().0);
-                let mut line = String::new();
-                io.read_line(&mut line).await.unwrap();
+                use crate::transport::client::test_http::{
+                    assert_eof, read_http_rpc, write_http_json,
+                };
+                let mut io = listener.accept().await.unwrap().0;
                 assert!(matches!(
-                    serde_json::from_str(&line),
+                    serde_json::from_value::<DaemonRequest>(read_http_rpc(&mut io).await),
                     Ok(DaemonRequest::Ping)
                 ));
                 let pong = json!({"type":"pong", "languages":["janet"], "version":"test", "pid":1, "drivers":[]});
-                write_json_line(io.get_mut(), &pong).await.unwrap();
-                line.clear();
-                io.read_line(&mut line).await.unwrap();
+                write_http_json(&mut io, &pong).await;
                 let DaemonRequest::CheckAgyLaunchV1 {
                     session_id,
                     cwd,
                     launch,
-                } = serde_json::from_str(&line).unwrap()
+                } = serde_json::from_value(read_http_rpc(&mut io).await).unwrap()
                 else {
                     panic!("expected launch preflight")
                 };
@@ -229,19 +228,15 @@ mod tests {
                 } else {
                     json!({"type":"error", "message":"stale"})
                 };
-                write_json_line(io.get_mut(), &ack).await.unwrap();
-                line.clear();
-                io.read_line(&mut line).await.unwrap();
+                write_http_json(&mut io, &ack).await;
                 if accepted {
                     assert!(matches!(
-                        serde_json::from_str(&line),
+                        serde_json::from_value::<DaemonRequest>(read_http_rpc(&mut io).await),
                         Ok(DaemonRequest::ListWorkspaces)
                     ));
-                    write_json_line(io.get_mut(), &json!({"type":"workspaces","workspaces":[]}))
-                        .await
-                        .unwrap();
+                    write_http_json(&mut io, &json!({"type":"workspaces","workspaces":[]})).await;
                 } else {
-                    assert!(line.is_empty());
+                    assert_eof(&mut io).await;
                 }
             };
             let (result, ()) = tokio::time::timeout(DISCOVERY_TIMEOUT, async {

@@ -1,10 +1,172 @@
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
-use std::net::Shutdown;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+fn rt() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    })
+}
+
+fn try_http_rpc(socket: &Path, message: &Value, timeout: Duration) -> Result<Value, String> {
+    let mut stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    let body = serde_json::to_vec(message).map_err(|e| e.to_string())?;
+    let head = format!(
+        "POST /v2/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.write_all(&body).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "missing HTTP header terminator".to_string())?;
+    serde_json::from_slice(&raw[split + 4..]).map_err(|e| e.to_string())
+}
+
+fn read_http_rpc_sync(stream: &mut UnixStream) -> Value {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    let header_end = loop {
+        stream.read_exact(&mut byte).unwrap();
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            break buf.len();
+        }
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).unwrap();
+    let len = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn write_http_json_sync(stream: &mut UnixStream, value: &Value) {
+    let body = serde_json::to_vec(value).unwrap();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&body).unwrap();
+}
+
+struct WsConn(cant_host::transport::client::WsClient);
+
+impl WsConn {
+    fn connect(socket: &Path) -> Self {
+        let ws = rt()
+            .block_on(cant_host::transport::client::WsClient::connect_unix(socket))
+            .unwrap();
+        Self(ws)
+    }
+
+    fn sync(socket: &Path, session_id: Option<&str>, include_channel_updates: bool) -> Self {
+        let mut conn = Self::connect(socket);
+        let frame = cant_protocol::daemon::WsClientFrame::Sync {
+            epoch: None,
+            since: None,
+            session_id: session_id.map(String::from),
+            include_channels: true,
+            include_channel_updates,
+            include_workspace_pool: true,
+            include_output: true,
+        };
+        rt().block_on(conn.0.send_frame(&frame)).unwrap();
+        loop {
+            match rt().block_on(conn.0.recv_frame()).unwrap().unwrap() {
+                cant_protocol::daemon::WsServerFrame::Synced { .. } => break,
+                cant_protocol::daemon::WsServerFrame::Event { .. } => {}
+                other => panic!("unexpected frame before Synced: {other:?}"),
+            }
+        }
+        conn
+    }
+
+    fn request_json(socket: &Path, req: Value) -> (Value, Self) {
+        let mut conn = Self::connect(socket);
+        let env = json!({"kind": "request", "id": "r1", "request": req});
+        rt().block_on(conn.0.send_raw_text(env.to_string()))
+            .unwrap();
+        match rt().block_on(conn.0.recv_frame()).unwrap().unwrap() {
+            cant_protocol::daemon::WsServerFrame::Response { response, .. } => {
+                (serde_json::to_value(response).unwrap(), conn)
+            }
+            other => panic!("expected WS Response frame, got {other:?}"),
+        }
+    }
+
+    fn next_event(&mut self) -> Value {
+        match rt()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(15), self.0.recv_frame()).await
+            })
+            .expect("timed out waiting for WS event")
+            .unwrap()
+            .expect("WS closed unexpectedly")
+        {
+            cant_protocol::daemon::WsServerFrame::Event { event, .. } => {
+                serde_json::to_value(event).unwrap()
+            }
+            other => panic!("expected WS Event frame, got {other:?}"),
+        }
+    }
+
+    fn next_frame_json(&mut self) -> Value {
+        let frame = rt()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(15), self.0.recv_frame()).await
+            })
+            .expect("timed out waiting for WS frame")
+            .unwrap()
+            .expect("WS closed unexpectedly");
+        serde_json::to_value(frame).unwrap()
+    }
+
+    fn send_json(&mut self, value: &Value) {
+        rt().block_on(self.0.send_raw_text(value.to_string()))
+            .unwrap();
+    }
+
+    fn wait_closed(&mut self) {
+        loop {
+            match rt().block_on(async {
+                tokio::time::timeout(Duration::from_secs(15), self.0.recv_frame()).await
+            }) {
+                Ok(Ok(None)) | Ok(Err(_)) => return,
+                Ok(Ok(Some(_))) => continue,
+                Err(_) => panic!("timed out waiting for WS close"),
+            }
+        }
+    }
+
+    fn close(mut self) {
+        rt().block_on(self.0.close());
+    }
+}
 
 struct TestDir(PathBuf);
 impl TestDir {
@@ -22,9 +184,11 @@ impl TestDir {
 impl Drop for TestDir {
     fn drop(&mut self) {
         let socket = self.0.join("cant.sock");
-        if let Ok(mut stream) = UnixStream::connect(socket) {
-            let _ = stream.write_all(b"{\"type\":\"shutdown\"}\n");
-        }
+        let _ = try_http_rpc(
+            &socket,
+            &json!({"type": "shutdown"}),
+            Duration::from_secs(2),
+        );
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -50,23 +214,15 @@ fn cli(socket: &Path, cmd: &str) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
-fn request(socket: &Path, kind: &str) -> (Value, BufReader<UnixStream>) {
+fn request(socket: &Path, kind: &str) -> (Value, ()) {
     exchange(socket, json!({"type": kind}))
 }
-fn exchange(socket: &Path, message: Value) -> (Value, BufReader<UnixStream>) {
-    let stream = UnixStream::connect(socket).unwrap();
+fn exchange(socket: &Path, message: Value) -> (Value, ()) {
     // REPL requests may cold-start a debug runner on slower CI hosts.
-    stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .unwrap();
-    let mut reader = BufReader::new(stream);
-    writeln!(reader.get_mut(), "{message}").unwrap();
-    (read_frame(&mut reader), reader)
-}
-fn read_frame(reader: &mut BufReader<UnixStream>) -> Value {
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    serde_json::from_str(&line).unwrap()
+    (
+        try_http_rpc(socket, &message, Duration::from_secs(15)).unwrap(),
+        (),
+    )
 }
 #[test]
 fn repl_ignores_non_unicode_environment_entries() {
@@ -234,13 +390,9 @@ fn shutdown_retries_acknowledged_but_missed_wakeup() {
     let server = std::thread::spawn(move || {
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
-                "shutdown"
-            );
-            stream.write_all(b"{\"type\":\"ok\"}\n").unwrap();
+            let req = read_http_rpc_sync(&mut stream);
+            assert_eq!(req["type"], "shutdown");
+            write_http_json_sync(&mut stream, &json!({"type": "ok"}));
         }
         // Leave a stale socket behind, as if the daemon exited abruptly.
     });
@@ -259,8 +411,8 @@ fn single_shutdown_frame_with_subscribers() {
     cli(&socket, "ping");
     let subscribers = subscribers(&socket);
     assert_eq!(request(&socket, "shutdown").0["type"], "ok");
-    for mut reader in subscribers {
-        assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
+    for mut sub in subscribers {
+        sub.wait_closed();
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while socket.exists() {
@@ -272,14 +424,8 @@ fn single_shutdown_frame_with_subscribers() {
     }
 }
 
-fn subscribers(socket: &Path) -> Vec<BufReader<UnixStream>> {
-    (0..3)
-        .map(|_| {
-            let (reply, reader) = request(socket, "subscribe");
-            assert_eq!(reply["type"], "ok");
-            reader
-        })
-        .collect()
+fn subscribers(socket: &Path) -> Vec<WsConn> {
+    (0..3).map(|_| WsConn::sync(socket, None, false)).collect()
 }
 
 #[test]
@@ -292,8 +438,8 @@ fn restart_idle_then_live_with_subscribers() {
     let subscribers = subscribers(&socket);
     cli(&socket, "restart");
     assert_ne!(old, pid());
-    for mut reader in subscribers {
-        assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
+    for mut sub in subscribers {
+        sub.wait_closed();
     }
     cli(&socket, "shutdown");
     assert!(!socket.exists());
@@ -318,17 +464,15 @@ fn drain_flags_validate_and_legacy_daemon_never_receives_implicit_force() {
     }
     let listener = UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
-        let mut client = BufReader::new(listener.accept().unwrap().0);
+        let mut client = listener.accept().unwrap().0;
         assert_eq!(
-            read_frame(&mut client),
+            read_http_rpc_sync(&mut client),
             json!({"type":"drain_shutdown","drain_ms":30000,"restart":true})
         );
-        writeln!(
-            client.get_mut(),
-            "{}",
-            json!({"type":"error","message":"unknown request"})
-        )
-        .unwrap();
+        write_http_json_sync(
+            &mut client,
+            &json!({"type":"error","message":"unknown request"}),
+        );
     });
     let output = cli_command(&socket).arg("restart").output().unwrap();
     server.join().unwrap();
@@ -373,7 +517,7 @@ echo closed > eof
     pi
 }
 
-fn blocked_turn(dir: &TestDir) -> (PathBuf, Value, Value, Value, BufReader<UnixStream>) {
+fn blocked_turn(dir: &TestDir) -> (PathBuf, Value, Value, Value, WsConn) {
     let socket = dir.0.join("cant.sock");
     let pi = mock_pi(dir);
     assert!(cli_command(&socket)
@@ -387,7 +531,7 @@ fn blocked_turn(dir: &TestDir) -> (PathBuf, Value, Value, Value, BufReader<UnixS
     let room =
         rpc(json!({"type":"channel_open", "name":"demo", "cwd":dir.0}))["channel"]["id"].clone();
     let sid = rpc(json!({"type":"session_start", "driver":"pi", "cwd":dir.0, "handle":"helper", "channel":room}))["session"]["id"].clone();
-    let (_, mut events) = request(&socket, "subscribe");
+    let mut events = WsConn::sync(&socket, None, false);
     assert_eq!(
         rpc(json!({"type":"channel_send", "target":room, "body":"@helper draft"}))["type"],
         "channel_sent"
@@ -400,9 +544,9 @@ fn blocked_turn(dir: &TestDir) -> (PathBuf, Value, Value, Value, BufReader<UnixS
     (socket, room, sid, permission, events)
 }
 
-fn next_permission(events: &mut BufReader<UnixStream>) -> Value {
+fn next_permission(events: &mut WsConn) -> Value {
     loop {
-        let event = read_frame(events);
+        let event = events.next_event();
         if event["event"] == "session_permission_requested" {
             return event["request"]["requestId"].clone();
         }
@@ -414,18 +558,8 @@ fn wait_for_ping(socket: &Path) -> Value {
     // a reply from the replacement without using the auto-starting CLI.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let pong: Value = loop {
-        if let Ok(mut stream) = UnixStream::connect(socket) {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut line = String::new();
-            if stream.write_all(b"{\"type\":\"ping\"}\n").is_ok()
-                && BufReader::new(stream)
-                    .read_line(&mut line)
-                    .is_ok_and(|n| n > 0)
-            {
-                break serde_json::from_str(&line).unwrap();
-            }
+        if let Ok(reply) = try_http_rpc(socket, &json!({"type": "ping"}), Duration::from_secs(2)) {
+            break reply;
         }
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
@@ -530,11 +664,11 @@ fn steward_controls_via_janet_and_rpc_restart_only_the_test_daemon() {
         "true",
     );
     loop {
-        let event = read_frame(&mut events);
+        let event = events.next_event();
         if event["event"] == "client_signal" {
             assert_eq!(
                 event,
-                json!({"type":"event", "event":"client_signal", "target":"web", "kind":"refresh",
+                json!({"event":"client_signal", "target":"web", "kind":"refresh",
                 "from_session_id":sid, "from_handle":"lead", "channel_id":room, "reason":"assets updated"})
             );
             break;
@@ -568,7 +702,7 @@ fn steward_controls_via_janet_and_rpc_restart_only_the_test_daemon() {
     );
     allow(first);
     allow(next_permission(&mut events));
-    while events.read_line(&mut String::new()).unwrap() != 0 {}
+    events.wait_closed();
     let pong = wait_for_ping(&socket);
     assert_ne!(pong["pid"], old_pid);
     assert_eq!(
@@ -589,8 +723,7 @@ fn drain_keeps_permissions_and_accepted_queue_live_but_rejects_fresh_work() {
             "error"
         );
     }
-    let (snapshot, mut control) =
-        exchange(&socket, json!({"type":"drain_shutdown", "drain_ms":30000}));
+    let (snapshot, _) = exchange(&socket, json!({"type":"drain_shutdown", "drain_ms":30000}));
     assert_eq!(snapshot["total"], 2, "{snapshot}");
     assert_eq!(snapshot["queued"], 1);
     assert_eq!(snapshot["sessions"][0]["pending_permissions"], 1);
@@ -630,14 +763,7 @@ fn drain_keeps_permissions_and_accepted_queue_live_but_rejects_fresh_work() {
     );
     assert!(!lines.contains("draft") && !lines.contains(dir.0.to_str().unwrap()));
     assert!(restart.try_wait().unwrap().is_none());
-    writeln!(
-        control.get_mut(),
-        "{}",
-        json!({"type":"drain_shutdown", "drain_ms":3600000})
-    )
-    .unwrap();
-    let later = read_frame(&mut control);
-    drop(control);
+    let later = rpc(json!({"type":"drain_shutdown", "drain_ms":3600000}));
     assert!(later["remaining_ms"].as_u64().unwrap() < snapshot["remaining_ms"].as_u64().unwrap());
     let allow = |id| {
         assert_eq!(
@@ -723,13 +849,7 @@ fn channels_update_accepts_janet_keywords_and_keeps_the_caller_scoped() {
     cli(&socket, "ping");
     let run = |code| eval_for(&socket, "cli-demo", code);
     assert_eq!(run(r#"(channels/open :name "garden")"#)["status"], "ok");
-    let (ack, mut updates) = exchange(
-        &socket,
-        json!({
-            "type":"subscribe", "session_id":"session-a", "include_channel_updates":true
-        }),
-    );
-    assert_eq!(ack["type"], "ok");
+    let mut updates = WsConn::sync(&socket, Some("session-a"), true);
     assert_eval(
         run(r##"
             (def updated (channels/update "#garden" :name "grove" :topic "planting"
@@ -742,7 +862,7 @@ fn channels_update_accepts_janet_keywords_and_keeps_the_caller_scoped() {
     );
     // The outsider's next event must be for a different public room.
     assert_eq!(run(r#"(channels/open :name "meadow")"#)["status"], "ok");
-    assert_eq!(read_frame(&mut updates)["channel"]["name"], "meadow");
+    assert_eq!(updates.next_event()["channel"]["name"], "meadow");
     assert_eval(
         run(
             r##"(get (channels/update "#grove" :topic "" :visibility :public :pinned false) :pinned)"##,
@@ -750,7 +870,7 @@ fn channels_update_accepts_janet_keywords_and_keeps_the_caller_scoped() {
         1,
         "false",
     );
-    assert_eq!(read_frame(&mut updates)["channel"]["name"], "grove");
+    assert_eq!(updates.next_event()["channel"]["name"], "grove");
     assert_eq!(
         eval(&socket, r##"(channels/update "#grove" :pinned true)"##)["status"],
         "error"
@@ -1258,8 +1378,8 @@ fn eval_managed(socket: &Path, session: &str, code: &str) -> Value {
     .0
 }
 
-fn attach(socket: &Path, session: &str, id: &str, capabilities: Value) -> BufReader<UnixStream> {
-    let (ack, adapter) = exchange(
+fn attach(socket: &Path, session: &str, id: &str, capabilities: Value) -> WsConn {
+    let (ack, adapter) = WsConn::request_json(
         socket,
         json!({
             "type": "attach_adapter", "session_id": session, "adapter_id": id, "capabilities": capabilities,
@@ -1269,9 +1389,8 @@ fn attach(socket: &Path, session: &str, id: &str, capabilities: Value) -> BufRea
     adapter
 }
 
-fn detach(mut adapter: BufReader<UnixStream>) {
-    adapter.get_ref().shutdown(Shutdown::Write).unwrap();
-    assert_eq!(adapter.read_line(&mut String::new()).unwrap(), 0);
+fn detach(adapter: WsConn) {
+    adapter.close();
 }
 
 fn assert_eval(reply: Value, generation: u64, preview: &str) {
@@ -1288,29 +1407,29 @@ fn fixture_cap(name: &str) -> Value {
     })
 }
 
-fn answer_once(client: &mut BufReader<UnixStream>, tool: &str, check: impl FnOnce()) {
+fn answer_once(client: &mut WsConn, tool: &str, check: impl FnOnce()) {
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let call = read_frame(client);
-            assert_eq!(call["type"], "invoke_capability", "{call}");
+            let call = client.next_frame_json();
+            assert_eq!(call["kind"], "invoke_capability", "{call}");
             assert_eq!(call["tool_name"], tool);
             assert_eq!(call["args"], json!({"value":41}));
             let response =
-                json!({"type":"adapter_result", "call_id":call["call_id"], "ok":true, "value":42});
-            writeln!(client.get_mut(), "{response}").unwrap();
+                json!({"kind":"adapter_result", "call_id":call["call_id"], "ok":true, "value":42});
+            client.send_json(&response);
         });
         check();
     });
 }
 
-fn global_adapter(socket: &Path, id: &str, capabilities: Value) -> BufReader<UnixStream> {
-    let (ack, reader) = exchange(
+fn global_adapter(socket: &Path, id: &str, capabilities: Value) -> WsConn {
+    let (ack, conn) = WsConn::request_json(
         socket,
         json!({"type":"attach_adapter", "adapter_id":id,
         "session_id":"provider", "scope":"global", "capabilities":capabilities}),
     );
     assert_eq!(ack["type"], "adapter_attached", "{ack}");
-    reader
+    conn
 }
 
 // Record persistent runner starts (but not prelude validation subprocesses).
@@ -1644,9 +1763,9 @@ fn monty_reply_methods_are_scoped_to_the_originating_turn() {
     );
     let sid = started["session"]["id"].as_str().unwrap();
     let run = |code| monty_eval(&socket, sid, &[], code);
-    let (_, mut events) = request(&socket, "subscribe");
+    let mut events = WsConn::sync(&socket, None, false);
     for turn in 1..=2 {
-        let (sent, mut client) = exchange(
+        let (sent, mut client) = WsConn::request_json(
             &socket,
             json!({
                 "type":"channel_send", "target":channel, "body":"@helper demo",
@@ -1671,7 +1790,7 @@ fn monty_reply_methods_are_scoped_to_the_originating_turn() {
             )["type"],
             "ok"
         );
-        assert!(client.fill_buf().unwrap().is_empty());
+        client.close();
     }
 }
 
@@ -1883,18 +2002,9 @@ fn plain_build_janet_daemon_evaluates_and_checkpoints_via_runtime_fd_pin() {
 fn wait_for_pong_with_new_pid(socket: &Path, old_pid: u64) -> Value {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
-        if let Ok(stream) = UnixStream::connect(socket) {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut reader = BufReader::new(stream);
-            if writeln!(reader.get_mut(), "{{\"type\":\"ping\"}}").is_ok() {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) > 0 {
-                    if let Ok(resp) = serde_json::from_str::<Value>(&line) {
-                        if resp["type"] == "pong" && resp["pid"].as_u64() != Some(old_pid) {
-                            return resp;
-                        }
-                    }
-                }
+        if let Ok(resp) = try_http_rpc(socket, &json!({"type": "ping"}), Duration::from_secs(2)) {
+            if resp["type"] == "pong" && resp["pid"].as_u64() != Some(old_pid) {
+                return resp;
             }
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -2198,14 +2308,7 @@ fn ephemeral_channel_create_promote_discard_over_live_daemon_socket() {
     let slug = slug.trim_matches('-');
     let viewer = format!("kea-{}", if slug.is_empty() { "human" } else { slug });
 
-    let (sub_ok, mut sub_reader) = exchange(
-        &socket,
-        json!({
-            "type": "subscribe",
-            "include_channel_updates": true
-        }),
-    );
-    assert_eq!(sub_ok["type"], "ok");
+    let mut sub_reader = WsConn::sync(&socket, None, true);
 
     // 1. Open ephemeral channel with initial message.
     let (opened, _) = exchange(
@@ -2295,8 +2398,8 @@ fn ephemeral_channel_create_promote_discard_over_live_daemon_socket() {
 
     let mut saw_deleted = false;
     for _ in 0..16 {
-        let frame = read_frame(&mut sub_reader);
-        if frame["type"] == "channel_deleted" && frame["channel_id"] == discard_id {
+        let event = sub_reader.next_event();
+        if event["event"] == "channel_deleted" && event["channel_id"] == discard_id {
             saw_deleted = true;
             break;
         }
@@ -2714,7 +2817,7 @@ fn cli_force_restart_interrupts_active_drain_under_supervisor() {
         json!({"type":"session_start", "driver":"pi", "cwd":dir.0, "handle":"helper", "channel":room}),
     )["session"]["id"]
         .clone();
-    let (_, mut events) = request(&socket, "subscribe");
+    let mut events = WsConn::sync(&socket, None, false);
     assert_eq!(
         rpc(json!({"type":"channel_send", "target":room, "body":"@helper block"}))["type"],
         "channel_sent"

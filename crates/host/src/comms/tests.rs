@@ -3183,7 +3183,7 @@ fn private_room_owner_and_invitation_survive_detach_and_store_reload() {
 
 #[tokio::test]
 async fn private_room_ui_requires_aware_adapter_and_sends_trusted_context_id() {
-    use cant_protocol::daemon::{AdapterScope, DaemonResponse, ExternalCapabilitySpec};
+    use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
     let hub = crate::adapter::AdapterHub::new();
     let ctx = test_ctx(Arc::new(CommsHub::new()), "viewer", "/workspace/demo");
     let spec = ExternalCapabilitySpec {
@@ -3220,7 +3220,7 @@ async fn private_room_ui_requires_aware_adapter_and_sends_trusted_context_id() {
     let cap = hub.capabilities_for_session(&ctx.session_id).pop().unwrap();
     let call = cap.call(&ctx, json!({"caller_session_id":"owner"}));
     let receive = async {
-        let Some(DaemonResponse::InvokeCapability {
+        let Some(cant_protocol::daemon::WsServerFrame::InvokeCapability {
             caller_session_id,
             call_id,
             ..

@@ -1,6 +1,6 @@
 # Client Protocol: Mounted Helpers, Previews, Documents & Live Capabilities
 
-This document covers the local daemon socket protocols used by trusted clients and workbenches (such as Kea) to extend the REPL, render structured previews, publish room documents, and handle dynamic capability updates.
+This document covers the daemon client protocols used by trusted clients and workbenches (such as Kea) over [Cant Protocol v2](protocol-v2.md) (HTTP/1.1 `POST /v2/rpc` and RFC 6455 WebSocket `GET /v2/ws` on Unix sockets or opt-in loopback TCP) to extend the REPL, render structured previews, publish room documents, and handle dynamic capability updates.
 
 ## Public room visits
 
@@ -40,7 +40,7 @@ Each room holds up to 32 documents, retaining 20 revisions each (256 KiB of comp
 
 ## Reply-client capabilities
 
-A room client can advertise up to 16 `reply_capabilities` on `channel_send` and keep the sending socket open for sequential reverse calls. The first call binds the socket to that live reply turn; other turns and overlapping calls are refused. Answer each `InvokeCapability` with its matching `AdapterResult`. A disconnect, mismatched response, turn end, 20-second call timeout, or five-minute socket lifetime ends the sequence. There is no automatic retry. Older clients or daemons may close after one call. Saving a procedure never saves permission to call it.
+A room client can advertise up to 16 `reply_capabilities` on a `channel_send` request sent over `GET /v2/ws` and keep the WebSocket open for sequential reverse calls. The first call binds the socket to that live reply turn; other turns and overlapping calls are refused. Answer each `InvokeCapability` with its matching `AdapterResult`. A disconnect, mismatched response, turn end, 20-second call timeout, or five-minute socket lifetime ends the sequence. There is no automatic retry. Older clients or daemons may close after one call. Saving a procedure never saves permission to call it.
 
 ## Earlier context rotation (optional)
 
@@ -49,8 +49,8 @@ A trusted global `attach_adapter` client may set `rotation_policy_v1: true`. Onl
 At the existing automatic checkpoint boundary Cant may ask whether to rotate **early**. Example request and reply on that connection:
 
 ```json
-{"type":"rotation_policy_v1","call_id":"example","session_id":"demo","channel_id":"room","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}
-{"type":"adapter_result","call_id":"example","ok":true,"value":{"rotate":true}}
+{"kind":"rotation_policy_v1","call_id":"example","session_id":"demo","channel_id":"room","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}
+{"kind":"adapter_result","call_id":"example","ok":true,"value":{"rotate":true}}
 ```
 
 Counts are unsigned 64-bit integers from this turn's exact sample. `effective_window` is the smaller of the context window and any driver, configured or observed ceiling. `threshold` is the enabled native percentage (1–99). No transcript, prompt, model or paths are sent. Only successful non-direct turns in open, unarchived, public, non-ephemeral home rooms qualify. Manual rotation takes precedence. Native threshold and harness compaction triggers never wait for the adapter; disabled auto-rotation stays disabled.

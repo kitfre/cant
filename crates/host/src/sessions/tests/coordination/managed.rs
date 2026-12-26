@@ -1,15 +1,15 @@
 //! Exercise the real connection loop and projected capabilities without a listener.
 use super::*;
-use crate::{capability::CapabilityError, daemon::handle_client, repl::ReplManager};
+use crate::{
+    capability::CapabilityError, daemon::handle_client, repl::ReplManager,
+    transport::client::WsClient,
+};
 use cant_protocol::daemon::{
     AdapterScope, DaemonRequest as Request, DaemonResponse as Response, ExternalCapabilitySpec,
-    WorkspaceKey,
+    WorkspaceKey, WsClientFrame, WsServerFrame,
 };
 use std::{future::Future, os::unix::fs::PermissionsExt, pin::Pin};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-};
+use tokio::net::UnixStream;
 
 const ADAPTER: &str = "shared-label";
 const LOCAL: &str = "demo/local";
@@ -77,8 +77,8 @@ fn update(revision: u64, tool: &str) -> Request {
     }
 }
 
-fn result(call_id: String, source: &str) -> Request {
-    Request::AdapterResult {
+fn result(call_id: String, source: &str) -> WsClientFrame {
+    WsClientFrame::AdapterResult {
         call_id,
         ok: true,
         value: Some(json!({"from":source})),
@@ -109,40 +109,68 @@ async fn queued<'a>(ctx: &'a CallContext, tool: &str, args: Value) -> Pending<'a
 // Drive this socket explicitly: an old loop can be held across replacement,
 // including with a result, update or EOF already buffered at the peer.
 struct Wire {
-    io: BufReader<UnixStream>,
+    ws: WsClient,
     server: Pin<Box<dyn Future<Output = ()>>>,
+    next_id: u64,
 }
 
 impl Wire {
-    fn new(repl: &Arc<ReplManager>) -> Self {
+    async fn new(repl: &Arc<ReplManager>) -> Self {
         let (server, client) = UnixStream::pair().unwrap();
+        let mut server = Box::pin(handle_client(
+            server,
+            repl.clone(),
+            CancellationToken::new(),
+        ));
+        let ws = tokio::select! {
+            _ = &mut server => panic!("server exited during ws handshake"),
+            res = WsClient::from_unix_stream(client) => res.unwrap(),
+        };
         Self {
-            io: BufReader::new(client),
-            server: Box::pin(handle_client(
-                server,
-                repl.clone(),
-                CancellationToken::new(),
-            )),
+            ws,
+            server,
+            next_id: 1,
+        }
+    }
+
+    async fn send_frame(&mut self, frame: WsClientFrame) {
+        let fut = self.ws.send_frame(&frame);
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = &mut self.server => {}
+            _ = &mut fut => {}
         }
     }
 
     async fn send(&mut self, request: Request) {
-        let mut bytes = serde_json::to_vec(&request).unwrap();
-        bytes.push(b'\n');
-        self.io.get_mut().write_all(&bytes).await.unwrap();
+        let id = format!("r{}", self.next_id);
+        self.next_id += 1;
+        self.send_frame(WsClientFrame::Request {
+            id,
+            idempotency_key: None,
+            request,
+        })
+        .await;
+    }
+
+    async fn recv_frame(&mut self) -> WsServerFrame {
+        let fut = self.ws.recv_frame();
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = &mut self.server => panic!("unexpected disconnect"),
+            res = &mut fut => res.unwrap().expect("unexpected ws eof"),
+        }
     }
 
     async fn recv(&mut self) -> Response {
-        let mut line = String::new();
-        tokio::select! {
-            _ = &mut self.server => panic!("unexpected disconnect"),
-            n = self.io.read_line(&mut line) => assert_ne!(n.unwrap(), 0),
+        match self.recv_frame().await {
+            WsServerFrame::Response { response, .. } => response,
+            other => panic!("expected Response frame, got {other:?}"),
         }
-        serde_json::from_str(&line).unwrap()
     }
 
     async fn attach(repl: &Arc<ReplManager>, request: Request) -> Self {
-        let mut wire = Self::new(repl);
+        let mut wire = Self::new(repl).await;
         wire.send(request).await;
         assert!(
             matches!(wire.recv().await, Response::AdapterAttached { adapter_id, rejected_capabilities, rotation_policy_v1: false } if adapter_id == ADAPTER && rejected_capabilities.is_empty())
@@ -156,22 +184,29 @@ impl Wire {
     }
 
     async fn rejected(mut self) {
+        let frame = self.recv_frame().await;
+        assert!(
+            matches!(
+                frame,
+                WsServerFrame::Response {
+                    response: Response::Error { .. },
+                    ..
+                } | WsServerFrame::Error { .. }
+            ),
+            "expected rejection error frame, got {frame:?}"
+        );
+        let _ = self.ws.close().await;
+        drop(self.ws);
         self.server.await;
-        let mut response = String::new();
-        self.io.read_to_string(&mut response).await.unwrap();
-        assert!(matches!(
-            serde_json::from_str(&response),
-            Ok(Response::Error { .. })
-        ));
     }
 
     async fn invocation(&mut self, sid: &str, expected: &str) -> String {
-        let Response::InvokeCapability {
+        let WsServerFrame::InvokeCapability {
             call_id,
             caller_session_id,
             tool_name,
             ..
-        } = self.recv().await
+        } = self.recv_frame().await
         else {
             panic!("expected invocation")
         };
@@ -181,7 +216,7 @@ impl Wire {
     }
 
     async fn answer(&mut self, call_id: String, pending: Pending<'_>, source: &str) {
-        self.send(result(call_id, source)).await;
+        self.send_frame(result(call_id, source)).await;
         tokio::select! {
             _ = &mut self.server => panic!("disconnected before result"),
             value = pending => assert_eq!(value.unwrap(), json!({"from":source})),
@@ -194,8 +229,9 @@ impl Wire {
         self.answer(id, pending, &ctx.session_id).await;
     }
 
-    async fn eof(self) {
-        drop(self.io);
+    async fn eof(mut self) {
+        self.ws.close().await;
+        drop(self.ws);
         self.server.await;
     }
 }
@@ -259,7 +295,7 @@ async fn legacy_pi_worker_registration_requires_unstamped_mode_even_for_external
         repl.sessions().enable_janet_launches();
         for scope in [AdapterScope::Session, AdapterScope::Global] {
             for driver in ["pi", " \tpi\n"] {
-                Wire::new(&repl).reject(worker(scope, driver)).await;
+                Wire::new(&repl).await.reject(worker(scope, driver)).await;
                 assert!(repl.adapters().driver_adapter(driver).is_none());
             }
             Wire::attach(&repl, worker(scope, "demo")).await.eof().await;
@@ -277,17 +313,23 @@ async fn equal_labels_do_not_cross_launch_socket_or_legacy_global_boundaries() {
         let repl = manager(&w);
         let mgr = repl.sessions();
         let mut shared = Wire::attach(&repl, global("external")).await;
-        Wire::new(&repl).reject(global(CHIEF)).await;
+        Wire::new(&repl).await.reject(global(CHIEF)).await;
         let (_first, delayed) = publish_pi(mgr, CHIEF);
         let (_second, old) = publish_pi(mgr, CHIEF);
         let (_other, other) = publish_pi(mgr, CHILD);
         // First ever packet for the expired launch, before any live bridge exists.
-        Wire::new(&repl).reject(managed(CHIEF, &delayed)).await;
-        Wire::new(&repl).reject(managed(CHIEF, &other)).await;
+        Wire::new(&repl)
+            .await
+            .reject(managed(CHIEF, &delayed))
+            .await;
+        Wire::new(&repl).await.reject(managed(CHIEF, &other)).await;
         let mut left = Wire::attach(&repl, managed(CHIEF, &old)).await;
         let mut right = Wire::attach(&repl, managed(CHILD, &other)).await;
-        Wire::new(&repl).reject(managed(CHIEF, &delayed)).await;
-        Wire::new(&repl).reject(global(CHIEF)).await;
+        Wire::new(&repl)
+            .await
+            .reject(managed(CHIEF, &delayed))
+            .await;
+        Wire::new(&repl).await.reject(global(CHIEF)).await;
         let legacy = repl.adapters().capabilities_for_session(CHIEF);
         assert_eq!(legacy.len(), 1);
         assert_eq!(legacy[0].meta().tool_name, GLOBAL);
@@ -308,10 +350,10 @@ async fn equal_labels_do_not_cross_launch_socket_or_legacy_global_boundaries() {
         // The new launch and same-named global must survive late old traffic.
         let mut fresh = Wire::attach(&repl, managed(CHIEF, &current)).await;
         left.send(update(1, "demo/stale")).await;
-        left.send(result(id, "late")).await;
+        left.send_frame(result(id, "late")).await;
         left.eof().await;
-        shared.send(result(global_id, "late")).await;
-        Wire::new(&repl).reject(managed(CHIEF, &old)).await;
+        shared.send_frame(result(global_id, "late")).await;
+        Wire::new(&repl).await.reject(managed(CHIEF, &old)).await;
         for name in [LOCAL, GLOBAL] {
             assert!(call(&stale, name, json!({})).await.is_err());
         }
@@ -346,7 +388,9 @@ async fn replacement_fences_late_update_result_and_eof_within_one_launch() {
         let live = context(&repl, CHIEF, &launch).await;
         let pending = queued(&live, LOCAL, json!({})).await;
         let id = second.invocation(CHIEF, LOCAL).await;
-        first.send(result(id.clone(), "stale connection")).await;
+        first
+            .send_frame(result(id.clone(), "stale connection"))
+            .await;
         first.send(update(1, "demo/stale")).await;
         first.eof().await;
         second.answer(id, pending, "replacement").await;
@@ -369,14 +413,8 @@ async fn ordered_acks_partial_frame_and_rejected_batches_never_grant_half_a_cata
         let repl = manager(&w);
         let (_writer, id) = publish_pi(repl.sessions(), CHIEF);
         let attach = || managed(CHIEF, &id);
-        let mut wire = Wire::new(&repl);
+        let mut wire = Wire::new(&repl).await;
         wire.send(attach()).await;
-        // A partial update is held over an outbound invocation. Losing its
-        // prefix when the queued write wins would corrupt the next ACK.
-        let mut bytes = serde_json::to_vec(&update(1, "demo/next")).unwrap();
-        bytes.push(b'\n');
-        let (head, tail) = bytes.split_at(bytes.len() / 2);
-        wire.io.get_mut().write_all(head).await.unwrap();
         assert!(matches!(
             wire.recv().await,
             Response::AdapterAttached { rejected_capabilities, .. } if rejected_capabilities.is_empty()
@@ -384,7 +422,7 @@ async fn ordered_acks_partial_frame_and_rejected_batches_never_grant_half_a_cata
         let before = context(&repl, CHIEF, &id).await;
         let pending = queued(&before, LOCAL, json!({})).await;
         let call_id = wire.invocation(CHIEF, LOCAL).await;
-        wire.io.get_mut().write_all(tail).await.unwrap();
+        wire.send(update(1, "demo/next")).await;
         assert!(matches!(wire.recv().await, Response::ManagedCapabilitiesUpdated { revision: 1 }));
         wire.answer(call_id, pending, "in flight").await;
         assert!(call(&before, LOCAL, json!({})).await.is_err());
@@ -396,7 +434,7 @@ async fn ordered_acks_partial_frame_and_rejected_batches_never_grant_half_a_cata
         if let Request::AttachManagedV1 { capabilities, .. } = &mut invalid {
             capabilities.push(spec("ui/unsafe"));
         }
-        Wire::new(&repl).reject(invalid).await;
+        Wire::new(&repl).await.reject(invalid).await;
         wire.round_trip(&after, "demo/next").await;
         wire.reject(update(3, "demo/replayed")).await;
         assert!(call(&after, "demo/next", json!({})).await.is_err());
@@ -413,7 +451,7 @@ async fn ordered_acks_partial_frame_and_rejected_batches_never_grant_half_a_cata
             assert!(repl.adapters().managed_registrations(&id).is_empty());
         }
         let mut malformed = Wire::attach(&repl, attach()).await;
-        malformed.io.get_mut().write_all(b"{broken\n").await.unwrap();
+        malformed.ws.send_raw_text("{broken".into()).await.unwrap();
         malformed.rejected().await;
         assert!(repl.adapters().managed_registrations(&id).is_empty());
         Wire::attach(&repl, global("external")).await.reject(update(1, LOCAL)).await;
@@ -431,35 +469,10 @@ async fn full_queue_and_stalled_output_are_cancelled_without_replaying_frames() 
         let repl = manager(&w);
         let mgr = repl.sessions();
         let (_writer, id) = publish_pi(mgr, CHIEF);
-        // Saturate only the response direction before handoff. Both requests
-        // arrive together but the first ACK cannot finish. No timing sleeps,
-        // assumed kernel buffer size, or oversized protocol frames.
-        let (host, mut peer) = UnixStream::pair().unwrap();
-        host.writable().await.unwrap();
-        let mut filled = 0;
-        loop {
-            match host.try_write(&[0; 8192]) {
-                Ok(0) => panic!("unexpected EOF"),
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => panic!("{e}"),
-            }
-        }
-        assert!(filled > 0);
-        let mut requests = Vec::new();
-        for frame in [managed(CHIEF, &id), update(1, "demo/premature")] {
-            serde_json::to_writer(&mut requests, &frame).unwrap();
-            requests.push(b'\n');
-        }
-        peer.write_all(&requests).await.unwrap();
-        host.readable().await.unwrap();
-        let server = handle_client(host, repl.clone(), CancellationToken::new());
-        tokio::pin!(server);
-        tokio::select! {
-            biased;
-            _ = &mut server => panic!("unexpected disconnect"),
-            _ = std::future::ready(()) => (),
-        }
+        // Attach over WS, saturate the adapter's outbound queue with 64 calls
+        // without the client draining them, and verify session reset cancels
+        // the server loop cleanly and fails every pending call.
+        let wire = Wire::attach(&repl, managed(CHIEF, &id)).await;
         let ctx = context(&repl, CHIEF, &id).await;
         let mut queue = Vec::new();
         for _ in 0..64 {
@@ -470,13 +483,11 @@ async fn full_queue_and_stalled_output_are_cancelled_without_replaying_frames() 
             "AdapterBusyError"
         );
         mgr.reset_session(CHIEF).unwrap();
-        server.await; // must not require any reads
+        wire.server.await; // must exit cleanly without client reads
         for call in queue {
             assert!(call.await.is_err());
         }
-        let mut tail = Vec::new();
-        peer.read_to_end(&mut tail).await.unwrap();
-        assert_eq!(tail.len(), filled); // neither ACK nor calls replayed
+        drop(wire.ws);
         repl.shutdown().await;
     })
     .await

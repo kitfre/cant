@@ -22,7 +22,7 @@ struct Disk {
     mgr: ReplManager,
     key: WorkspaceKey,
     session: Arc<AdapterSession>,
-    rx: mpsc::Receiver<DaemonResponse>,
+    rx: mpsc::Receiver<cant_protocol::daemon::WsServerFrame>,
     calls: Vec<Value>,
     on_call: fn(&Value),
 }
@@ -110,7 +110,7 @@ impl Disk {
             tokio::select! {
                 reply = &mut run => return reply.unwrap(),
                 Some(msg) = self.rx.recv() => {
-                    let DaemonResponse::InvokeCapability { call_id, tool_name, args, .. } = msg else {
+                    let cant_protocol::daemon::WsServerFrame::InvokeCapability { call_id, tool_name, args, .. } = msg else {
                         panic!("unexpected synthetic message")
                     };
                     assert_eq!(tool_name, "demo.read");
@@ -306,7 +306,7 @@ async fn cancellation_after_dispatch_fences_the_previous_image() {
         tokio::pin!(call);
         tokio::select! {
             reply = &mut call => panic!("no synthetic invocation: {}", reply.unwrap().text),
-            msg = a.rx.recv() => assert!(matches!(msg, Some(DaemonResponse::InvokeCapability { .. }))),
+            msg = a.rx.recv() => assert!(matches!(msg, Some(cant_protocol::daemon::WsServerFrame::InvokeCapability { .. }))),
         }
         // Cancel after the external effect was accepted, before returning it.
     }
@@ -331,7 +331,7 @@ async fn queued_operations_cannot_follow_reset_into_the_new_epoch() {
             reply = &mut call => panic!("no synthetic invocation: {}", reply.unwrap().text),
             msg = d.rx.recv() => msg.unwrap(),
         };
-        let DaemonResponse::InvokeCapability { call_id, .. } = msg else {
+        let cant_protocol::daemon::WsServerFrame::InvokeCapability { call_id, .. } = msg else {
             panic!()
         };
         let reset = d.mgr.run(d.key.clone(), ReplRequest::Reset);
@@ -645,7 +645,7 @@ async fn readonly_metadata_op_respects_drain_ticket_gate() {
             _ = &mut call => panic!("call finished before capability reply"),
             msg = timeout(Duration::from_secs(10), d.rx.recv()) => msg.unwrap().unwrap(),
         };
-        let DaemonResponse::InvokeCapability { call_id, .. } = msg else {
+        let cant_protocol::daemon::WsServerFrame::InvokeCapability { call_id, .. } = msg else {
             panic!()
         };
         // Queue inspect while eval holds the workspace lock so select_janet admits it first.

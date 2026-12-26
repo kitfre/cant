@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { CantClient, resolveCantBinary, type DaemonEvent } from "./client.ts";
 import { collectForwardedEnv } from "./index.ts";
+import { encodeWsFrame, wsAcceptKey } from "./v2-wire.ts";
 
 test("binary selection honors explicit paths then PATH, without consulting checkout targets", async (t) => {
 	assert.equal(resolveCantBinary({}), "cant");
@@ -38,11 +39,33 @@ test("pin exactly one known language and never silently renegotiate after a swit
 	await assert.rejects(client.toolInfo({ language: "monty" }), /expected monty.*janet/);
 });
 
+function acceptTestWs(conn: import("node:net").Socket, onReady: () => void) {
+	let head = "";
+	const onData = (chunk: Buffer) => {
+		head += chunk.toString("latin1");
+		const idx = head.indexOf("\r\n\r\n");
+		if (idx < 0) return;
+		conn.off("data", onData);
+		const key = /sec-websocket-key:\s*([^\r\n]+)/i.exec(head.slice(0, idx))?.[1]?.trim() ?? "";
+		conn.write(
+			`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${wsAcceptKey(key)}\r\n\r\n`,
+		);
+		onReady();
+	};
+	conn.on("data", onData);
+}
+
 test("attachAdapter rejects immediately when daemon returns an error frame (e.g. stale daemon)", async () => {
 	const sock = join(tmpdir(), `cant-stale-test-${randomUUID().slice(0, 8)}.sock`);
 	const server = createServer((conn) => {
-		conn.once("data", () => {
-			conn.write(`${JSON.stringify({ type: "error", message: "Invalid request: unknown variant `attach_adapter`" })}\n`);
+		acceptTestWs(conn, () => {
+			conn.once("data", () => {
+				const payload = Buffer.from(
+					JSON.stringify({ kind: "error", message: "Invalid request: unknown variant `attach_adapter`" }),
+					"utf8",
+				);
+				conn.write(encodeWsFrame(0x1, payload, false));
+			});
 		});
 	});
 	await new Promise<void>((resolve) => server.listen(sock, resolve));
@@ -71,8 +94,11 @@ test("subscribe notifies onClose when daemon drops the connection after ack, but
 	const conns: import("node:net").Socket[] = [];
 	const server = createServer((conn) => {
 		conns.push(conn);
-		conn.once("data", () => {
-			conn.write(`${JSON.stringify({ type: "ok" })}\n`);
+		acceptTestWs(conn, () => {
+			conn.once("data", () => {
+				const payload = Buffer.from(JSON.stringify({ kind: "synced", epoch: "e1", seq: 0 }), "utf8");
+				conn.write(encodeWsFrame(0x1, payload, false));
+			});
 		});
 	});
 	await new Promise<void>((resolve) => server.listen(sock, resolve));

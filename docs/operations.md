@@ -92,6 +92,14 @@ sum(timings)'
 
 For an interactive session, insert `cant repl` before `cant shutdown`. If the demo stops early, shut down its daemon with `cant --socket /path/to/demo/cant.sock shutdown` before deleting the temporary directory.
 
+### Transport & HTTP/WebSocket access (Protocol v2)
+
+Cant speaks [Protocol v2](protocol-v2.md) — unified HTTP/1.1 (`GET /v2/health`, `POST /v2/rpc`) and RFC 6455 WebSocket (`GET /v2/ws`) — over its default `0600` Unix domain socket, and optionally over a loopback TCP listener:
+
+- **Enable loopback TCP:** set `http.listen = "127.0.0.1:7420"` in `config.json`, pass `cant daemon --listen 127.0.0.1:7420`, or set `CANT_HTTP_LISTEN=127.0.0.1:7420`.
+- **Loopback-only safety guard:** until scoped capability tokens ship (tracked in [docs/protocol-v2.md](protocol-v2.md)), non-loopback addresses (such as `0.0.0.0`) are rejected at startup. For remote/phone clients today, tunnel over SSH (`ssh -L 7420:127.0.0.1:7420 ...`) or Tailscale Serve.
+- **Target an HTTP daemon from the CLI:** pass `--url http://127.0.0.1:7420` or set `CANT_URL` for stateless RPC commands (`ping`, `status`, `peers`, `channels`, `say`, `storage`, `workspaces`, `jobs`). Local-only commands (`mcp`, `hook`, `pool`, `repl`, `shutdown`, `restart`) require the local Unix socket.
+
 ### Isolation, troubleshooting & custom clients
 
 - **Parallel daemons:** Use `--socket PATH` or `CANT_SOCKET` to target a daemon. A different socket alone does **not** isolate durable state — give each daemon its own absolute `CANT_CONFIG`, `CANT_SOCKET`, and `CANT_DATA_DIR`. Working files and user permissions are still shared.

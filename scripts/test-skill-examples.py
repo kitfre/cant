@@ -22,12 +22,27 @@ def fences(path, language, heading):
 
 
 def rpc(path, **message):
+    body = json.dumps(message).encode()
+    req = (
+        f"POST /v2/rpc HTTP/1.1\r\nHost: localhost\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode() + body
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(30)
         client.connect(str(path))
-        client.sendall(json.dumps(message).encode() + b"\n")
-        with client.makefile("rb") as replies:
-            return json.loads(replies.readline())
+        client.sendall(req)
+        chunks = []
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    raw = b"".join(chunks)
+    _, sep, payload = raw.partition(b"\r\n\r\n")
+    if not sep:
+        raise RuntimeError(f"malformed HTTP response from {path}")
+    return json.loads(payload)
 
 
 # These are fixtures, not guide snippets. Only --check-runtime starts jobs or writes room data.

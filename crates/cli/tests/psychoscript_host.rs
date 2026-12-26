@@ -14,19 +14,12 @@ use cant_host::{
 };
 use cant_lang_janet::JanetLanguage;
 use cant_lang_psychoscript::PsychoScriptLanguage;
-use cant_protocol::{
-    daemon::{
-        AdapterScope, BounceAction, DaemonEvent, DaemonRequest as Request,
-        DaemonResponse as Response, ReplLaunchId, ReplRequest, ReplToolResponse, SessionStatus,
-        WorkspaceKey,
-    },
-    runner::{encode_frame, DEFAULT_MAX_PROTOCOL_BYTES},
+use cant_protocol::daemon::{
+    AdapterScope, BounceAction, DaemonEvent, DaemonRequest as Request, DaemonResponse as Response,
+    ReplLaunchId, ReplRequest, ReplToolResponse, SessionStatus, WorkspaceKey,
 };
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-};
+use tokio::net::UnixStream;
 
 fn psychoscript() -> Arc<dyn GuestLanguage> {
     let runner = RunnerExecutable::pin_sibling_psychoscript(Path::new(env!("CARGO_BIN_EXE_cant")))
@@ -358,12 +351,10 @@ done
     }
 }
 
-async fn exchange(stream: &mut BufReader<UnixStream>, request: Request) -> Response {
-    let frame = encode_frame(&request, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
-    stream.write_all(frame.as_bytes()).await.unwrap();
-    let mut line = String::new();
-    stream.read_line(&mut line).await.unwrap();
-    serde_json::from_str(&line).unwrap()
+async fn exchange(stream: &mut UnixStream, request: Request) -> Response {
+    cant_host::transport::client::http_rpc_keepalive_on_unix_stream(stream, &request)
+        .await
+        .unwrap()
 }
 
 async fn live_launch(mgr: &ReplManager, root: &Path, key: &WorkspaceKey) -> ReplLaunchId {
@@ -398,7 +389,7 @@ async fn managed_stewards_start_list_and_prompt_a_peer() {
         let mgr = Arc::new(open(&root, Guests::Mixed, 8));
         let server = tokio::spawn(run_daemon_with_guard(guard, mgr.clone()));
         let rpc = async |req| {
-            let mut stream = BufReader::new(UnixStream::connect(&socket).await.unwrap());
+            let mut stream = UnixStream::connect(&socket).await.unwrap();
             exchange(&mut stream, req).await
         };
         // Direct starts need the socket installed by the daemon's startup task.
@@ -548,7 +539,7 @@ async fn managed_pi_pins_both_guests_across_cold_restart() {
     let root = tmp.path().canonicalize().unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let socket = root.join("cant.sock");
-    let connect = async || BufReader::new(UnixStream::connect(&socket).await.unwrap());
+    let connect = async || UnixStream::connect(&socket).await.unwrap();
     let rpc = async |req| exchange(&mut connect().await, req).await;
     let bounce = async |channel_id: String| {
         let preview = rpc(Request::ChannelBouncePreview {
@@ -608,7 +599,7 @@ async fn managed_pi_pins_both_guests_across_cold_restart() {
                 disabled_namespaces: vec![],
                 session_id: None,
             };
-            let ping = async |wire: &mut BufReader<UnixStream>| {
+            let ping = async |wire: &mut UnixStream| {
                 let pong = exchange(wire, Request::Ping).await;
                 assert!(matches!(pong, Response::Pong { languages, .. } if languages == ["janet"]));
             };
@@ -644,21 +635,36 @@ async fn managed_pi_pins_both_guests_across_cold_restart() {
             .unwrap();
             key.session_id = session.id;
             let launch = live_launch(&mgr, &root, &key).await;
-            let mut adapter = connect().await;
-            let ack = exchange(
-                &mut adapter,
-                Request::AttachManagedV1 {
-                    session_id: key.session_id.clone(),
-                    launch: launch.clone(),
-                    adapter_id: "demo".into(),
-                    scope: AdapterScope::Session,
-                    private_room_aware: false,
-                    capabilities: vec![],
-                    worker_driver: None,
-                },
-            )
-            .await;
-            assert!(matches!(ack, Response::AdapterAttached { .. }), "{ack:?}");
+            let mut adapter = cant_host::transport::client::WsClient::connect_unix(&socket)
+                .await
+                .unwrap();
+            adapter
+                .send_frame(&cant_protocol::daemon::WsClientFrame::Request {
+                    id: "attach-1".into(),
+                    idempotency_key: None,
+                    request: Request::AttachManagedV1 {
+                        session_id: key.session_id.clone(),
+                        launch: launch.clone(),
+                        adapter_id: "demo".into(),
+                        scope: AdapterScope::Session,
+                        private_room_aware: false,
+                        capabilities: vec![],
+                        worker_driver: None,
+                    },
+                })
+                .await
+                .unwrap();
+            let ack = adapter.recv_frame().await.unwrap().unwrap();
+            assert!(
+                matches!(
+                    ack,
+                    cant_protocol::daemon::WsServerFrame::Response {
+                        response: Response::AdapterAttached { .. },
+                        ..
+                    }
+                ),
+                "{ack:?}"
+            );
 
             let eval_at = |key, launch, code: &str| Request::ReplManagedV1 {
                 key,
@@ -805,7 +811,7 @@ async fn mixed_settings_route_rooms_but_never_repin_pi() {
         (mgr, server)
     };
     let rpc = async |req| {
-        let mut stream = BufReader::new(UnixStream::connect(&socket).await.unwrap());
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
         exchange(&mut stream, req).await
     };
     let settings = async |req| match rpc(req).await {

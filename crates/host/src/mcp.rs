@@ -1930,12 +1930,11 @@ mod tests {
     }
 
     async fn exchange(listener: &tokio::net::UnixListener, response: Value) -> Value {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut io = BufReader::new(stream);
-        let mut line = String::new();
-        io.read_line(&mut line).await.unwrap();
-        write_json_line(io.get_mut(), &response).await.unwrap();
-        serde_json::from_str(&line).unwrap()
+        use crate::transport::client::test_http;
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let req = test_http::read_http_rpc(&mut stream).await;
+        test_http::write_http_json(&mut stream, &response).await;
+        req
     }
 
     fn pong(languages: &[&str]) -> Value {
@@ -2030,18 +2029,15 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 let g = Arc::clone(&gate_srv);
                 tokio::spawn(async move {
-                    let (r, mut w) = stream.into_split();
-                    let mut br = BufReader::new(r);
-                    let mut line = String::new();
-                    let _ = br.read_line(&mut line).await;
-                    assert_eq!(
-                        serde_json::from_str::<Value>(&line).unwrap()["key"]["language"],
-                        "monty"
-                    );
-                    if line.contains("\"s1\"") {
+                    use crate::transport::client::test_http::{read_http_rpc, write_http_json};
+                    let mut stream = stream;
+                    let req = read_http_rpc(&mut stream).await;
+                    assert_eq!(req["key"]["language"], "monty");
+                    let sid = req["key"]["sessionId"].as_str().unwrap_or("");
+                    if sid == "s1" {
                         // s1 blocks until s2 arrives concurrently!
                         g.notified().await;
-                    } else if line.contains("\"s2\"") {
+                    } else if sid == "s2" {
                         g.notify_one();
                     }
                     let resp = DaemonResponse::Repl(cant_protocol::daemon::ReplToolResponse {
@@ -2054,9 +2050,7 @@ mod tests {
                         raw_value: None,
                         completion_names: Vec::new(),
                     });
-                    let frame = format!("{}\n", serde_json::to_string(&resp).unwrap());
-                    let _ = w.write_all(frame.as_bytes()).await;
-                    let _ = w.flush().await;
+                    write_http_json(&mut stream, &serde_json::to_value(resp).unwrap()).await;
                 });
             }
         });

@@ -12,11 +12,7 @@ use crate::{
 };
 use cant_protocol::daemon::{DaemonRequest, DaemonResponse, SessionStatus, WorkspaceKey};
 use serde_json::{json, Value};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-    time::timeout,
-};
+use tokio::time::timeout;
 
 pub(super) fn manager(f: &Fixture) -> (Arc<ReplManager>, CallContext) {
     let mut launch = InteractiveLaunchConfig::default();
@@ -1127,29 +1123,49 @@ async fn pool_socket_repl_parity_and_opt_in_snapshots() {
     let socket = f.dir.path().join("daemon.sock");
     let guard = DaemonSocketGuard::bind(&socket).await.unwrap();
     let server = tokio::spawn(run_daemon_with_guard(guard, mgr.clone()));
-    let mut legacy = BufReader::new(UnixStream::connect(&socket).await.unwrap());
+    use crate::transport::client::WsClient;
+    use cant_protocol::daemon::{WsClientFrame, WsServerFrame};
+    let mut legacy = WsClient::connect_unix(&socket).await.unwrap();
     legacy
-        .get_mut()
-        .write_all(b"{\"type\":\"subscribe\"}\n")
+        .send_frame(&WsClientFrame::Sync {
+            epoch: None,
+            since: None,
+            session_id: None,
+            include_channels: true,
+            include_channel_updates: false,
+            include_workspace_pool: false,
+            include_output: true,
+        })
         .await
         .unwrap();
-    let mut line = String::new();
-    legacy.read_line(&mut line).await.unwrap();
-    assert!(line.contains("ok"));
-    let mut events = BufReader::new(UnixStream::connect(&socket).await.unwrap());
-    events
-        .get_mut()
-        .write_all(b"{\"type\":\"subscribe\",\"include_workspace_pool\":true}\n")
+    assert!(matches!(
+        legacy.recv_frame().await.unwrap(),
+        Some(WsServerFrame::Synced { .. })
+    ));
+    let mut stream = WsClient::connect_unix(&socket).await.unwrap();
+    stream
+        .send_frame(&WsClientFrame::Sync {
+            epoch: None,
+            since: None,
+            session_id: None,
+            include_channels: true,
+            include_channel_updates: false,
+            include_workspace_pool: true,
+            include_output: true,
+        })
         .await
         .unwrap();
-    let mut stream = events.lines();
-    assert!(stream.next_line().await.unwrap().unwrap().contains("ok"));
-    assert!(stream
-        .next_line()
-        .await
-        .unwrap()
-        .unwrap()
-        .contains("workspace_pool_updated"));
+    assert!(matches!(
+        stream.recv_frame().await.unwrap(),
+        Some(WsServerFrame::Synced { .. })
+    ));
+    assert!(matches!(
+        stream.recv_frame().await.unwrap(),
+        Some(WsServerFrame::Event {
+            event: cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated { .. },
+            ..
+        })
+    ));
     for repl_acquire in [false, true] {
         let grant = if repl_acquire {
             serde_json::from_value(call(&ctx, "workspaces_acquire", json!({"repo":r})).await)
@@ -1177,18 +1193,20 @@ async fn pool_socket_repl_parity_and_opt_in_snapshots() {
         full.repos[0].slots = vec![snapshot.repos[0].slots[0].clone(); 64];
         full.repos = vec![full.repos[0].clone(); crate::config::MAX_POOL_SLOTS / 64];
         cant_protocol::runner::encode_frame(
-            &DaemonResponse::Event(cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated {
-                snapshot: full,
-            }),
+            &WsServerFrame::Event {
+                seq: Some(1),
+                event: cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated { snapshot: full },
+            },
             cant_protocol::runner::DEFAULT_MAX_PROTOCOL_BYTES,
         )
         .unwrap();
         assert!(!listed.to_string().contains(&grant.lease_id.0));
         timeout(Duration::from_secs(5), async {
             loop {
-                let event = stream.next_line().await.unwrap().unwrap();
-                assert!(!event.contains("leaseId") && !event.contains(&grant.lease_id.0));
-                if event.contains("leased") {
+                let frame = stream.recv_frame().await.unwrap().unwrap();
+                let encoded = serde_json::to_string(&frame).unwrap();
+                assert!(!encoded.contains("leaseId") && !encoded.contains(&grant.lease_id.0));
+                if encoded.contains("leased") {
                     break;
                 }
             }
@@ -1208,24 +1226,42 @@ async fn pool_socket_repl_parity_and_opt_in_snapshots() {
             let latest = pool.snapshot();
             lagged.changed().await.unwrap();
             assert_eq!(*lagged.borrow_and_update(), latest);
-            let mut second = UnixStream::connect(&socket).await.unwrap();
+            let mut second = WsClient::connect_unix(&socket).await.unwrap();
             second
-                .write_all(b"{\"type\":\"subscribe\",\"include_workspace_pool\":true}\n")
+                .send_frame(&WsClientFrame::Sync {
+                    epoch: None,
+                    since: None,
+                    session_id: None,
+                    include_channels: true,
+                    include_channel_updates: false,
+                    include_workspace_pool: true,
+                    include_output: true,
+                })
                 .await
                 .unwrap();
-            let mut second = BufReader::new(second).lines();
-            second.next_line().await.unwrap().unwrap();
-            let frame = second.next_line().await.unwrap().unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&frame).unwrap()["snapshot"],
-                json!(*latest)
-            );
+            assert!(matches!(
+                second.recv_frame().await.unwrap(),
+                Some(WsServerFrame::Synced { .. })
+            ));
+            let WsServerFrame::Event {
+                event: cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated { snapshot },
+                ..
+            } = second.recv_frame().await.unwrap().unwrap()
+            else {
+                panic!("expected initial pool snapshot");
+            };
+            assert_eq!(json!(snapshot), json!(*latest));
             timeout(Duration::from_secs(5), async {
                 loop {
-                    let frame = stream.next_line().await.unwrap().unwrap();
-                    let event: Value = serde_json::from_str(&frame).unwrap();
-                    if event["snapshot"]["rev"] == latest.rev {
-                        break;
+                    let frame = stream.recv_frame().await.unwrap().unwrap();
+                    if let WsServerFrame::Event {
+                        event: cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated { snapshot },
+                        ..
+                    } = frame
+                    {
+                        if snapshot.rev == latest.rev {
+                            break;
+                        }
                     }
                 }
             })
@@ -1284,11 +1320,9 @@ async fn pool_socket_repl_parity_and_opt_in_snapshots() {
             ));
         }
     }
-    assert!(
-        timeout(Duration::from_millis(50), legacy.read_line(&mut line))
-            .await
-            .is_err()
-    );
+    assert!(timeout(Duration::from_millis(50), legacy.recv_frame())
+        .await
+        .is_err());
     crate::daemon::shutdown_daemon(&socket).await.unwrap();
     server.await.unwrap().unwrap();
 }

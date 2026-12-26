@@ -257,12 +257,6 @@ mod tests {
         }
     }
 
-    async fn read(io: &mut BufReader<UnixStream>) -> Value {
-        let mut line = String::new();
-        io.read_line(&mut line).await.unwrap();
-        serde_json::from_str(&line).unwrap()
-    }
-
     fn options(driver: &str, socket: &Path) -> McpOptions {
         let target = Target::select(driver, socket, |k| env(socket, k)).unwrap();
         McpOptions {
@@ -273,17 +267,20 @@ mod tests {
         }
     }
 
-    async fn discover(listener: &UnixListener, language: &str) -> BufReader<UnixStream> {
-        let mut io = BufReader::new(listener.accept().await.unwrap().0);
-        assert_eq!(read(&mut io).await, json!({"type":"ping"}));
-        write_json_line(
-            io.get_mut(),
+    async fn discover(listener: &UnixListener, language: &str) -> UnixStream {
+        use crate::transport::client::test_http;
+        let mut io = listener.accept().await.unwrap().0;
+        assert_eq!(
+            test_http::read_http_rpc(&mut io).await,
+            json!({"type":"ping"})
+        );
+        test_http::write_http_json(
+            &mut io,
             &json!({"type":"pong","languages":["janet"],"version":"test","pid":1,"drivers":[]}),
         )
-        .await
-        .unwrap();
+        .await;
         assert_eq!(
-            read(&mut io).await,
+            test_http::read_http_rpc(&mut io).await,
             json!({"type":"tool_info","language":"psychoscript","disabled_namespaces":[]})
         );
         let info = json!({"type":"tool_info","name":"repl","description":"Demo","input_schema":{
@@ -294,7 +291,7 @@ mod tests {
                 "sessionId":{"type":"string"},"cwd":{"type":"string"}
             }
         }});
-        write_json_line(io.get_mut(), &info).await.unwrap();
+        test_http::write_http_json(&mut io, &info).await;
         io
     }
 
@@ -369,27 +366,28 @@ mod tests {
             json!({"op":"watch", "id":"demo"}),
         ] {
             let server = async {
+                use crate::transport::client::test_http;
                 let mut sub = discover(&listener, "psychoscript").await;
-                assert_eq!(read(&mut sub).await["type"], "check_managed_launch_v1");
-                write_json_line(sub.get_mut(), &json!({"type":"ok"}))
-                    .await
-                    .unwrap();
-                let req = read(&mut sub).await;
-                assert_eq!(req["type"], "subscribe");
-                assert_eq!(req["session_id"], "sess_demo");
-                assert_eq!(req["include_channels"], false);
-                write_json_line(sub.get_mut(), &json!({"type":"ok"}))
-                    .await
-                    .unwrap();
+                assert_eq!(
+                    test_http::read_http_rpc(&mut sub).await["type"],
+                    "check_managed_launch_v1"
+                );
+                test_http::write_http_json(&mut sub, &json!({"type":"ok"})).await;
+                let (mut ws, sync) = test_http::accept_ws_sync(sub).await;
+                assert_eq!(sync["kind"], "sync");
+                assert_eq!(sync["session_id"], "sess_demo");
+                assert_eq!(sync["include_channels"], false);
 
                 // Stale before start or tail: send neither, drop the subscription.
                 let mut io = discover(&listener, "psychoscript").await;
-                assert_eq!(read(&mut io).await["type"], "check_managed_launch_v1");
-                write_json_line(io.get_mut(), &json!({"type":"error","message":"stale"}))
-                    .await
-                    .unwrap();
-                assert_eq!(io.read_line(&mut String::new()).await.unwrap(), 0);
-                assert_eq!(sub.read_line(&mut String::new()).await.unwrap(), 0);
+                assert_eq!(
+                    test_http::read_http_rpc(&mut io).await["type"],
+                    "check_managed_launch_v1"
+                );
+                test_http::write_http_json(&mut io, &json!({"type":"error","message":"stale"}))
+                    .await;
+                test_http::assert_eof(&mut io).await;
+                test_http::assert_ws_closed(&mut ws).await;
             };
             let (reply, ()) = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
                 tokio::join!(send(args), server)
@@ -410,34 +408,33 @@ mod tests {
             let msg = call("jobs", json!({"op":"cancel", "id":"demo"}));
             let request = || handle_mcp_request(&socket, &opts, "other", "/workspace/other", &msg);
             let server = async {
+                use crate::transport::client::test_http;
                 for accepted in [true, false] {
                     let mut io = discover(&listener, "psychoscript").await;
                     assert_eq!(
-                        read(&mut io).await,
+                        test_http::read_http_rpc(&mut io).await,
                         json!({"type":"check_managed_launch_v1",
                         "driver":driver,"launch":LAUNCH,"session_id":"sess_demo","cwd":"/workspace/demo"})
                     );
                     if accepted {
-                        write_json_line(io.get_mut(), &json!({"type":"ok"}))
-                            .await
-                            .unwrap();
+                        test_http::write_http_json(&mut io, &json!({"type":"ok"})).await;
                         assert_eq!(
-                            read(&mut io).await,
+                            test_http::read_http_rpc(&mut io).await,
                             json!({"type":"cancel_job","session_id":"sess_demo","id":"demo"})
                         );
-                        write_json_line(io.get_mut(), &json!({"type":"ok"}))
-                            .await
-                            .unwrap();
+                        test_http::write_http_json(&mut io, &json!({"type":"ok"})).await;
                     } else {
-                        write_json_line(io.get_mut(), &json!({"type":"error","message":"stale"}))
-                            .await
-                            .unwrap();
+                        test_http::write_http_json(
+                            &mut io,
+                            &json!({"type":"error","message":"stale"}),
+                        )
+                        .await;
                     }
-                    assert_eq!(io.read_line(&mut String::new()).await.unwrap(), 0);
+                    test_http::assert_eof(&mut io).await;
                 }
                 // A replacement that speaks Janet but not JS must not see the launch.
                 let mut io = discover(&listener, "janet").await;
-                assert_eq!(io.read_line(&mut String::new()).await.unwrap(), 0);
+                test_http::assert_eof(&mut io).await;
             };
             let client = async {
                 for denied in [false, true, true] {
@@ -461,6 +458,7 @@ mod tests {
             let list = json!({"id":1,"method":"tools/list"});
             let call = json!({"id":2,"method":"tools/call","params":{"name":"repl","_meta":{"x-codex-turn-metadata":{"thread_id":"other"}},"arguments":{"op":"history"}}});
             let server = async {
+                use crate::transport::client::test_http;
                 for (execute, language) in [
                     (false, "psychoscript"),
                     (true, "psychoscript"),
@@ -469,16 +467,18 @@ mod tests {
                     let mut io = discover(&listener, language).await;
                     if execute {
                         assert_eq!(
-                            read(&mut io).await,
+                            test_http::read_http_rpc(&mut io).await,
                             json!({"type":"repl_managed_v1", "launch":LAUNCH,
                             "key":{"sessionId":"sess_demo","cwd":"/workspace/demo","language":"psychoscript","workerDriver":driver},
                             "request":{"op":"history"}})
                         );
-                        write_json_line(io.get_mut(), &json!({"type":"error","message":"stale"}))
-                            .await
-                            .unwrap();
+                        test_http::write_http_json(
+                            &mut io,
+                            &json!({"type":"error","message":"stale"}),
+                        )
+                        .await;
                     }
-                    assert_eq!(io.read_line(&mut String::new()).await.unwrap(), 0);
+                    test_http::assert_eof(&mut io).await;
                 }
             };
             let client = async {

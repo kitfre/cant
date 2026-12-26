@@ -1645,16 +1645,33 @@ mod tests {
 
     #[tokio::test]
     async fn session_start_reports_ready_for_janet_and_warns_for_wrong_guest() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
         async fn serve_single_pong(socket: &Path, languages: Vec<&'static str>) {
             let listener = UnixListener::bind(socket).unwrap();
             tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                let _ = reader.read_line(&mut line).await;
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while stream.read(&mut b).await.unwrap_or(0) == 1 {
+                    head.push(b[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let len: usize = String::from_utf8_lossy(&head)
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; len];
+                let _ = stream.read_exact(&mut body).await;
                 let pong = serde_json::to_string(&DaemonResponse::Pong {
                     version: "0.1.0".into(),
                     pid: 42,
@@ -1663,8 +1680,12 @@ mod tests {
                     supervised: false,
                 })
                 .unwrap();
-                let mut stream = reader.into_inner();
-                let _ = stream.write_all(format!("{pong}\n").as_bytes()).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    pong.len(),
+                    pong
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
                 let _ = stream.flush().await;
             });
         }

@@ -17567,7 +17567,7 @@ done
 
     #[tokio::test]
     async fn rotation_policy_only_advances_eligible_public_room_turns() {
-        use cant_protocol::daemon::{AdapterScope, DaemonResponse};
+        use cant_protocol::daemon::AdapterScope;
 
         for ephemeral in [false, true] {
             let fixture = MockAcpFixture::new(&[HANDSHAKE, r#"
@@ -17605,7 +17605,7 @@ read -r eof
             let first = s.turn().await;
             assert_eq!(first.context_usage.unwrap().used_tokens, 72_000);
             if !ephemeral {
-                let Some(DaemonResponse::RotationPolicyV1 {
+                let Some(cant_protocol::daemon::WsServerFrame::RotationPolicyV1 {
                     call_id,
                     session_id,
                     channel_id,

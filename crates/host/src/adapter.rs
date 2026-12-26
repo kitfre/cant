@@ -6,7 +6,7 @@ use crate::capability::{Arguments, CallContext, Capability, CapabilityError, Cap
 use crate::jobs::driver::{ProgressCallback, WorkerDriver, WorkerOutcome, WorkerSpec};
 use async_trait::async_trait;
 use cant_protocol::daemon::{
-    AdapterScope, DaemonResponse, ExternalCapabilitySpec, ExternalWorkerSpec, RejectedCapability,
+    AdapterScope, ExternalCapabilitySpec, ExternalWorkerSpec, RejectedCapability, WsServerFrame,
 };
 use cant_protocol::runner::is_valid_api_path;
 use serde_json::Value;
@@ -72,7 +72,7 @@ pub struct AdapterSession {
     pub session_id: String,
     private_room_aware: bool,
     pub driver_name: Option<String>,
-    pub outbound: mpsc::Sender<DaemonResponse>,
+    pub outbound: mpsc::Sender<WsServerFrame>,
     hub: Weak<RwLock<HubInner>>,
     managed: Option<managed::Binding>,
     pub pending_caps: Mutex<HashMap<String, CapabilityReply>>,
@@ -338,7 +338,7 @@ impl ExternalAdapterCapability {
             return Err(unavailable());
         }
         pending.insert(call_id.clone(), tx);
-        permit.send(DaemonResponse::InvokeCapability {
+        permit.send(WsServerFrame::InvokeCapability {
             caller_session_id: Some(sid.into()),
             call_id: call_id.clone(),
             tool_name: self.meta.tool_name.clone(),
@@ -493,7 +493,7 @@ impl AdapterHub {
         private_room_aware: bool,
         driver_name: Option<String>,
         capabilities: Vec<ExternalCapabilitySpec>,
-        outbound: mpsc::Sender<DaemonResponse>,
+        outbound: mpsc::Sender<WsServerFrame>,
     ) -> (Arc<AdapterSession>, Vec<RejectedCapability>) {
         let session = Arc::new(AdapterSession {
             adapter_id: adapter_id.clone(),
@@ -648,7 +648,7 @@ impl WorkerDriver for AdapterWorkerDriver {
 
         if adapter
             .outbound
-            .send(DaemonResponse::RunWorker {
+            .send(WsServerFrame::RunWorker {
                 call_id: call_id.clone(),
                 spec: wire_spec,
             })
@@ -665,7 +665,7 @@ impl WorkerDriver for AdapterWorkerDriver {
         let res = tokio::select! {
             _ = cancel.cancelled() => {
                 adapter.pending_workers.lock().unwrap().remove(&call_id);
-                let _ = adapter.outbound.send(DaemonResponse::CancelWorker { call_id }).await;
+                let _ = adapter.outbound.send(WsServerFrame::CancelWorker { call_id }).await;
                 return Err("Worker cancelled.".into());
             }
             r = rx => r,

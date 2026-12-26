@@ -249,6 +249,7 @@ impl JobManager {
             | DaemonEvent::JobCompleted { .. }
             | DaemonEvent::ChannelMessage { .. }
             | DaemonEvent::ChannelUpdated { .. }
+            | DaemonEvent::ChannelDeleted { .. }
             | DaemonEvent::ChannelReset { .. }
             | DaemonEvent::RoomEnvUpdated { .. }
             | DaemonEvent::RoomWatchTriggered { .. }

@@ -184,14 +184,24 @@ class Profile:
             peer, uid, _ = struct.unpack("iII", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             check(peer == pid and uid == os.geteuid() and self.cant.samefile(f"/proc/{pid}/exe"),
                   "wrong daemon process")
-            s.sendall(b'{"type":"ping"}\n')
+            body = b'{"type":"ping"}'
+            req = (
+                f"POST /v2/rpc HTTP/1.1\r\nHost: localhost\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode() + body
+            s.sendall(req)
             reply = bytearray()
-            while not reply.endswith(b"\n"):
+            while True:
                 s.settimeout(remaining(end))
                 block = s.recv(4096)
-                check(block and len(reply) + len(block) <= 4096, "invalid ping frame")
+                if not block:
+                    break
+                check(len(reply) + len(block) <= 16384, "invalid ping frame")
                 reply.extend(block)
-        pong = json.loads(reply)
+        head, sep, payload = bytes(reply).partition(b"\r\n\r\n")
+        check(bool(sep) and head.startswith(b"HTTP/1.1 200"), f"invalid ping response: {head!r}")
+        pong = json.loads(payload)
         drivers = ["agy", "codex"] if self.lang == "janet" else ["agy", "codex", "pi"]
         check(pong["type"] == "pong" and pong["pid"] == pid and
               pong["languages"] == [self.lang] and pong["drivers"] == drivers, "wrong daemon selection")

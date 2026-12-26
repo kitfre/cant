@@ -216,7 +216,7 @@ pub(crate) fn optional<'de, D: Deserializer<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{DaemonResponse, SessionActivityRecord};
+    use crate::daemon::SessionActivityRecord;
     use serde_json::json;
 
     const PAGE: &str = "Page(text='π\\n', nums=(1))";
@@ -356,8 +356,8 @@ mod tests {
 
     #[test]
     fn bad_or_missing_extensions_never_lose_activity_text() {
-        let event = json!({"type":"event","event":"session_activity","session_id":"demo",
-            "summary":"done","active":false,"output":PAGE});
+        let event = json!({"kind":"event","seq":1,"event":{"event":"session_activity","session_id":"demo",
+            "summary":"done","active":false,"output":PAGE}});
         let row = json!({"id":1,"sessionId":"demo","turnSeq":2,"kind":"repl eval",
             "summary":"done","output":PAGE,"timestampMs":3,"isError":false});
         let mut malformed = page();
@@ -373,10 +373,11 @@ mod tests {
             let mut live = event.clone();
             let mut saved = row.clone();
             if let Some(value) = &extension {
-                live["display"] = value.clone();
+                live["event"]["display"] = value.clone();
                 saved["display"] = value.clone();
             }
-            let decoded: DaemonResponse = serde_json::from_value(live.clone()).unwrap();
+            let decoded: crate::daemon::WsServerFrame =
+                serde_json::from_value(live.clone()).unwrap();
             let record: SessionActivityRecord = serde_json::from_value(saved.clone()).unwrap();
             if extension == Some(page()) {
                 assert_eq!(json!(decoded), live);

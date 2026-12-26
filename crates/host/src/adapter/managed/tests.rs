@@ -5,7 +5,7 @@ fn prepare(
     hub: &AdapterHub,
     id: &ReplLaunchId,
     stop: &CancellationToken,
-    outbound: mpsc::Sender<DaemonResponse>,
+    outbound: mpsc::Sender<WsServerFrame>,
 ) -> Registration {
     hub.prepare_managed(
         ManagedAttach {
@@ -73,7 +73,7 @@ async fn replacement_rejects_old_results_and_releases_waiters_even_with_full_que
     assert!(old.managed_closed().unwrap().is_cancelled());
     assert!(!stop.is_cancelled());
     // Between replacement and the out-of-lock drain, a late result cannot win.
-    let DaemonResponse::InvokeCapability { call_id, .. } = rx.try_recv().unwrap() else {
+    let WsServerFrame::InvokeCapability { call_id, .. } = rx.try_recv().unwrap() else {
         panic!()
     };
     old.resolve_result(&call_id, true, None, None);
@@ -183,7 +183,7 @@ async fn managed_claims_keep_global_losers_but_never_use_legacy_session_indexes(
     assert!(send(&hub, &id, &targets[0]).is_err());
     assert!(send(&hub, &id, &targets[1]).is_err());
     let pending = send(&hub, &id, &targets[2]).unwrap();
-    let DaemonResponse::InvokeCapability {
+    let WsServerFrame::InvokeCapability {
         call_id,
         caller_session_id,
         ..

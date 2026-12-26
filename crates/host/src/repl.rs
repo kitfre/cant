@@ -2605,7 +2605,7 @@ mod tests {
 
     #[tokio::test]
     async fn adapter_dispatch_distinguishes_late_exact_claims_from_direct_paths() {
-        use cant_protocol::daemon::{AdapterScope, DaemonResponse, ExternalCapabilitySpec};
+        use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
         use cant_protocol::runner::HostCallRequest::{Path, Raw, Tool};
         let path = vec!["fixture".into(), "echo".into()];
         let exact = "fixture/echo";
@@ -2689,8 +2689,10 @@ mod tests {
                         assert!(calls.try_recv().is_err());
                     } else {
                         let respond = async {
-                            let Some(DaemonResponse::InvokeCapability {
-                                call_id, tool_name, ..
+                            let Some(cant_protocol::daemon::WsServerFrame::InvokeCapability {
+                                call_id,
+                                tool_name,
+                                ..
                             }) = calls.recv().await
                             else {
                                 panic!("expected local call")
@@ -2787,8 +2789,11 @@ mod tests {
         let stale = bind();
         assert_ne!(first, stale.extra_capabilities[0].incarnation());
         // Saturate the old queue and leave it undrained through replacement.
-        tx.try_send(cant_protocol::daemon::DaemonResponse::Ok)
-            .unwrap();
+        tx.try_send(cant_protocol::daemon::WsServerFrame::Response {
+            id: "sat".into(),
+            response: cant_protocol::daemon::DaemonResponse::Ok,
+        })
+        .unwrap();
         let busy = tokio::time::timeout(
             Duration::from_secs(1),
             stale.extra_capabilities[0].call(&stale, json!({})),
@@ -2805,7 +2810,10 @@ mod tests {
         assert!(original.pending_caps.lock().unwrap().is_empty());
         assert!(matches!(
             rx.try_recv(),
-            Ok(cant_protocol::daemon::DaemonResponse::Ok)
+            Ok(cant_protocol::daemon::WsServerFrame::Response {
+                response: cant_protocol::daemon::DaemonResponse::Ok,
+                ..
+            })
         ));
         let current = bind();
         assert_eq!(current.extra_capabilities.len(), 1);

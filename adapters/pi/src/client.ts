@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { encodeHttpRpcRequest, HttpResponseParser, upgradeWebSocket, type WsConnection } from "./v2-wire.ts";
 
 export type GuestId = "janet" | "monty";
 
@@ -210,21 +211,6 @@ function connectSocket(socketPath: string): Promise<Socket> {
 	});
 }
 
-function readLines(socket: Socket, onLine: (line: string) => void): void {
-	let buffer = "";
-	socket.setEncoding("utf8");
-	socket.on("data", (chunk: string) => {
-		buffer += chunk;
-		for (;;) {
-			const idx = buffer.indexOf("\n");
-			if (idx === -1) break;
-			const line = buffer.slice(0, idx).trim();
-			buffer = buffer.slice(idx + 1);
-			if (line) onLine(line);
-		}
-	});
-}
-
 export class CantClient {
 	readonly socketPath: string;
 	readonly binaryPath: string;
@@ -275,6 +261,7 @@ export class CantClient {
 				return rejectResp(signal.reason);
 			}
 			let settled = false;
+			const parser = new HttpResponseParser();
 			const finish = (fn: () => void) => {
 				if (settled) return;
 				settled = true;
@@ -286,11 +273,16 @@ export class CantClient {
 			signal?.addEventListener("abort", onAbort, { once: true });
 			socket.once("error", (err) => finish(() => rejectResp(err)));
 			socket.once("close", () => finish(() => rejectResp(new Error("Cant daemon closed connection before replying."))));
-			readLines(socket, (line) => {
+			socket.on("data", (chunk: Buffer) => {
 				try {
-					const parsed = JSON.parse(line);
+					const responses = parser.push(chunk);
+					if (responses.length === 0) return;
+					const resp = responses[0]!;
+					const parsed = JSON.parse(resp.body.toString("utf8"));
 					if (parsed?.type === "error") {
 						finish(() => rejectResp(new Error(parsed.message ?? "Cant daemon error")));
+					} else if (resp.status >= 400) {
+						finish(() => rejectResp(new Error(`Cant daemon HTTP ${resp.status}`)));
 					} else {
 						finish(() => resolveResp(parsed as T));
 					}
@@ -298,7 +290,8 @@ export class CantClient {
 					finish(() => rejectResp(err));
 				}
 			});
-			socket.write(`${JSON.stringify(payload)}\n`);
+			const body = Buffer.from(JSON.stringify(payload), "utf8");
+			socket.write(encodeHttpRpcRequest(body, false));
 		});
 	}
 
@@ -400,89 +393,126 @@ export class CantClient {
 	async subscribe(
 		sessionId: string,
 		onEvent: (event: DaemonEvent) => void,
-		options: number | SubscribeOptions = 3_000,
+		opts: number | SubscribeOptions = 3_000,
 	): Promise<() => void> {
-		const timeoutMs = typeof options === "number" ? options : (options.timeoutMs ?? 3_000);
-		const onClose = typeof options === "number" ? undefined : options.onClose;
-		const includeChannelUpdates = typeof options === "number" ? true : (options.includeChannelUpdates ?? true);
+		const timeoutMs = typeof opts === "number" ? opts : (opts.timeoutMs ?? 3_000);
+		const onClose = typeof opts === "number" ? undefined : opts.onClose;
+		const includeChannelUpdates = typeof opts === "number" ? false : (opts.includeChannelUpdates ?? false);
 		const socket = await this.connectOrSpawn();
 		let closed = false;
-		let closeNotified = false;
+		let notifiedClose = false;
+		let acked = false;
+		const notifyClose = () => {
+			if (closed || notifiedClose) return;
+			notifiedClose = true;
+			onClose?.();
+		};
+
+		let ws!: WsConnection;
 		await new Promise<void>((resolveSub, rejectSub) => {
-			let acked = false;
-			const notifyClose = () => {
-				if (closed || closeNotified || !acked) return;
-				closeNotified = true;
-				onClose?.();
-			};
 			const timer = setTimeout(() => {
 				if (acked) return;
 				acked = true;
 				socket.destroy();
-				rejectSub(new Error("Timed out waiting for cant daemon Subscribe ack."));
+				rejectSub(new Error("Timed out waiting for cant daemon Sync ack."));
 			}, timeoutMs);
 			timer.unref();
-			socket.once("error", (err) => {
-				clearTimeout(timer);
-				if (!acked) {
-					acked = true;
-					socket.destroy();
-					rejectSub(err);
-				} else {
-					notifyClose();
-				}
-			});
-			socket.once("close", () => {
-				clearTimeout(timer);
-				if (!acked) {
-					acked = true;
-					rejectSub(new Error("Cant daemon closed before Subscribe ack."));
-				} else {
-					notifyClose();
-				}
-			});
-			readLines(socket, (line) => {
-				try {
-					const msg = JSON.parse(line);
-					if (!acked) {
-						clearTimeout(timer);
-						acked = true;
-						if (msg?.type === "error") {
-							socket.destroy();
-							rejectSub(new Error(msg.message ?? "Subscribe rejected by cant daemon."));
-						} else {
-							socket.unref();
-							resolveSub();
+
+			upgradeWebSocket(
+				socket,
+				{
+					onText(text) {
+						try {
+							const msg = JSON.parse(text);
+							if (!acked) {
+								if (msg?.kind === "error") {
+									clearTimeout(timer);
+									acked = true;
+									ws.destroy();
+									rejectSub(new Error(msg.message ?? "Sync rejected by cant daemon."));
+									return;
+								}
+								if (msg?.kind === "event" && msg.event) {
+									onEvent(msg.event as DaemonEvent);
+									return;
+								}
+								if (msg?.kind === "synced") {
+									clearTimeout(timer);
+									acked = true;
+									ws.unref();
+									resolveSub();
+								}
+								return;
+							}
+							if (msg?.kind === "event" && msg.event) {
+								onEvent(msg.event as DaemonEvent);
+							}
+						} catch {
+							// ignore malformed frame
 						}
-						return;
+					},
+					onError(err) {
+						clearTimeout(timer);
+						if (!acked) {
+							acked = true;
+							rejectSub(err);
+						} else {
+							notifyClose();
+						}
+					},
+					onClose() {
+						clearTimeout(timer);
+						if (!acked) {
+							acked = true;
+							rejectSub(new Error("Cant daemon closed before Sync ack."));
+						} else {
+							notifyClose();
+						}
+					},
+				},
+				{ timeoutMs },
+			)
+				.then((conn) => {
+					ws = conn;
+					ws.sendText(
+						JSON.stringify({
+							kind: "sync",
+							session_id: sessionId,
+							include_channels: true,
+							include_channel_updates: includeChannelUpdates,
+							include_workspace_pool: true,
+							include_output: true,
+						}),
+					);
+				})
+				.catch((err) => {
+					clearTimeout(timer);
+					if (!acked) {
+						acked = true;
+						rejectSub(err);
 					}
-					if (msg?.type === "event" && msg.event) {
-						onEvent(msg as DaemonEvent);
-					}
-				} catch {
-					// ignore malformed frame
-				}
-			});
-			socket.write(`${JSON.stringify({ type: "subscribe", session_id: sessionId, include_channel_updates: includeChannelUpdates })}\n`);
+				});
 		});
 		return () => {
 			if (!closed) {
 				closed = true;
-				socket.destroy();
+				ws.destroy();
 			}
 		};
 	}
 
-	/** Opens a persistent bidirectional reverse-RPC connection for external capabilities & workers. */
+	/** Opens a persistent bidirectional reverse-RPC WebSocket connection for external capabilities & workers. */
 	async attachAdapter(handlers: AdapterHandlers, timeoutMs = 3_000): Promise<AdapterHandle> {
 		const adapterId = `pi_${randomUUID().slice(0, 12)}`;
 		const socket = await this.connectOrSpawn();
 		const activeWorkers = new Map<string, AbortController>();
 		let closed = false;
+		let reqSeq = 0;
+		let ws!: WsConnection;
 
 		const send = (msg: Record<string, unknown>) => {
-			if (!closed && !socket.destroyed) {
-				socket.write(`${JSON.stringify(msg)}\n`);
+			if (!closed && ws) {
+				ws.sendText(JSON.stringify(msg));
 			}
 		};
 
@@ -496,116 +526,153 @@ export class CantClient {
 				rejectAttach(new Error("Timed out waiting for cant daemon AttachAdapter ack."));
 			}, timeoutMs);
 			timer.unref();
-			socket.once("error", (err) => {
-				clearTimeout(timer);
-				if (!attached) {
-					attached = true;
-					closed = true;
-					socket.destroy();
-					rejectAttach(err);
-				}
-			});
-			socket.once("close", () => {
-				clearTimeout(timer);
+
+			const abortWorkers = () => {
 				for (const ctrl of activeWorkers.values()) ctrl.abort();
 				activeWorkers.clear();
-				if (!attached) {
-					attached = true;
-					closed = true;
-					rejectAttach(new Error("Daemon closed before AttachAdapter ack."));
-				}
-			});
+			};
 
-			readLines(socket, (line) => {
-				let msg: any;
-				try {
-					msg = JSON.parse(line);
-				} catch {
-					return;
-				}
-				if (msg.type === "error" && !attached) {
-					clearTimeout(timer);
-					attached = true;
-					closed = true;
-					socket.destroy();
-					rejectAttach(new Error(msg.message ?? "AttachAdapter rejected by cant daemon."));
-					return;
-				}
-				if (msg.type === "adapter_attached") {
-					if (!attached) {
+			upgradeWebSocket(
+				socket,
+				{
+					onText(text) {
+						let msg: any;
+						try {
+							msg = JSON.parse(text);
+						} catch {
+							return;
+						}
+						if (msg.kind === "error" && !attached) {
+							clearTimeout(timer);
+							attached = true;
+							closed = true;
+							ws.destroy();
+							rejectAttach(new Error(msg.message ?? "AttachAdapter rejected by cant daemon."));
+							return;
+						}
+						if (msg.kind === "response") {
+							const resp = msg.response;
+							if (resp?.type === "error" && !attached) {
+								clearTimeout(timer);
+								attached = true;
+								closed = true;
+								ws.destroy();
+								rejectAttach(new Error(resp.message ?? "AttachAdapter rejected by cant daemon."));
+								return;
+							}
+							if (resp?.type === "adapter_attached" && !attached) {
+								clearTimeout(timer);
+								attached = true;
+								ws.unref();
+								resolveAttach();
+							}
+							return;
+						}
+						if (msg.kind === "invoke_capability") {
+							const callId: string = msg.call_id;
+							void handlers
+								.onInvokeCapability(msg.tool_name, msg.args)
+								.then((value) => send({ kind: "adapter_result", call_id: callId, ok: true, value }))
+								.catch((err) =>
+									send({
+										kind: "adapter_result",
+										call_id: callId,
+										ok: false,
+										error: err instanceof Error ? err.message : String(err),
+									}),
+								);
+							return;
+						}
+						if (msg.kind === "run_worker") {
+							const callId: string = msg.call_id;
+							if (!handlers.onRunWorker) {
+								send({ kind: "adapter_result", call_id: callId, ok: false, error: "Adapter has no worker handler." });
+								return;
+							}
+							const ctrl = new AbortController();
+							activeWorkers.set(callId, ctrl);
+							void handlers
+								.onRunWorker(
+									msg.spec as ExternalWorkerSpec,
+									(chunk) => send({ kind: "adapter_worker_progress", call_id: callId, chunk }),
+									ctrl.signal,
+								)
+								.then((value) => send({ kind: "adapter_result", call_id: callId, ok: true, value }))
+								.catch((err) =>
+									send({
+										kind: "adapter_result",
+										call_id: callId,
+										ok: false,
+										error: err instanceof Error ? err.message : String(err),
+									}),
+								)
+								.finally(() => activeWorkers.delete(callId));
+							return;
+						}
+						if (msg.kind === "cancel_worker") {
+							activeWorkers.get(msg.call_id)?.abort();
+						}
+					},
+					onError(err) {
 						clearTimeout(timer);
+						abortWorkers();
+						if (!attached) {
+							attached = true;
+							closed = true;
+							rejectAttach(err);
+						}
+					},
+					onClose() {
+						clearTimeout(timer);
+						abortWorkers();
+						if (!attached) {
+							attached = true;
+							closed = true;
+							rejectAttach(new Error("Daemon closed before AttachAdapter ack."));
+						}
+					},
+				},
+				{ timeoutMs },
+			)
+				.then((conn) => {
+					ws = conn;
+					send({
+						kind: "request",
+						id: `req_${++reqSeq}`,
+						request: {
+							type: "attach_adapter",
+							adapter_id: adapterId,
+							session_id: handlers.sessionId,
+							capabilities: handlers.initialCapabilities ?? [],
+							...(handlers.workerDriver ? { worker_driver: handlers.workerDriver } : {}),
+						},
+					});
+				})
+				.catch((err) => {
+					clearTimeout(timer);
+					if (!attached) {
 						attached = true;
-						socket.unref();
-						resolveAttach();
+						closed = true;
+						rejectAttach(err);
 					}
-					return;
-				}
-				if (msg.type === "invoke_capability") {
-					const callId: string = msg.call_id;
-					void handlers
-						.onInvokeCapability(msg.tool_name, msg.args)
-						.then((value) => send({ type: "adapter_result", call_id: callId, ok: true, value }))
-						.catch((err) =>
-							send({
-								type: "adapter_result",
-								call_id: callId,
-								ok: false,
-								error: err instanceof Error ? err.message : String(err),
-							}),
-						);
-					return;
-				}
-				if (msg.type === "run_worker") {
-					const callId: string = msg.call_id;
-					if (!handlers.onRunWorker) {
-						send({ type: "adapter_result", call_id: callId, ok: false, error: "Adapter has no worker handler." });
-						return;
-					}
-					const ctrl = new AbortController();
-					activeWorkers.set(callId, ctrl);
-					void handlers
-						.onRunWorker(
-							msg.spec as ExternalWorkerSpec,
-							(chunk) => send({ type: "adapter_worker_progress", call_id: callId, chunk }),
-							ctrl.signal,
-						)
-						.then((value) => send({ type: "adapter_result", call_id: callId, ok: true, value }))
-						.catch((err) =>
-							send({
-								type: "adapter_result",
-								call_id: callId,
-								ok: false,
-								error: err instanceof Error ? err.message : String(err),
-							}),
-						)
-						.finally(() => activeWorkers.delete(callId));
-					return;
-				}
-				if (msg.type === "cancel_worker") {
-					activeWorkers.get(msg.call_id)?.abort();
-				}
-			});
-
-			send({
-				type: "attach_adapter",
-				adapter_id: adapterId,
-				session_id: handlers.sessionId,
-				capabilities: handlers.initialCapabilities ?? [],
-				...(handlers.workerDriver ? { worker_driver: handlers.workerDriver } : {}),
-			});
+				});
 		});
 
 		return {
 			adapterId,
 			updateCapabilities(capabilities: ExternalCapabilitySpec[]) {
-				send({ type: "update_capabilities", capabilities });
+				send({
+					kind: "request",
+					id: `req_${++reqSeq}`,
+					request: { type: "update_capabilities", capabilities },
+				});
 			},
 			close() {
 				if (closed) return;
 				closed = true;
 				for (const ctrl of activeWorkers.values()) ctrl.abort();
 				activeWorkers.clear();
-				socket.destroy();
+				ws.destroy();
 			},
 		};
 	}

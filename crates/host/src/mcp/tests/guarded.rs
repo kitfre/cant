@@ -1,5 +1,6 @@
 //! Synthetic listeners only. Each second frame must use the stream we pinged.
 use super::*;
+use crate::transport::client::test_http;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::timeout;
 
@@ -18,12 +19,10 @@ async fn read<R: tokio::io::AsyncBufRead + Unpin>(io: &mut R) -> Value {
     serde_json::from_str(&line).unwrap()
 }
 
-async fn ping(sock: &UnixListener, guest: &str) -> BufReader<UnixStream> {
-    let mut io = BufReader::new(sock.accept().await.unwrap().0);
-    assert_eq!(read(&mut io).await["type"], "ping");
-    write_json_line(io.get_mut(), &pong(&[guest]))
-        .await
-        .unwrap();
+async fn ping(sock: &UnixListener, guest: &str) -> UnixStream {
+    let mut io = sock.accept().await.unwrap().0;
+    assert_eq!(test_http::read_http_rpc(&mut io).await["type"], "ping");
+    test_http::write_http_json(&mut io, &pong(&[guest])).await;
     io
 }
 
@@ -31,9 +30,8 @@ async fn denied(sock: &UnixListener, guest: &str) {
     eof(ping(sock, guest).await).await;
 }
 
-async fn eof(mut io: BufReader<UnixStream>) {
-    let mut line = String::new();
-    assert_eq!(io.read_line(&mut line).await.unwrap(), 0, "{line}");
+async fn eof(mut io: UnixStream) {
+    test_http::assert_eof(&mut io).await;
 }
 
 #[tokio::test]
@@ -91,12 +89,10 @@ async fn interactive_jobs_sends_sid_only_on_the_verified_legacy_stream() {
         let server = async {
             let mut io = ping(&sock, guest.as_str()).await;
             assert_eq!(
-                read(&mut io).await,
+                test_http::read_http_rpc(&mut io).await,
                 json!({"type":"list_jobs","session_id":"demo-42"})
             );
-            write_json_line(io.get_mut(), &json!({"type":"jobs","jobs":[]}))
-                .await
-                .unwrap();
+            test_http::write_http_json(&mut io, &json!({"type":"jobs","jobs":[]})).await;
             eof(io).await;
         };
         let ((), response) = tokio::join!(server, interactive_jobs(&path, guest, "demo-42"));
@@ -120,13 +116,13 @@ async fn running_probe_and_list_jobs_bound_stalled_replies() {
             pin.resolve_running(&path),
             interactive_jobs(&jobs_path, GuestId::Monty, "demo"),
             async {
-                let mut io = BufReader::new(sock.accept().await.unwrap().0);
-                assert_eq!(read(&mut io).await["type"], "ping");
+                let mut io = sock.accept().await.unwrap().0;
+                assert_eq!(test_http::read_http_rpc(&mut io).await["type"], "ping");
                 eof(io).await;
             },
             async {
                 let mut io = ping(&jobs_sock, "monty").await;
-                assert_eq!(read(&mut io).await["type"], "list_jobs");
+                assert_eq!(test_http::read_http_rpc(&mut io).await["type"], "list_jobs");
                 eof(io).await;
             }
         );
@@ -185,10 +181,11 @@ async fn auxiliary_calls_check_explicit_pin_but_do_not_select_a_guest() {
     timeout(WAIT, async {
         let (reply, ()) = tokio::join!(request(&path, &opts, &msg), async {
             let mut io = ping(&sock, "monty").await;
-            assert_eq!(read(&mut io).await["type"], "cancel_job");
-            write_json_line(io.get_mut(), &json!({"type":"ok"}))
-                .await
-                .unwrap();
+            assert_eq!(
+                test_http::read_http_rpc(&mut io).await["type"],
+                "cancel_job"
+            );
+            test_http::write_http_json(&mut io, &json!({"type":"ok"})).await;
         });
         assert_eq!(reply["result"]["isError"], false);
         let pinned = McpOptions {
@@ -223,15 +220,17 @@ async fn subscription_rechecks_after_drain_and_cancel_stops_preflight() {
                 ),
                 async {
                     let mut io = ping(&sock, "monty").await;
-                    assert_eq!(read(&mut io).await["type"], "drain_notices");
-                    write_json_line(io.get_mut(), &json!({"type":"notices","notices":[]}))
-                        .await
-                        .unwrap();
+                    assert_eq!(
+                        test_http::read_http_rpc(&mut io).await["type"],
+                        "drain_notices"
+                    );
+                    test_http::write_http_json(&mut io, &json!({"type":"notices","notices":[]}))
+                        .await;
                     if cancel {
-                        let mut next = BufReader::new(sock.accept().await.unwrap().0);
-                        assert_eq!(read(&mut next).await["type"], "ping");
+                        let mut next = sock.accept().await.unwrap().0;
+                        assert_eq!(test_http::read_http_rpc(&mut next).await["type"], "ping");
                         stop.cancel();
-                        assert_eq!(next.read_line(&mut String::new()).await.unwrap(), 0);
+                        eof(next).await;
                     } else {
                         denied(&sock, "janet").await;
                     }
@@ -255,13 +254,13 @@ async fn cancellation_cannot_reach_a_replacement_janet_listener() {
     let stop = CancellationToken::new();
     let (reply, ()) = timeout(WAIT,async {
         tokio::join!(handle_mcp_request_with_cancel(&path,&opts,Some(("demo","/workspace/demo")),&msg,stop.clone()),async {
-            let mut sub = ping(&sock,"monty").await;
-            assert_eq!(read(&mut sub).await["type"],"subscribe");
-            write_json_line(sub.get_mut(),&json!({"type":"ok"})).await.unwrap();
+            let sub = ping(&sock,"monty").await;
+            let (_ws, sync) = test_http::accept_ws_sync(sub).await;
+            assert_eq!(sync["kind"], "sync");
             let mut start = ping(&sock,"monty").await;
-            assert_eq!(read(&mut start).await["type"],"start_script_job");
-            write_json_line(start.get_mut(),&json!({"type":"script_job_started","job":{
-                "id":"job","kind":"script","name":"demo","sessionId":"demo","status":"running","elapsedMs":1,"summary":"test"}})).await.unwrap();
+            assert_eq!(test_http::read_http_rpc(&mut start).await["type"],"start_script_job");
+            test_http::write_http_json(&mut start,&json!({"type":"script_job_started","job":{
+                "id":"job","kind":"script","name":"demo","sessionId":"demo","status":"running","elapsedMs":1,"summary":"test"}})).await;
             stop.cancel();
             denied(&sock,"janet").await;
         })
@@ -316,12 +315,12 @@ mod direct {
 
     async fn discover(sock: &UnixListener, reply: Value) {
         let mut io = ping(sock, "janet").await;
-        let request = read(&mut io).await;
+        let request = test_http::read_http_rpc(&mut io).await;
         assert_eq!(request["type"], "tool_info");
         assert_eq!(request["language"], "janet");
         assert_eq!(request["disabled_namespaces"], json!(["files.write"]));
         assert!(request["session_id"].is_null());
-        write_json_line(io.get_mut(), &reply).await.unwrap();
+        test_http::write_http_json(&mut io, &reply).await;
     }
 
     #[test]
@@ -611,70 +610,65 @@ mod direct {
             let expected_scope = session_cwd.as_str();
             let expected_run_cwd = canonical_sibling.as_str();
             tokio::join!(request(&path, &opts, &ok_call), async {
-                // Stream 1: subscribe
+                // Stream 1: subscribe via Protocol v2 WS
                 let mut sub = ping(&sock, "janet").await;
-                let check = read(&mut sub).await;
+                let check = test_http::read_http_rpc(&mut sub).await;
                 assert_eq!(check["type"], "check_agy_launch_v1");
                 assert_eq!(check["cwd"], expected_scope);
-                write_json_line(sub.get_mut(), &json!({"type":"ok"}))
-                    .await
-                    .unwrap();
-                assert_eq!(read(&mut sub).await["type"], "subscribe");
-                write_json_line(sub.get_mut(), &json!({"type":"ok"}))
-                    .await
-                    .unwrap();
+                test_http::write_http_json(&mut sub, &json!({"type":"ok"})).await;
+                let (mut sub_ws, sync) = test_http::accept_ws_sync(sub).await;
+                assert_eq!(sync["kind"], "sync");
 
                 // Stream 2: start_script_job (receives canonical sibling workdir!)
                 let mut start = ping(&sock, "janet").await;
-                let check = read(&mut start).await;
+                let check = test_http::read_http_rpc(&mut start).await;
                 assert_eq!(check["type"], "check_agy_launch_v1");
                 assert_eq!(check["cwd"], expected_scope);
-                write_json_line(start.get_mut(), &json!({"type":"ok"}))
-                    .await
-                    .unwrap();
-                let start_req = read(&mut start).await;
+                test_http::write_http_json(&mut start, &json!({"type":"ok"})).await;
+                let start_req = test_http::read_http_rpc(&mut start).await;
                 assert_eq!(start_req["type"], "start_script_job");
                 assert_eq!(start_req["cwd"], expected_run_cwd);
                 let job = json!({
                     "id":"job-1","kind":"script","name":"pwd","sessionId":"sess_demo",
                     "status":"succeeded","elapsedMs":5,"summary":"ok"
                 });
-                write_json_line(
-                    start.get_mut(),
+                test_http::write_http_json(
+                    &mut start,
                     &json!({"type":"script_job_started","job":job}),
                 )
-                .await
-                .unwrap();
+                .await;
 
-                // Emit completion event on subscription stream
-                write_json_line(
-                    sub.get_mut(),
-                    &serde_json::to_value(DaemonResponse::Event(DaemonEvent::JobUpdated {
-                        job: serde_json::from_value(job.clone()).unwrap(),
-                    }))
+                // Emit completion event on WS subscription stream
+                test_http::ws_send_json(
+                    &mut sub_ws,
+                    &serde_json::to_value(cant_protocol::daemon::WsServerFrame::Event {
+                        seq: Some(1),
+                        event: DaemonEvent::JobUpdated {
+                            job: serde_json::from_value(job.clone()).unwrap(),
+                        },
+                    })
                     .unwrap(),
                 )
-                .await
-                .unwrap();
+                .await;
 
                 // Stream 3: job_tail
                 let mut tail = ping(&sock, "janet").await;
-                let check = read(&mut tail).await;
+                let check = test_http::read_http_rpc(&mut tail).await;
                 assert_eq!(check["type"], "check_agy_launch_v1");
                 assert_eq!(check["cwd"], expected_scope);
-                write_json_line(tail.get_mut(), &json!({"type":"ok"}))
-                    .await
-                    .unwrap();
-                assert_eq!(read(&mut tail).await["type"], "job_tail");
-                write_json_line(
-                    tail.get_mut(),
+                test_http::write_http_json(&mut tail, &json!({"type":"ok"})).await;
+                assert_eq!(
+                    test_http::read_http_rpc(&mut tail).await["type"],
+                    "job_tail"
+                );
+                test_http::write_http_json(
+                    &mut tail,
                     &json!({
                         "type":"job_tail","id":"job-1","kind":"script","status":"succeeded",
                         "output":expected_run_cwd,"summary":job
                     }),
                 )
-                .await
-                .unwrap();
+                .await;
             })
         })
         .await
