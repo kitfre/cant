@@ -270,9 +270,15 @@ async fn promote(
     }
 }
 
-// Pin every directory, including the cwd's ancestors. Only create the two
-// fixed subdirectories, never a missing or redirected workspace.
+// Pin every directory from `/` down to `.cant/modules`. Reject a symlinked
+// workspace root, while allowing OS-level ancestor symlinks (such as macOS
+// `/var -> /private/var` or `/tmp -> /private/tmp`) by canonicalizing `cwd`
+// before walking with `O_NOFOLLOW`. Only create `.cant` and `modules`.
 fn directory(cwd: &Path, create: bool) -> io::Result<File> {
+    if !cwd.is_absolute() || std::fs::symlink_metadata(cwd)?.file_type().is_symlink() {
+        return Err(io::Error::other("Invalid cwd"));
+    }
+    let canonical = std::fs::canonicalize(cwd)?;
     let open = |dir: &File, part: &std::ffi::OsStr| {
         at::openat(
             dir,
@@ -283,7 +289,7 @@ fn directory(cwd: &Path, create: bool) -> io::Result<File> {
         .map(File::from)
     };
     let mut dir = File::open("/")?;
-    let path = cwd.strip_prefix("/").map_err(io::Error::other)?;
+    let path = canonical.strip_prefix("/").map_err(io::Error::other)?;
     for component in path.components() {
         let Component::Normal(part) = component else {
             return Err(io::Error::other("Invalid cwd"));
@@ -463,5 +469,29 @@ mod tests {
             fs::remove_file(&link).unwrap();
             fs::create_dir(&link).unwrap();
         }
+        // A symlinked workspace root itself is still rejected.
+        let linked_root = cwd.join("linked-root");
+        symlink(&outside, &linked_root).unwrap();
+        assert!(publish(&linked_root, "greet.janet", b"test", || true, || false).is_err());
+    }
+
+    #[test]
+    fn allows_os_symlink_in_cwd_ancestor_prefix() {
+        // Simulates macOS `/var -> /private/var` ancestor symlinks above a real workspace dir.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let real_parent = root.join("private/var");
+        let work = real_parent.join("workspace");
+        fs::create_dir_all(&work).unwrap();
+        let alias_parent = root.join("var");
+        symlink(&real_parent, &alias_parent).unwrap();
+        let aliased_cwd = alias_parent.join("workspace");
+
+        let pinned = publish(&aliased_cwd, "greet.janet", b"ok", || true, || false).unwrap();
+        verify(&aliased_cwd, "greet.janet", &pinned, b"ok").unwrap();
+        assert_eq!(
+            fs::read(work.join(".cant/modules/greet.janet")).unwrap(),
+            b"ok"
+        );
     }
 }
