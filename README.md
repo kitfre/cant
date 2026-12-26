@@ -2,50 +2,62 @@
 
 # Cant
 
-Cant is a persistent, serializable runtime environment for coding agents.
+A local daemon and persistent REPL for coding agents.
 
-Instead of stateless tool calls that dump raw output back into the prompt on every turn, agents work inside a live REPL backed by a local daemon. Bindings, parsed data, and helper functions carry forward from turn to turn — and checkpoints can restore compatible definitions across restarts without replaying side effects.
+Coding agents usually start from scratch on every tool call and stay trapped inside one harness. Cant puts a shared local runtime underneath them over a Unix socket: a serializable REPL, file-backed reusable helpers, multi-agent rooms, durable context, and isolated Git/`jj` checkouts. Connect it to [Pi](#pi), [Antigravity](#antigravity), [Codex](#codex), Claude, the CLI, stdio MCP, or your own frontend.
 
-Host capabilities are defined once in the daemon and projected idiomatically into swappable embedded runtimes. Cant ships with two guests out of the box: **Janet** (default, a fast Lisp with macros and native `(doc)`) and **Monty** (an embedded Python subset), with no external interpreter or container required. Connect it via the CLI, stdio MCP, or adapters for [Pi](#pi), [Antigravity](#antigravity), [Codex](#codex), and custom clients.
+```text
+Clients (CLI, MCP, custom frontends)
+              │  local Unix socket
+              ▼
+┌──────────── Cant ────────────┐
+│  REPLs       Janet, Monty, JS│
+│  Modules     drafts → repo   │
+│  Context     frames, branch  │
+│  Rooms       chat, env, watch│
+│  Workspaces  Git / jj leases │
+└──────────────────────────────┘
+              │
+              ▼
+Harnesses (Pi, Antigravity, Codex, Claude)
+```
 
-**What it gives you:**
+## What's in it
 
-- **Persistent, serializable REPL** — keep search hits, parsed files, and helpers live across turns; Janet and durable Monty can restore compatible definitions across restarts without replaying code.
-- **Language-agnostic capability layer** — files, processes, HTTP, jobs, rooms, workspaces, sub-LM calls, and context tools share one host contract and project into whichever guest runtime is active.
-- **Background jobs & multi-agent rooms** — run async commands, discover local peers, share reactive state (`room/*`), and publish read-on-demand room documents.
-- **Pooled Git/jj workspaces** — lease isolated checkouts for parallel workers and land or discard changes cleanly.
-- **Pure sub-LM fan-out (`llm/ask`, `llm/map`)** — classify, extract, or map/reduce chunks outside the main chat window.
-- **Durable context frames (`ctx/*`)** — append-only turn/REPL history, pinning, folding, checkpoints, branching, and auto-rotation.
-- **Client-mounted helpers & previews** — trusted local workbenches can mount domain helpers and capture structured private previews.
+- **Serializable REPLs:** Keep parsed files, grep matches, PTYs, SQLite snapshots, and helper functions live across turns in **Janet** (default), **Monty** (embedded Python subset), or **PsychoScript** (JavaScript). Compatible definitions restore across restarts without replaying side effects.
+- **File-backed modules:** Agents can save reusable helpers as plain `.janet`, `.py`, or `.js` files (`modules/*`), edit and reload them explicitly (broken edits keep the last working version), and promote proven helpers to `.cant/modules/` so future sessions discover and import them.
+- **Shared host capabilities:** Files, processes, HTTP, PTYs, SQLite, Unix sockets, background jobs, and sub-LM calls (`llm/ask`, `llm/map`) are defined once in the daemon and projected into whichever guest is active.
+- **Rooms, context & workspaces:** Mix harnesses in the same room (`channels/*`), share CAS-guarded state (`room/*`), keep append-only context frames (`ctx/*` pin, fold, checkpoint, branch, auto-rotate), and lease isolated Git or `jj` slots (`workspaces/*`) for parallel workers.
+- **Supervised local restarts (Linux):** Ships with `systemd` `Type=notify` units, a real SQLite/socket watchdog, `cant restart` / `(daemon/restart)`, and atomic live swaps with automatic rollback if a new build fails to boot.
 
 ## Install
 
-For a **first install** on Linux or macOS with Rust 1.98 or newer:
+On Linux or macOS with Rust 1.98+:
 
 ```sh
 cargo install --locked --git https://github.com/kitfre/cant.git cant
 ```
 
-From a local checkout, use `cargo install --locked --path crates/cli`. For an uninstalled release build, run `cargo build --release --locked` and put `"$PWD/target/release"` first on `PATH`. Keep `cant`, `cant-janet-runner`, and `cant-monty-runner` together from the same build. No system Python, Janet, or container runtime is needed.
+From a local checkout, run `cargo install --locked --path crates/cli` (or `cargo build --release --locked` and put `"$PWD/target/release"` first on `PATH`). Keep `cant`, `cant-janet-runner`, and `cant-monty-runner` from the same build. No system Python, Janet, or container runtime is required.
 
-**Upgrading a persistent daemon?** Don't replace the binaries with `cargo install` and restart. Existing checkpoints depend on the producing host and the exact runner. See [packaging](docs/operations.md#janet-packaging--replay-free-upgrades) and [guarded local upgrades](docs/operations.md#guarded-local-upgrade-linux) for preflight and backup instructions.
+For continuous use or self-iterating on Linux, install [`cant.service`](docs/systemd/cant.service) and [`cant-rollback.service`](docs/systemd/cant-rollback.service) and swap builds live with `scripts/install-cant.py` (see [operations](docs/operations.md#self-healing-systemd-supervision--live-swap-linux)).
 
 Use only [trusted projects and agents](#security--notes): host operations run with your user permissions.
 
 ## Quickstart
 
-`cant repl` starts the daemon automatically on first use. Commands in the same directory share the default CLI session:
+`cant repl` starts the daemon on first use. Commands in the same directory share a session:
 
 ```sh
 cant repl --language janet '(def timings [11 5 8]) (+ ;timings)'
 cant repl --language janet '(filter |(> $ 7) timings)'
 ```
 
-Expect `24`, then `@[11 8]`. Run `cant repl` with no code for an interactive prompt (`:vars`, `:history`, `:reset`), or pass `--session demo` for a separate workspace.
+Expect `24`, then `@[11 8]`. Run `cant repl` with no arguments for an interactive prompt (`:vars`, `:history`, `:reset`), or pass `--session demo` for an isolated workspace.
 
 ### Keeping data across turns
 
-From this checkout's root, search once, hold the matches in the REPL, and read using the saved line number on the next turn:
+Search once, keep the matches in the REPL, and read using the saved line number on the next call:
 
 **Janet**
 
@@ -63,9 +75,9 @@ len(scan.matches)'
 cant repl --language monty 'files.read("README.md", offset=scan.matches[0].line, limit=1).text'
 ```
 
-Expect `1`, then `## Install`. For a `repl` **tool** call, pass literal strings in `inputs` instead of interpolating them into source (`(length (get inputs "label"))` in Janet or `len(inputs['label'])` in Monty); inputs last one submission.
+Expect `1`, then `## Install`. For `repl` tool calls, pass literal strings via `inputs` instead of interpolating into code (`(length (get inputs "label"))` in Janet, `len(inputs['label'])` in Monty).
 
-Discover operations live with `(doc "files/")` / `(doc files/read)` in Janet, or via `cant repl --op search --query files`, `--op describe --name …`, and `--op inspect --origin user`:
+Inspect available calls live with `(doc "files/")` / `(doc files/read)` in Janet, or `cant repl --op search --query files`, `--op describe --name …`, and `--op inspect --origin user`.
 
 | Task | Janet | Monty |
 | --- | --- | --- |
@@ -75,80 +87,69 @@ Discover operations live with `(doc "files/")` / `(doc files/read)` in Janet, or
 | Revisit submission 3 | `(results/get 3)` | `results.get(3)` |
 | Recall the last result | `(results/last)` | `results.last()` |
 
+### Reusable modules
+
+Save a helper privately as an ordinary `0600` file (`(modules/directory)` shows where it lives), test and reload it explicitly, then promote it to `.cant/modules/` when it earns a place in the repo:
+
+```janet
+;; .cant/modules/terminal.janet
+(defn wait-for
+  "Wait for literal text in a terminal."
+  [id marker]
+  (pty/read-until id marker :timeout-ms 5000 :max-bytes 65536))
+```
+
+```janet
+(import cant/terminal)
+(terminal/wait-for tty "Ready")
+(reload cant/terminal) ; after editing — failed reloads keep the last working version
+```
+
+Discovery never executes module code. `(modules/promote "terminal" rev)` publishes a private draft to `.cant/modules/` without overwriting existing files. Monty (`from cant import terminal`) and PsychoScript (`import { terminal } from "cant"`) use the same workflow in their native syntax.
+
 ## Runtimes
 
-By default, a daemon serves one guest runtime at a time, chosen via `"language"` in config (omission defaults to `janet`). See [switching languages](docs/operations.md#switching-languages) to switch daemons or try Monty in an isolated temp directory.
+A daemon serves one default guest at a time (`"language"` in config, defaulting to `"janet"`). See [switching languages](docs/operations.md#switching-languages) or try Monty in a temp directory without touching your main daemon.
 
-For persistent JavaScript bindings, try the optional [PsychoScript guest](docs/psychoscript.md). Build it separately with `just build-psychoscript`; the runner bundles Bun. Use the standalone CLI or [enable mixed mode](docs/psychoscript.md#opt-into-a-mixed-host) on a Janet host for room REPLs and new managed sessions.
+- **Janet (default, Linux & macOS):** Embedded Janet 1.43.1 with slash/kebab names, keyword options, macros, and `(doc)`. Supported by the CLI, managed Pi, [Antigravity](#antigravity), and `cant mcp --session demo`. See the [Janet guide](skills/repl/references/janet/index.md).
+- **Monty (Python subset):** Embedded Monty 1.7.0 with `from cant import …` and frozen result records (`cant.to_wire(x)` for raw JSON). Not CPython; use host operations for I/O. Needed for standalone Pi, Pi one-shot workers, and the standalone Codex plugin. See the [Monty guide](skills/repl/references/monty/index.md).
+- **PsychoScript (optional JS):** Persistent JavaScript guest built with `just build-psychoscript` (bundles Bun). Runs standalone or in [mixed mode](docs/psychoscript.md#opt-into-a-mixed-host) on a Janet host.
 
-- **Janet (default, Linux & macOS):** Embedded Janet 1.43.1 with slash/kebab names, keyword options, macros, and native `(doc)`. Compatible definitions serialize into checkpoints and restore across restarts without replaying side effects. Supported by the CLI, managed interactive Pi, [Antigravity over MCP](#antigravity), and direct stdio `cant mcp --session demo` (standalone Pi, Pi one-shot workers, reverse Pi tools, and the standalone Codex plugin currently require Monty). See the [Janet guide](skills/repl/references/janet/index.md).
-- **Monty (Python subset):** Embedded Monty 1.7.0 with prebound namespaces (`files`, `system`, …) and explicit `from cant import …` support. Known results are frozen records (`page.total_lines`, `cant.to_wire(page)` for raw wire JSON); open dicts keep exact keys. Monty is not CPython — use host operations for files, processes, and HTTP. See the [Monty guide](skills/repl/references/monty/index.md) and [capability bindings](docs/capability-bindings.md).
+Host capabilities are defined once in the [capability catalog](docs/capability-bindings.md) (`cant sdk catalog --language janet --markdown`). On Linux with Rust and Bun 1.4+, `just guest-check` tests all three guests in isolated workspaces without a running daemon or model login.
 
-### Adding a tool or guest
+### What survives
 
-Define an operation once in [the capability catalog](docs/capability-bindings.md). Run `cant sdk catalog --language janet --markdown` to see the generated reference. The offline catalog describes built-ins, not permissions. Use REPL discovery for the current session's tools, including client extensions.
-
-From a checkout on Linux with Rust and Bun 1.4+, run `just guest-check` to check the catalog projections and exercise Janet, Monty and PsychoScript in isolated workspaces. This includes denied calls and cold restarts. No running daemon or model login is required.
-
-### What survives?
-
-- **Next submission:** bindings and definitions persist in the same session and directory. Recent results and captured output are bounded; use `output/*` to search large captured logs.
-- **Runner or daemon restart:** Janet and PsychoScript require checkpoint storage. Monty uses checkpoints when the daemon pins the bundled runner and storage passes preflight. A nonempty `CANT_MONTY_RUNNER` override or a failed checkpoint preflight disables Monty checkpoints; the workspace starts fresh on restart.
-- **What a checkpoint restores:** compatible bindings and definitions, not permissions, history, result IDs, or captured output. If a saved helper reports a retired binding, check the current tools and redefine it. Failed evaluations never roll back or replay external side effects.
-- **Reset or close:** live state, history, and workspace pins are cleared. With persistence enabled, room data, published documents, `ctx/*` frames, and context briefs live separately in SQLite under retention limits.
+- **Between turns:** bindings and definitions stay live; recent results and captured output are bounded (`output/*` searches large logs).
+- **Across restarts:** Janet and PsychoScript checkpoint definitions (Monty checkpoints when using the pinned bundled runner). Checkpoints restore definitions, not history, permissions, or result IDs, and never replay side effects. If a runner upgrade invalidates an old checkpoint, Cant fails closed and tells the agent to run `op="reset"`.
+- **On reset/close:** live REPL state, history, and workspace pins clear. Private module files, room state, published documents, and `ctx/*` frames live separately and survive resets.
 
 ## Connect an agent
 
-For Janet or Monty, configure `cant mcp` as a stdio server with `cant` on `PATH` (for Janet, pass `--session <name>` and include `"language": "janet"` on each `repl` call).
+For stdio MCP (Janet or Monty), run `cant mcp` with `cant` on `PATH` (for Janet, pass `--session <name>` and `"language": "janet"` on each `repl` call).
 
-For [managed JavaScript](docs/psychoscript.md#managed-javascript-sessions), Pi uses its native adapter, Antigravity uses the installed plugin, and Codex uses a private app-server configuration. Both JavaScript MCP bridges expose `repl` and session-scoped `jobs`; Antigravity also exposes `background`. Use live REPL discovery for tools provided by connected clients.
+- **Pi:** `pi install "$PWD/adapters/pi"` (set `CANT_BIN` if needed). Strict mode replaces built-in file/bash/MCP tools with `repl`. Use `/repl`, `/jobs`, and `/cant [status|strict|hybrid|off|driver pi|agy]`. Extensions can register REPL providers via `cant:repl:collect:v1` ([`repl-providers.ts`](adapters/pi/src/repl-providers.ts)).
+- **Antigravity:** `mkdir -p ~/.gemini/config/plugins && ln -s "$PWD/adapters/antigravity" ~/.gemini/config/plugins/cant`. Start the Janet daemon first. Cant's own `agy` workers run `agy acp --stdio` (`CANT_AGY_BIN` overrides `agy`) with permissions denied by default.
+- **Codex:** See [`adapters/codex/`](adapters/codex/) for managed JavaScript and standalone Monty setup. Delegated workers run a private `codex app-server` (`CANT_CODEX_BIN` overrides `codex`).
 
-### Pi
+## Jobs, rooms & workspaces
 
-Managed interactive Pi sessions use the adapter hub. Pi as a one-shot worker (`--driver pi`) requires Monty running without checkpoints.
+Start async commands instead of polling: `(jobs/start ["cargo" "check"])` in Janet, `jobs.start(["cargo", "check"])` in Monty, `cant().background.start({script: "cargo", args: ["check"]})` in PsychoScript (or the `background` MCP tool in Antigravity). Inspect with `cant jobs`.
 
-```sh
-pi install "$PWD/adapters/pi"
-```
-
-Set `CANT_BIN` before launching Pi if needed. Strict mode replaces built-in file, bash, and `mcp__*` tools with `repl`. Use `/repl` for the agent's workspace, `/jobs` for background work, and `/cant [status|strict|hybrid|off|driver pi|agy]` for mode/worker controls. Pi extensions can register REPL-only providers via the `cant:repl:collect:v1` event (see [`repl-providers.ts`](adapters/pi/src/repl-providers.ts)).
-
-### Antigravity
-
-```sh
-mkdir -p ~/.gemini/config/plugins
-ln -s "$PWD/adapters/antigravity" ~/.gemini/config/plugins/cant
-```
-
-Start the Janet daemon first and restart Antigravity after switching languages. Managed interactive sessions use the launching session's workspace; standalone sessions rely on the plugin's pre-tool hook for conversation ID and working directory. Cant's own `agy` workers launch a local `agy acp --stdio` session (`CANT_AGY_BIN` overrides `agy`) with permission requests denied by default.
-
-### Codex
-
-See the [Codex plugin](adapters/codex/) for managed JavaScript and the standalone Monty plugin’s hooks, statusline and `cant repl --attach` workflows. For Cant delegates, the daemon starts a private `codex app-server` (`CANT_CODEX_BIN` overrides `codex`).
-
-## Background work & rooms
-
-Use completion notifications instead of polling. Where enabled, start an async command in your live guest:
-
-- Janet: `(jobs/start ["cargo" "check"])`. Monty: `jobs.start(["cargo", "check"])`. Inspect with `cant jobs`.
-- PsychoScript in [Pi](skills/repl/references/psychoscript/jobs.md) or [Codex](adapters/codex/skills/cant-repl/references/psychoscript/jobs.md): `cant().background.start({script: "cargo", args: ["check"]})`.
-- [PsychoScript in Antigravity](adapters/antigravity/skills/cant-repl/references/psychoscript/jobs.md): use the `background` MCP tool instead of starting commands in the REPL.
-
-Sessions on the same daemon can discover peers (`peers/list`), open channels (`channels/*`), and share reactive room bindings (`room/*`). Plain JSON values remain readable across language switches; published room functions belong to the guest that published them. See the [Janet](skills/repl/references/janet/channels.md), [Monty](skills/repl/references/monty/channels.md) or [PsychoScript](skills/repl/references/psychoscript/channels.md) channel guides and the [workspace pool guide](docs/workspace-pool.md).
+Sessions on the same daemon can discover peers (`peers/list`), talk in channels (`channels/*`), share guarded room state (`room/*`), and lease isolated Git/`jj` checkouts (`workspaces/*`). Plain JSON values cross language switches; published room functions belong to the guest that published them.
 
 ## Documentation
 
-- [Capability bindings & Monty SDK](docs/capability-bindings.md) — `CapabilityMeta`, guest projection, dispatch, and `cant sdk stubs`
-- [Client protocol](docs/client-protocol.md) — mounted preludes & private previews, published room documents, reply capabilities, and live capability changes
-- [Context, sub-LM calls & skills](docs/context-and-skills.md) — `ctx/*` durable frames/checkpoints/auto-rotation, `llm/ask` & `llm/map`, and cross-harness skill delivery
-- [Operations](docs/operations.md) — switching languages, isolated parallel daemons, and Janet release packaging / replay-free upgrades
-- [Workspace pools](docs/workspace-pool.md) — pooled Git/jj slots and lifecycle operations
-- [Skill projection](docs/skill-projection.md) — language-aware `SKILL.md` templates and bundle regeneration
-- Guest REPL references: [Janet](skills/repl/references/janet/index.md) · [Monty](skills/repl/references/monty/index.md) · [PsychoScript](skills/repl/references/psychoscript/index.md)
+- [Capability bindings & Monty SDK](docs/capability-bindings.md)
+- [Client protocol](docs/client-protocol.md) — mounted helpers, previews, room documents, live capability updates
+- [Context, sub-LM calls & skills](docs/context-and-skills.md) — `ctx/*`, `llm/ask`, `llm/map`, skill delivery
+- [Operations](docs/operations.md) — switching languages, `systemd` supervision & rollback, parallel daemons, packaging
+- [Workspace pools](docs/workspace-pool.md) — Git/`jj` slot leases
+- [Skill projection](docs/skill-projection.md) — language-aware `SKILL.md` generation
+- Guest guides: [Janet](skills/repl/references/janet/index.md) · [Monty](skills/repl/references/monty/index.md) · [PsychoScript](skills/repl/references/psychoscript/index.md)
 
 ## Config
 
-Config lookup: `$CANT_CONFIG`, then `$XDG_CONFIG_HOME/cant/config.json`, then `~/.config/cant/config.json`. State directory: `$CANT_DATA_DIR`, then `persistence.dataDir`, then `$XDG_DATA_HOME/cant` or `~/.local/share/cant`.
+Lookup order: `$CANT_CONFIG`, `$XDG_CONFIG_HOME/cant/config.json`, `~/.config/cant/config.json`. Data dir: `$CANT_DATA_DIR`, `persistence.dataDir`, `$XDG_DATA_HOME/cant`, `~/.local/share/cant`.
 
 ```json
 {
@@ -169,12 +170,12 @@ Config lookup: `$CANT_CONFIG`, then `$XDG_CONFIG_HOME/cant/config.json`, then `~
 
 ## Security & notes
 
-- **Use Cant only with trusted projects and agents.** Guest runners execute in separate processes with cleared environments, private working directories, resource limits, and timeouts, but this is **not** an OS or filesystem sandbox — host capabilities and delegated workers run with your user permissions. OS sandboxing belongs at a higher layer (containers or VMs).
-- **Local socket trust boundary:** The daemon's Unix socket (`0600`) is a same-user administrative interface. Private rooms scope what agents see through Cant (requiring explicit membership; making a room public exposes existing history and Room Env), but they are not encrypted or isolated against other processes running as your OS user.
+- **Not a sandbox:** Guest runners use separate processes with cleared environments, resource limits, and timeouts, but host capabilities and delegated workers run with your user permissions. Use Cant only with trusted projects and agents; put OS sandboxing in a container or VM.
+- **Socket boundary:** The `0600` Unix socket is a same-user admin interface. Private rooms scope what agents see via Cant, but aren't isolated from other processes running as your OS user.
 
 ## License
 
-Cant is [MIT-licensed](LICENSE). When redistributing binaries containing the embedded runtimes, include:
+MIT ([LICENSE](LICENSE)). Redistributed binaries containing embedded runtimes must also include:
 
-- [Janet 1.43.1 MIT license](third-party/janet/LICENSE) for `cant-janet-runner`.
-- [Monty 1.7.0 MIT license](third-party/monty/LICENSE), plus the [CPython 3.14.10 license](third-party/monty/stdlib/LICENSE) and [modification notice](third-party/monty/stdlib/NOTICE) for `cant-monty-runner`.
+- [Janet 1.43.1 MIT license](third-party/janet/LICENSE) (`cant-janet-runner`)
+- [Monty 1.7.0 MIT license](third-party/monty/LICENSE), [CPython 3.14.10 license](third-party/monty/stdlib/LICENSE), and [modification notice](third-party/monty/stdlib/NOTICE) (`cant-monty-runner`)
