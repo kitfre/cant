@@ -20589,4 +20589,251 @@ done
             "recent pre-turn frame should be retained"
         );
     }
+
+    #[tokio::test]
+    async fn duplicate_watches_coalesce_and_pre_checkpoint_watches_prune_on_rotation() {
+        use crate::comms::env::{CasExpectation, RoomSetOpts, RoomWatchFilter};
+        use cant_protocol::daemon::RoomBindingKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            StateStore::open(&crate::config::PersistenceConfig {
+                enabled: true,
+                data_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            })
+            .unwrap()
+            .0,
+        );
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let room = comms
+            .open_channel(
+                "human",
+                dir.path(),
+                OpenChannelOpts {
+                    name: Some("orchard".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel;
+        store
+            .commit(StoreOp::UpsertSession(Box::new(SessionRow {
+                repl_guest: Some(crate::config::GuestId::Janet),
+                summary: SessionSummary {
+                    id: "steward".into(),
+                    channel_id: Some(room.id.clone()),
+                    parent_session_id: None,
+                    driver: "agy".into(),
+                    cwd: "/workspace/demo".into(),
+                    model: None,
+                    available_models: Vec::new(),
+                    handle: Some("steward".into()),
+                    role: AgentRole::Steward,
+                    status: SessionStatus::Idle,
+                    last_error: None,
+                    resume_mode: None,
+                    interrupted_turn_seq: None,
+                    last_turn_metrics: None,
+                    context_usage: None,
+                    active_checkpoint_id: None,
+                    auto_rotate_percent: None,
+                    last_checkpoint_stats: None,
+                },
+                daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
+                driver_handle_json: None,
+                in_flight_turn_seq: None,
+                interrupted_turn_seq: None,
+                resume_mode: None,
+                system_prompt: None,
+                checkpoint_seed_pending: false,
+                next_turn_seq: 1,
+                created_at: 100,
+                updated_at: 100,
+            })))
+            .unwrap();
+        comms.register_managed("steward", Some(&room.id));
+        comms.touch_peer("steward", dir.path(), HarnessKind::Worker);
+        comms.join_channel("steward", dir.path(), &room.id).unwrap();
+        let _ = comms.announce("steward", dir.path(), Some("steward"), None, None);
+        comms.touch_peer("worker-1", dir.path(), HarnessKind::Worker);
+        comms
+            .join_channel("worker-1", dir.path(), &room.id)
+            .unwrap();
+        let _ = comms.announce("worker-1", dir.path(), Some("worker"), None, None);
+
+        // Arm TWO overlapping watches for steward on the exact same binding (worker/status).
+        let (_, w1) = comms
+            .room_env_watch(
+                "steward",
+                Some(&room.id),
+                "worker/status",
+                RoomWatchFilter::FieldEquals {
+                    field: "status".into(),
+                    value: json!("done"),
+                },
+                true,
+                Some("first watch".into()),
+            )
+            .unwrap();
+        let (_, w2) = comms
+            .room_env_watch(
+                "steward",
+                Some(&room.id),
+                "worker/status",
+                RoomWatchFilter::AnyChange,
+                true,
+                Some("second watch".into()),
+            )
+            .unwrap();
+        assert_ne!(w1.id, w2.id);
+
+        // Worker writes worker/status = done once -> BOTH overlapping watches fire before checkpoint.
+        let (_, _, done_change) = comms
+            .room_env_set(
+                "worker-1",
+                Some(&room.id),
+                RoomSetOpts {
+                    name: "status".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"status": "done"}),
+                    },
+                    doc: None,
+                    shared: false,
+                    expectation: CasExpectation::Any,
+                },
+            )
+            .unwrap();
+        let pending_before: Vec<_> = comms
+            .pending_notices()
+            .into_iter()
+            .filter(|o| o.key.recipient == "steward")
+            .collect();
+        assert_eq!(pending_before.len(), 2);
+
+        // Steward updates room/digest after done_change.rev and creates a checkpoint at digest_rev.
+        let (_, _, digest_change) = comms
+            .room_env_set(
+                "steward",
+                Some(&room.id),
+                RoomSetOpts {
+                    name: "room/digest".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"direction": "all caught up"}),
+                    },
+                    doc: None,
+                    shared: true,
+                    expectation: CasExpectation::Any,
+                },
+            )
+            .unwrap();
+        assert!(digest_change.rev > done_change.rev);
+        let cp_digest_rev = comms.room_digest_rev(&room.id);
+        assert_eq!(cp_digest_rev, Some(digest_change.rev));
+
+        // Arm TWO overlapping watches and trigger a POST-checkpoint write (rev > cp.digest_rev).
+        let _ = comms
+            .room_env_watch(
+                "steward",
+                Some(&room.id),
+                "worker/after",
+                RoomWatchFilter::AnyChange,
+                true,
+                None,
+            )
+            .unwrap();
+        let _ = comms
+            .room_env_watch(
+                "steward",
+                Some(&room.id),
+                "worker/after",
+                RoomWatchFilter::FieldEquals {
+                    field: "status".into(),
+                    value: json!("done"),
+                },
+                true,
+                Some("post-checkpoint note".into()),
+            )
+            .unwrap();
+        let (_, _, after_change) = comms
+            .room_env_set(
+                "worker-1",
+                Some(&room.id),
+                RoomSetOpts {
+                    name: "after".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"status": "done"}),
+                    },
+                    doc: None,
+                    shared: false,
+                    expectation: CasExpectation::Any,
+                },
+            )
+            .unwrap();
+        assert!(after_change.rev > digest_change.rev);
+
+        // Reconcile on rotation: BOTH pre-checkpoint watches (done_change.rev <= digest_rev)
+        // are pruned, and the duplicate post-checkpoint watches on (worker/after, after_change.rev)
+        // are coalesced into ONE notice.
+        let pruned = comms.reconcile_watches_on_rotation("steward", &room.id, cp_digest_rev);
+        assert_eq!(pruned, 3);
+        let remaining: Vec<_> = comms
+            .pending_notices()
+            .into_iter()
+            .filter(|o| o.key.recipient == "steward")
+            .collect();
+        assert_eq!(remaining.len(), 1);
+        assert!(
+            remaining[0]
+                .key
+                .cause
+                .ends_with(&format!(":{}", after_change.rev)),
+            "only coalesced post-checkpoint watch should remain, got: {}",
+            remaining[0].key.cause
+        );
+
+        // Second rotation with NO pre-checkpoint watches to prune still coalesces duplicate
+        // post-checkpoint watches on the same (key, rev).
+        let _ = comms
+            .room_env_watch(
+                "steward",
+                Some(&room.id),
+                "worker/second",
+                RoomWatchFilter::AnyChange,
+                true,
+                None,
+            )
+            .unwrap();
+        let _ = comms
+            .room_env_watch(
+                "steward",
+                Some(&room.id),
+                "worker/second",
+                RoomWatchFilter::AnyChange,
+                true,
+                Some("dup second".into()),
+            )
+            .unwrap();
+        let _ = comms
+            .room_env_set(
+                "worker-1",
+                Some(&room.id),
+                RoomSetOpts {
+                    name: "second".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"status": "done"}),
+                    },
+                    doc: None,
+                    shared: false,
+                    expectation: CasExpectation::Any,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            comms.reconcile_watches_on_rotation("steward", &room.id, cp_digest_rev),
+            1
+        );
+
+        store.shutdown();
+    }
 }

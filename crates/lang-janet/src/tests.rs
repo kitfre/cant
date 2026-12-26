@@ -587,3 +587,17 @@ fn files_grep_count_only_and_files_stats_project_losslessly() {
         }))
         .unwrap();
 }
+
+#[test]
+fn files_edit_doc_explains_json_string_key_edit_shape() {
+    let edit = route("files/edit");
+    let doc = edit.doc();
+    assert!(doc.contains("oldText"), "missing oldText in doc: {doc}");
+    assert!(doc.contains("newText"), "missing newText in doc: {doc}");
+    assert!(doc.contains("startText"), "missing startText in doc: {doc}");
+    assert!(doc.contains("endText"), "missing endText in doc: {doc}");
+    assert!(
+        doc.contains(r#"(files/edit "README.md" [{"oldText" "old" "newText" "new"}])"#),
+        "missing files/edit example in doc: {doc}"
+    );
+}

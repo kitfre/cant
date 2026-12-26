@@ -661,6 +661,14 @@ impl RoomEnv {
         self.rev
     }
 
+    pub(crate) fn read_rev(&self, sid: &str, key: &str) -> Option<u64> {
+        self.read_sets.get(sid)?.get(key).map(|c| c.read_rev)
+    }
+
+    pub(crate) fn has_binding(&self, key: &str) -> bool {
+        self.bindings.contains_key(key)
+    }
+
     pub fn next_watch_seq(&self) -> u64 {
         self.next_watch_seq
     }

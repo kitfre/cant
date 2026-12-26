@@ -4461,3 +4461,47 @@ async fn jj_merge_op_with_unreached_parent_preserves_unchanged_and_rejects_chang
         pool.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn jj_clean_merged_slot_stays_idle_across_restart_and_first_refresh() {
+    if !jj_available() {
+        return;
+    }
+    let (f, r) = init("no-colocate");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let p = &g.path;
+    sentinel(p);
+    put(p, "merged.txt", "shipped\n");
+    cmd(p, "jj commit -m shipped");
+    let s = release(&pool, &g).await.unwrap();
+    let merged_head = ready(&s);
+
+    // Externally advance trunk to the released slot's commit before daemon restart.
+    cmd(
+        &r,
+        &format!("jj bookmark move trunk --to {}", merged_head.0),
+    );
+    assert_eq!(jj_rev(&r, "trunk"), merged_head.0);
+
+    // Restart pool (runs boot recovery) and immediately refresh.
+    pool.shutdown().await.unwrap();
+    let pool = start(&f).await;
+    let recovered = &pool.snapshot().repos[0].slots[0];
+    assert_eq!(recovered.state, SlotState::Idle);
+    assert_eq!(f.record().anchor.unwrap().expected_head, merged_head);
+
+    let refreshed = pool.refresh(g.slot_id.clone()).await.unwrap();
+    assert_eq!(
+        refreshed.state,
+        SlotState::Idle,
+        "first refresh after restart must keep clean merged jj slot Idle, not Dirty(Unsafe)"
+    );
+
+    let next = grant(&pool).await.unwrap();
+    assert_eq!(next.path, *p);
+    assert_eq!(next.base_rev, merged_head);
+    assert_eq!(get(p, "merged.txt"), "shipped\n");
+    assert_eq!(get(p, "target/warm"), "kept");
+    pool.shutdown().await.unwrap();
+}

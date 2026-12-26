@@ -2245,17 +2245,24 @@ impl SessionManager {
         entry.summary.resume_mode = None;
         entry.resume_mode = None;
         entry.summary.active_checkpoint_id = Some(checkpoint_id.clone());
+        let mut cp_digest_rev = None;
         if let Some(ref store) = self.store {
             if let Ok(Some(cp)) = store.get_context_checkpoint(&checkpoint_id) {
                 if cp.session_id == session_id {
+                    cp_digest_rev = cp.digest_rev;
                     entry.summary.last_checkpoint_stats = Some(cp.telemetry());
                 }
             }
         }
         entry.checkpoint_seed_pending = true;
         entry.pending_rotation = None;
+        let room = entry.summary.channel_id.clone();
         let summary = entry.summary.clone();
         drop(inner);
+        if let Some(room_id) = room.as_deref() {
+            self.comms
+                .reconcile_watches_on_rotation(session_id, room_id, cp_digest_rev);
+        }
         self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
         Ok(true)
     }
@@ -2351,13 +2358,16 @@ impl SessionManager {
             entry.resume_mode = None;
             entry.sample_origin = None;
             entry.summary.active_checkpoint_id = Some(target_cp_id.clone());
+            let mut cp_digest_rev = None;
             if let Some(ref store) = mgr.store {
                 if let Ok(Some(cp)) = store.get_context_checkpoint(&target_cp_id) {
                     if cp.session_id == session_id {
+                        cp_digest_rev = cp.digest_rev;
                         entry.summary.last_checkpoint_stats = Some(cp.telemetry());
                     }
                 }
             }
+            let room = entry.summary.channel_id.clone();
             entry.checkpoint_seed_pending = true;
             entry.pending_rotation = None;
             let mut saved = Reservations::new();
@@ -2372,6 +2382,11 @@ impl SessionManager {
                 }
             }
             entry.runtime.rotating_handoff = (!saved.is_empty()).then_some(saved);
+            drop(inner);
+            if let Some(room_id) = room.as_deref() {
+                mgr.comms
+                    .reconcile_watches_on_rotation(session_id, room_id, cp_digest_rev);
+            }
         }
         let _ = proc.shutdown().await;
         drop(push_guard);

@@ -584,7 +584,44 @@ impl Actor {
                             slot.observed = Some(obs);
                             continue;
                         }
+                        let was_idle = matches!(slot.state, SlotState::Idle);
+                        let was_idle_move = jj::idle_move(slot, &obs);
                         slot.record_inspection(obs);
+                        if !was_idle
+                            && !was_idle_move
+                            && matches!(slot.state, SlotState::Idle)
+                            && slot
+                                .observed
+                                .as_ref()
+                                .is_some_and(|o| o.ahead == 0 && o.dirty.is_none())
+                        {
+                            if let Some(current_obs) = slot.observed.clone() {
+                                let needs_reclaim = current_obs.head != current_obs.target
+                                    || slot
+                                        .anchor
+                                        .as_ref()
+                                        .is_some_and(|a| a.expected_head != current_obs.head);
+                                if needs_reclaim {
+                                    match backend
+                                        .reclaim_clean_merged(&repo, slot, current_obs)
+                                        .await
+                                    {
+                                        Ok(reclaimed)
+                                            if reclaimed.ahead == 0
+                                                && reclaimed.dirty.is_none() =>
+                                        {
+                                            if let Some(anchor) = slot.anchor.as_mut() {
+                                                anchor.base_rev = reclaimed.head.clone();
+                                                anchor.expected_head = reclaimed.head.clone();
+                                                anchor.cursor = reclaimed.cursor.clone();
+                                            }
+                                            slot.observe(reclaimed);
+                                        }
+                                        _ => slot.dirty(DirtyReason::Incomplete),
+                                    }
+                                }
+                            }
+                        }
                         let _ = slot.release_if_idle(&repo, backend.as_ref(), &store).await;
                     }
                     Err(e) => slot.failed_inspection(&repo, backend.as_ref(), e).await,

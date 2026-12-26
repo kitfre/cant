@@ -1056,6 +1056,192 @@ impl CommsHub {
         Ok(value)
     }
 
+    /// Prune already-seen or pre-checkpoint pending watch notices for `recipient`
+    /// in `room` when rotating to a checkpoint. Keeps post-checkpoint watches and
+    /// any watch linked to a failed child report.
+    pub(crate) fn reconcile_watches_on_rotation(
+        &self,
+        recipient: &str,
+        room: &str,
+        digest_rev: Option<u64>,
+    ) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(ch) = inner.channels.get_mut(room) else {
+            return 0;
+        };
+        let has_digest = ch.env.has_binding("room/digest");
+        let mut to_remove: Vec<(NoticeKey, Option<(String, u64)>)> = Vec::new();
+        let mut pruned_watches: Vec<(String, u64)> = Vec::new();
+        for (key, pending) in &ch.pending {
+            if key.recipient != recipient {
+                continue;
+            }
+            let Coordination::Watch { change, .. } = &pending.notice else {
+                continue;
+            };
+            let already_read = ch
+                .env
+                .read_rev(recipient, &change.key)
+                .is_some_and(|r| r >= change.rev);
+            let covered_by_digest = has_digest && digest_rev.is_some_and(|d| change.rev <= d);
+            if !already_read && !covered_by_digest {
+                continue;
+            }
+            let failed_link = ch.pending.iter().any(|(ck, cp)| {
+                ck.recipient == recipient
+                    && matches!(
+                        &cp.notice,
+                        Coordination::ChildEnded {
+                            child_id,
+                            watch_rev: Some(rev),
+                            failed: true,
+                            ..
+                        } if *rev == change.rev && *child_id == change.by_session_id
+                    )
+            });
+            if failed_link {
+                continue;
+            }
+            to_remove.push((key.clone(), Some((change.key.clone(), change.rev))));
+            pruned_watches.push((change.by_session_id.clone(), change.rev));
+        }
+        let mut removed = 0usize;
+        if !to_remove.is_empty() {
+            // Also prune any non-failed ChildEnded linked to a pruned watch revision.
+            for (key, pending) in &ch.pending {
+                if key.recipient != recipient {
+                    continue;
+                }
+                if let Coordination::ChildEnded {
+                    child_id,
+                    watch_rev: Some(rev),
+                    failed: false,
+                    ..
+                } = &pending.notice
+                {
+                    if pruned_watches
+                        .iter()
+                        .any(|(cid, wrev)| cid == child_id && wrev == rev)
+                    {
+                        to_remove.push((key.clone(), None));
+                    }
+                }
+            }
+            let ops: Vec<StoreOp> = to_remove
+                .iter()
+                .filter_map(|(k, _)| ch.pending.get(k).map(|p| p.delete(k)))
+                .collect();
+            let commit_ok = match &self.store {
+                Some(store) => match store.commit(StoreOp::Atomic(ops)) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(%recipient, %room, %err, "failed to prune pre-checkpoint watches on rotation");
+                        false
+                    }
+                },
+                None => true,
+            };
+            if commit_ok {
+                for (k, watch_meta) in to_remove {
+                    if ch.pending.remove(&k).is_some() {
+                        removed += 1;
+                    }
+                    if let Some((binding_key, rev)) = watch_meta {
+                        let entry = ch
+                            .claimed_watches
+                            .entry((binding_key, recipient.to_owned()))
+                            .or_insert(0);
+                        *entry = (*entry).max(rev);
+                    }
+                }
+            }
+        }
+        // Coalesce any remaining post-checkpoint duplicate watches for the same (key, rev).
+        let mut remaining_watches: Vec<(NoticeKey, u64, String, u64)> = ch
+            .pending
+            .iter()
+            .filter_map(|(k, p)| {
+                if k.recipient != recipient {
+                    return None;
+                }
+                let Coordination::Watch { change, .. } = &p.notice else {
+                    return None;
+                };
+                Some((k.clone(), p.order, change.key.clone(), change.rev))
+            })
+            .collect();
+        remaining_watches.sort_by(|a, b| (a.1, &a.0.cause).cmp(&(b.1, &b.0.cause)));
+        let mut seen: HashMap<(String, u64), NoticeKey> = HashMap::new();
+        let mut dup_keys: Vec<(NoticeKey, NoticeKey)> = Vec::new();
+        for (k, _, bkey, rev) in remaining_watches {
+            if let Some(keeper) = seen.get(&(bkey.clone(), rev)) {
+                dup_keys.push((k, keeper.clone()));
+            } else {
+                seen.insert((bkey, rev), k);
+            }
+        }
+        if !dup_keys.is_empty() {
+            let mut dedup_ops = Vec::new();
+            let mut merged_updates: Vec<(NoticeKey, Pending)> = Vec::new();
+            for (dup, keeper) in &dup_keys {
+                if let Some(dup_p) = ch.pending.get(dup) {
+                    dedup_ops.push(dup_p.delete(dup));
+                    if let Coordination::Watch {
+                        handoff: dup_handoff,
+                        note: dup_note,
+                        ..
+                    } = &dup_p.notice
+                    {
+                        let mut updated = merged_updates
+                            .iter()
+                            .find(|(k, _)| k == keeper)
+                            .map(|(_, p)| p.clone())
+                            .or_else(|| ch.pending.get(keeper).cloned())
+                            .unwrap();
+                        let mut changed = false;
+                        if let Coordination::Watch { handoff, note, .. } = &mut updated.notice {
+                            if *dup_handoff && !*handoff {
+                                *handoff = true;
+                                changed = true;
+                            }
+                            if note.is_none() && dup_note.is_some() {
+                                *note = dup_note.clone();
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            if let Some((_, slot)) =
+                                merged_updates.iter_mut().find(|(k, _)| k == keeper)
+                            {
+                                *slot = updated;
+                            } else {
+                                merged_updates.push((keeper.clone(), updated));
+                            }
+                        }
+                    }
+                }
+            }
+            for (k, p) in &merged_updates {
+                dedup_ops.push(p.put(k));
+            }
+            let commit_ok = match &self.store {
+                Some(store) => store.commit(StoreOp::Atomic(dedup_ops)).is_ok(),
+                None => true,
+            };
+            if commit_ok {
+                for (dup, _) in dup_keys {
+                    if ch.pending.remove(&dup).is_some() {
+                        removed += 1;
+                    }
+                }
+                for (k, p) in merged_updates {
+                    ch.pending.insert(k, p);
+                }
+            }
+        }
+        removed
+    }
+
     pub(crate) fn reset_coordination(
         &self,
         sid: &str,

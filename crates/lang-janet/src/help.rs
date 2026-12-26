@@ -84,11 +84,15 @@ pub(super) fn document(
         "background.start" => doc.push_str(
             "\n:notify defaults to :active. :passive queues without waking; :off or explicit cancellation suppresses notice. The receipt's :notify is a string.",
         ),
+        "files.edit" => doc.push_str(
+            "\nedits is a vector of JSON maps using exact string keys: {\"oldText\" \"...\" \"newText\" \"...\"} or {\"startText\" \"...\" \"endText\" \"...\" \"newText\" \"...\"}. Keyword keys like :old-text are rejected.",
+        ),
         "jobs.tail" => doc.push_str("\nUse the receipt's :id. Reading :output does not advance the cursor."),
         _ => (),
     }
     let example = match wire.as_str() {
         "files.read" => r#"(get (files/read "README.md" :limit 80) :text)"#,
+        "files.edit" => r#"(files/edit "README.md" [{"oldText" "old" "newText" "new"}])"#,
         "room.set" => r#"(room/put "room/report" {"buildID" "A7"} :based-on 0)"#,
         "room.setFn" => r#"(room/publish-fn "room/id" `(fn [x] x)` :based-on 0)"#,
         "room.get" => {
