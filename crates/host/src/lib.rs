@@ -16,6 +16,7 @@ pub mod runner_process;
 pub mod sessions;
 pub mod statusline;
 pub mod store;
+pub mod systemd;
 
 fn now_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};

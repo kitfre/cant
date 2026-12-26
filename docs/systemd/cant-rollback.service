@@ -1,0 +1,7 @@
+[Unit]
+Description=One-shot automatic rollback for cant.service on failed upgrade
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B %h/.local/state/cant/ops/rollback-cant.py

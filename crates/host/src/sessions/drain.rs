@@ -236,6 +236,7 @@ impl SessionManager {
             total: work.len(),
             sessions: sessions.into_values().collect(),
             queued,
+            supervised: false,
         }
     }
 
@@ -379,9 +380,19 @@ impl SessionManager {
         Ok((false, active_turns))
     }
 
+    #[cfg(test)]
     pub(crate) fn request_shutdown(
         &self,
         drain_ms: Option<u64>,
+    ) -> Result<(DaemonResponse, TaskTrackerToken), String> {
+        self.request_shutdown_with_restart(drain_ms, false, false)
+    }
+
+    pub(crate) fn request_shutdown_with_restart(
+        &self,
+        drain_ms: Option<u64>,
+        restart: bool,
+        force: bool,
     ) -> Result<(DaemonResponse, TaskTrackerToken), String> {
         let mut phase = self.gate();
         if matches!(*phase, Phase::Committed { .. }) {
@@ -390,12 +401,25 @@ impl SessionManager {
         if drain_ms.is_some_and(|ms| !(1..=3_600_000).contains(&ms)) {
             return Err("drain_ms must be in 1..=3600000".into());
         }
-        phase.cancel_restart();
+        if force && restart {
+            // Force-restart under supervision immediately interrupts any active
+            // drain and commits restart=true so the daemon exits RESTART_EXIT_CODE.
+            *phase = Phase::Stopping {
+                restart: true,
+                flush_deadline: None,
+            };
+            self.shutting_down.store(true, Ordering::SeqCst);
+            self.drain.changed.notify_one();
+            return Ok((self.snapshot(0), self.drain.acks.token()));
+        }
+        if !restart {
+            phase.cancel_restart();
+        }
         let response = if let Some(ms) = drain_ms {
             if phase.running() {
                 *phase = Phase::Draining {
                     deadline: Instant::now() + Duration::from_millis(ms),
-                    restart: false,
+                    restart,
                 };
                 self.drain.changed.notify_one();
             }

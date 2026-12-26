@@ -1,0 +1,23 @@
+[Unit]
+Description=Cant local REPL host, jobs daemon & MCP server
+After=default.target
+OnFailure=cant-rollback.service
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=main
+UMask=0077
+ExecStart=%h/.cargo/bin/cant daemon
+ExecStartPost=/usr/bin/python3 -I -B %h/.local/state/cant/ops/rollback-cant.py --mark-healthy
+Restart=on-failure
+RestartForceExitStatus=75
+RestartSec=2s
+WatchdogSec=30s
+TimeoutStartSec=20s
+TimeoutStopSec=60s
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

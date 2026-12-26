@@ -352,6 +352,7 @@ enum StoreCmd {
     LoadBackendPolicy(Sender<Result<BackendPolicy, String>>),
     LoadComms(Sender<Result<CommsSnapshot, String>>),
     LoadSessions(Sender<Result<SessionsSnapshot, String>>),
+    HealthPing(tokio::sync::oneshot::Sender<bool>),
     AdoptLegacyGuest {
         guest: GuestId,
         session_ids: Option<Vec<String>>,
@@ -910,6 +911,16 @@ impl StateStore {
         })
     }
 
+    /// Lightweight async probe routed through the SQLite actor thread.
+    /// Returns `true` only if the actor loop and SQLite connection respond.
+    pub async fn health_ping(&self) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.tx.send(StoreCmd::HealthPing(tx)).is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
     pub fn flush(&self) {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(StoreCmd::Flush(tx)).is_ok() {
@@ -1223,6 +1234,13 @@ fn handle_control(
             reply,
         } => {
             let _ = reply.send(search_fts(conn, &query, limit));
+            false
+        }
+        StoreCmd::HealthPing(reply) => {
+            let ok = conn
+                .query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+                .is_ok();
+            let _ = reply.send(ok);
             false
         }
         StoreCmd::Flush(reply) => {

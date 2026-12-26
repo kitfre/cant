@@ -1953,6 +1953,10 @@ pub enum DaemonRequest {
     },
     DrainShutdown {
         drain_ms: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        restart: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     Shutdown,
 }
@@ -2311,6 +2315,8 @@ pub enum DaemonResponse {
         total: usize,
         sessions: Vec<DrainSession>,
         queued: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supervised: bool,
     },
     WorkspacePool {
         reply: crate::pool::PoolReply,
@@ -2346,6 +2352,8 @@ pub enum DaemonResponse {
         pid: u32,
         languages: Vec<String>,
         drivers: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supervised: bool,
     },
     Status {
         status: DaemonStatusSnapshot,

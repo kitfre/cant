@@ -1660,6 +1660,7 @@ mod tests {
                     pid: 42,
                     languages: languages.into_iter().map(ToString::to_string).collect(),
                     drivers: vec!["agy".into()],
+                    supervised: false,
                 })
                 .unwrap();
                 let mut stream = reader.into_inner();

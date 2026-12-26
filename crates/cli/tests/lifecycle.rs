@@ -32,6 +32,9 @@ fn cli_command(socket: &Path) -> Command {
     let base = socket.parent().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_cant"));
     command
+        .env_remove("NOTIFY_SOCKET")
+        .env_remove("WATCHDOG_USEC")
+        .env_remove("WATCHDOG_PID")
         .env("TOKIO_WORKER_THREADS", "2")
         .env("CANT_DATA_DIR", base.join("data"))
         .env("CANT_CONFIG", base.join("config.toml"))
@@ -318,7 +321,7 @@ fn drain_flags_validate_and_legacy_daemon_never_receives_implicit_force() {
         let mut client = BufReader::new(listener.accept().unwrap().0);
         assert_eq!(
             read_frame(&mut client),
-            json!({"type":"drain_shutdown","drain_ms":30000})
+            json!({"type":"drain_shutdown","drain_ms":30000,"restart":true})
         );
         writeln!(
             client.get_mut(),
@@ -2492,4 +2495,266 @@ fn durable_monty_daemon_without_env_override_supports_cli_attach_and_mcp_routes(
     );
 
     let _ = request(&socket, "shutdown");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn systemd_notify_ready_watchdog_and_steward_restart_exits_75() {
+    use std::os::unix::net::UnixDatagram;
+
+    let dir = TestDir::new("sd-notify-steward");
+    let socket = dir.0.join("cant.sock");
+    let notify_path = dir.0.join("notify.sock");
+    let notify = UnixDatagram::bind(&notify_path).unwrap();
+    notify
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    let mut daemon = cli_command(&socket)
+        .env("NOTIFY_SOCKET", &notify_path)
+        .env("WATCHDOG_USEC", "800000")
+        .env("CANT_PI_BIN", mock_pi(&dir))
+        .env("CANT_JANET_RUNNER", env!("CARGO_BIN_EXE_cant-janet-runner"))
+        .arg("daemon")
+        .spawn()
+        .unwrap();
+
+    let read_notify = || {
+        let mut buf = [0u8; 512];
+        let n = notify.recv(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+
+    // Wait for READY=1, then at least one real WATCHDOG=1 heartbeat.
+    let mut saw_ready = false;
+    let mut saw_watchdog = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !(saw_ready && saw_watchdog) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing sd_notify events: ready={saw_ready} watchdog={saw_watchdog}"
+        );
+        let msg = read_notify();
+        if msg.lines().any(|l| l == "READY=1") {
+            saw_ready = true;
+        }
+        if msg.lines().any(|l| l == "WATCHDOG=1") {
+            saw_watchdog = true;
+        }
+    }
+
+    let pong = wait_for_ping(&socket);
+    assert_eq!(pong["pid"], daemon.id());
+    assert_eq!(pong["supervised"], true, "{pong}");
+
+    // Start a steward and run a REPL eval that calls (daemon/restart) then sleeps
+    // past the ordinary 250ms response barrier: the turn must complete cleanly
+    // before drain exits with RESTART_EXIT_CODE (75).
+    let started = exchange(
+        &socket,
+        json!({"type":"session_start", "driver":"pi", "cwd":dir.0, "handle":"lead", "role":"steward"}),
+    )
+    .0;
+    let sid = started["session"]["id"].as_str().unwrap();
+    let launch_file = dir.0.join(format!("launch.{sid}"));
+    let launch_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !launch_file.is_file() {
+        assert!(
+            std::time::Instant::now() < launch_deadline,
+            "mock pi did not write launch token"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let reply = eval_managed(
+        &socket,
+        sid,
+        "(do (daemon/restart :drain-timeout 30) (get (system/run [\"sleep\" \"0.5\"]) :ok))",
+    );
+    assert_eval(reply, 1, "true");
+
+    let exit_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < exit_deadline,
+            "supervised daemon did not exit after steward restart"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        status.code(),
+        Some(75),
+        "expected RESTART_EXIT_CODE 75, got {status:?}"
+    );
+
+    // Drain any buffered datagrams and assert STOPPING=1 was emitted.
+    notify.set_nonblocking(true).unwrap();
+    let mut saw_stopping = false;
+    let mut buf = [0u8; 512];
+    while let Ok(n) = notify.recv(&mut buf) {
+        let msg = String::from_utf8_lossy(&buf[..n]);
+        if msg.lines().any(|l| l == "STOPPING=1") {
+            saw_stopping = true;
+        }
+    }
+    assert!(saw_stopping, "expected STOPPING=1 before exit 75");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_restart_and_shutdown_under_supervisor_exit_codes() {
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::mpsc;
+
+    let dir = TestDir::new("sd-cli-restart");
+    let socket = dir.0.join("cant.sock");
+    let notify_path = dir.0.join("notify.sock");
+    let notify = UnixDatagram::bind(&notify_path).unwrap();
+    notify
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    let spawn_supervised = |sock: &Path, notify_sock: &Path| {
+        cli_command(sock)
+            .env("NOTIFY_SOCKET", notify_sock)
+            .env("CANT_JANET_RUNNER", env!("CARGO_BIN_EXE_cant-janet-runner"))
+            .arg("daemon")
+            .spawn()
+            .unwrap()
+    };
+
+    let mut first = spawn_supervised(&socket, &notify_path);
+    let first_pid = first.id();
+    let pong1 = wait_for_ping(&socket);
+    assert_eq!(pong1["pid"], first_pid);
+    assert_eq!(pong1["supervised"], true, "{pong1}");
+
+    // Simulated supervisor: waits for daemon 1 to exit 75 and launches daemon 2.
+    let (tx, rx) = mpsc::channel();
+    let sock_sup = socket.clone();
+    let notify_sup = notify_path.clone();
+    let supervisor = std::thread::spawn(move || {
+        let status = first.wait().unwrap();
+        let code = status.code();
+        assert_eq!(
+            code,
+            Some(75),
+            "expected exit 75 on restart, got {status:?}"
+        );
+        let second = spawn_supervised(&sock_sup, &notify_sup);
+        let second_pid = second.id();
+        tx.send(second_pid).unwrap();
+        second
+    });
+
+    // CLI `cant restart` must wait for the supervisor's replacement daemon rather
+    // than spawning its own child or touching any live systemd unit.
+    cli(&socket, "restart");
+    let second_pid = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    let mut second = supervisor.join().unwrap();
+    let pong2 = wait_for_ping(&socket);
+    assert_eq!(pong2["pid"], second_pid, "{pong2}");
+    assert_ne!(second_pid, first_pid);
+    assert_eq!(pong2["supervised"], true, "{pong2}");
+
+    // CLI `cant shutdown` under a supervisor must exit 0 (not 75) so systemd
+    // leaves the unit cleanly stopped.
+    cli(&socket, "shutdown");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let status2 = loop {
+        if let Some(status) = second.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "supervised daemon did not exit on shutdown"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        status2.code(),
+        Some(0),
+        "expected exit 0 on shutdown, got {status2:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_force_restart_interrupts_active_drain_under_supervisor() {
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::mpsc;
+
+    let dir = TestDir::new("sd-force-restart");
+    let socket = dir.0.join("cant.sock");
+    let notify_path = dir.0.join("notify.sock");
+    let _notify = UnixDatagram::bind(&notify_path).unwrap();
+    let pi = mock_pi(&dir);
+
+    let spawn_supervised = |sock: &Path, notify_sock: &Path, pi_bin: &Path| {
+        cli_command(sock)
+            .env("NOTIFY_SOCKET", notify_sock)
+            .env("CANT_PI_BIN", pi_bin)
+            .env("CANT_JANET_RUNNER", env!("CARGO_BIN_EXE_cant-janet-runner"))
+            .arg("daemon")
+            .spawn()
+            .unwrap()
+    };
+
+    let mut first = spawn_supervised(&socket, &notify_path, &pi);
+    let first_pid = first.id();
+    assert_eq!(wait_for_ping(&socket)["pid"], first_pid);
+
+    // Block a turn so a 30s non-restart drain stays active.
+    let rpc = |m| exchange(&socket, m).0;
+    let room =
+        rpc(json!({"type":"channel_open", "name":"demo", "cwd":dir.0}))["channel"]["id"].clone();
+    let _sid = rpc(
+        json!({"type":"session_start", "driver":"pi", "cwd":dir.0, "handle":"helper", "channel":room}),
+    )["session"]["id"]
+        .clone();
+    let (_, mut events) = request(&socket, "subscribe");
+    assert_eq!(
+        rpc(json!({"type":"channel_send", "target":room, "body":"@helper block"}))["type"],
+        "channel_sent"
+    );
+    let _perm = next_permission(&mut events);
+    let draining = rpc(json!({"type":"drain_shutdown", "drain_ms":30000}));
+    assert_eq!(draining["type"], "draining", "{draining}");
+    assert_eq!(draining["supervised"], true, "{draining}");
+
+    let (tx, rx) = mpsc::channel();
+    let sock_sup = socket.clone();
+    let notify_sup = notify_path.clone();
+    let pi_sup = pi.clone();
+    let supervisor = std::thread::spawn(move || {
+        let status = first.wait().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(75),
+            "force restart during active drain must exit 75, got {status:?}"
+        );
+        let second = spawn_supervised(&sock_sup, &notify_sup, &pi_sup);
+        tx.send(second.id()).unwrap();
+        second
+    });
+
+    // `cant restart --force` must abort the 30s drain immediately, exit 75, and
+    // wait for the supervisor's replacement daemon.
+    let out = cli_command(&socket)
+        .args(["restart", "--force"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cant restart --force failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let second_pid = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut second = supervisor.join().unwrap();
+    assert_eq!(wait_for_ping(&socket)["pid"], second_pid);
+
+    cli(&socket, "shutdown");
+    let _ = second.wait();
 }

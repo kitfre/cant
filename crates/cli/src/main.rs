@@ -9,8 +9,8 @@ use cant_host::capabilities::register_builtin_capabilities;
 use cant_host::capability::CapabilityCatalog;
 use cant_host::config::{CantConfig, GuestId};
 use cant_host::daemon::{
-    default_socket_path, restart_daemon, run_daemon_with, send_daemon_request,
-    send_daemon_request_if_running, send_guest_request, stop_daemon, StopMode,
+    default_socket_path, restart_daemon, send_daemon_request, send_daemon_request_if_running,
+    send_guest_request, stop_daemon, StopMode,
 };
 use cant_host::jobs::driver::{
     agy_acp::AgyWorkerDriver, codex::CodexWorkerDriver, WorkerDriverRegistry,
@@ -485,16 +485,43 @@ fn check_sub_llm_entry(command: &Commands, marker: Option<&std::ffi::OsStr>) -> 
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     if let Err(e) = check_sub_llm_entry(&cli.command, std::env::var_os(SUB_LLM_ENV).as_deref()) {
         eprintln!("Error: {e}");
-        std::process::exit(1);
+        return std::process::ExitCode::FAILURE;
     }
-    if let Err(e) = run(cli).await {
-        eprintln!("cant error: {e}");
-        std::process::exit(1);
+    match run_top(cli).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("cant error: {e}");
+            std::process::ExitCode::FAILURE
+        }
     }
+}
+
+async fn run_top(cli: Cli) -> Result<std::process::ExitCode, String> {
+    if let Commands::Daemon(args) = cli.command {
+        let cfg = CantConfig::load();
+        let socket = cli.socket.unwrap_or_else(default_socket_path);
+        args.validate(
+            &cfg,
+            std::env::var_os("CANT_DATA_DIR").as_deref(),
+            std::env::var_os("CANT_CONFIG").as_deref(),
+        )?;
+        guest::preflight(&cfg, &socket)?;
+        return match cant_host::daemon::run_daemon_supervised(&socket, || {
+            build_manager(&cfg, &socket, args)
+        })
+        .await?
+        {
+            cant_host::daemon::DaemonExit::Shutdown => Ok(std::process::ExitCode::SUCCESS),
+            cant_host::daemon::DaemonExit::RestartViaSupervisor => Ok(
+                std::process::ExitCode::from(cant_host::systemd::RESTART_EXIT_CODE as u8),
+            ),
+        };
+    }
+    run(cli).await.map(|()| std::process::ExitCode::SUCCESS)
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
@@ -513,15 +540,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::Skills(SkillCommand::Render { language }) => render_skill(&language),
         Commands::CheckpointCheck { data_dir } => checkpoint_check::run(&data_dir).await,
-        Commands::Daemon(args) => {
-            args.validate(
-                &cfg,
-                std::env::var_os("CANT_DATA_DIR").as_deref(),
-                std::env::var_os("CANT_CONFIG").as_deref(),
-            )?;
-            guest::preflight(&cfg, &socket)?;
-            run_daemon_with(&socket, || build_manager(&cfg, &socket, args)).await
-        }
+        Commands::Daemon(_) => unreachable!("handled in run_top"),
         Commands::Mcp {
             session,
             disable,
@@ -1664,6 +1683,7 @@ mod tests {
                     pid: 1,
                     languages: vec![guest.into()],
                     drivers: vec![],
+                    supervised: false,
                 };
                 let frame = format!("{}\n", serde_json::to_string(&pong).unwrap());
                 io.get_mut().write_all(frame.as_bytes()).await.unwrap();

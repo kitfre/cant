@@ -261,6 +261,9 @@ impl InteractiveSpawnEnv {
             .env_remove("CANT_REPL_GUEST")
             .env_remove("CANT_AGY_CWD")
             .env_remove("CANT_MCP_CWD")
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("WATCHDOG_USEC")
+            .env_remove("WATCHDOG_PID")
             .env("CANT_WORKER", "1")
             .env("CANT_WORKER_SESSION_ID", &self.session_id);
         if let Some(launch) = &self.launch {

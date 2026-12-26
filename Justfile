@@ -17,6 +17,7 @@ test *args:
     for v in $(awk 'BEGIN { for (k in ENVIRON) if (k ~ /^CANT_/) print k }'); do
         unset "$v"
     done
+    unset NOTIFY_SOCKET WATCHDOG_USEC WATCHDOG_PID
     exec cargo test --workspace --locked "$@"
 
 skills-check:

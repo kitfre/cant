@@ -285,6 +285,16 @@ impl Drop for DaemonSocketGuard {
     }
 }
 
+/// How a `cant daemon` process should exit after clean teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaemonExit {
+    Shutdown,
+    /// Under systemd (`NOTIFY_SOCKET`), exit with `RESTART_EXIT_CODE` (75) so
+    /// `RestartForceExitStatus=75` starts the replacement binary cleanly in
+    /// `cant.service`'s own cgroup.
+    RestartViaSupervisor,
+}
+
 pub async fn run_daemon(socket_path: &Path, manager: Arc<ReplManager>) -> Result<(), String> {
     run_daemon_with(socket_path, move || Ok(manager)).await
 }
@@ -293,27 +303,64 @@ pub async fn run_daemon_with<F>(socket_path: &Path, make_manager: F) -> Result<(
 where
     F: FnOnce() -> Result<Arc<ReplManager>, String>,
 {
+    let _ = run_daemon_supervised(socket_path, make_manager).await?;
+    Ok(())
+}
+
+pub async fn run_daemon_supervised<F>(
+    socket_path: &Path,
+    make_manager: F,
+) -> Result<DaemonExit, String>
+where
+    F: FnOnce() -> Result<Arc<ReplManager>, String>,
+{
     let guard = DaemonSocketGuard::bind(socket_path).await?;
     let manager = make_manager()?;
-    run_daemon_with_guard(guard, manager).await
+    let notifier = Arc::new(crate::systemd::Notifier::from_env());
+    run_with_relaunch_notifier(guard, manager, notifier, launch_replacement).await
 }
 
 pub async fn run_daemon_with_guard(
     guard: DaemonSocketGuard,
     manager: Arc<ReplManager>,
 ) -> Result<(), String> {
-    run_with_relaunch(guard, manager, launch_replacement).await
+    let _ = run_with_relaunch(guard, manager, launch_replacement).await?;
+    Ok(())
 }
 
 pub(crate) async fn run_with_relaunch<F: std::future::Future<Output = Result<(), String>>>(
+    guard: DaemonSocketGuard,
+    manager: Arc<ReplManager>,
+    relaunch: impl FnMut(PathBuf, std::process::Command) -> F,
+) -> Result<DaemonExit, String> {
+    let notifier = Arc::new(crate::systemd::Notifier::disabled());
+    run_with_relaunch_notifier(guard, manager, notifier, relaunch).await
+}
+
+async fn run_with_relaunch_notifier<F: std::future::Future<Output = Result<(), String>>>(
     mut guard: DaemonSocketGuard,
     mut manager: Arc<ReplManager>,
+    notifier: Arc<crate::systemd::Notifier>,
     mut relaunch: impl FnMut(PathBuf, std::process::Command) -> F,
-) -> Result<(), String> {
+) -> Result<DaemonExit, String> {
     let socket = guard.socket_path.clone();
     loop {
         let shutdown = CancellationToken::new();
-        let restart = serve_epoch(&guard, &manager, shutdown.clone()).await?;
+        let restart =
+            serve_epoch(&guard, &manager, Arc::clone(&notifier), shutdown.clone()).await?;
+        if restart {
+            notifier.notify_stopping("Draining complete; restarting");
+        } else {
+            notifier.notify_stopping("Shutting down");
+        }
+        // Under systemd supervision, hand restart directly to the supervisor via
+        // RESTART_EXIT_CODE after clean teardown rather than spawning a child.
+        if restart && notifier.is_supervised() {
+            shutdown.cancel();
+            manager.shutdown().await;
+            guard.cleanup()?;
+            return Ok(DaemonExit::RestartViaSupervisor);
+        }
         // Preflight again after draining: the install may have changed. Capture
         // the active DB directory before the detached child switches to `/`.
         let command =
@@ -321,18 +368,19 @@ pub(crate) async fn run_with_relaunch<F: std::future::Future<Output = Result<(),
         shutdown.cancel();
         manager.shutdown().await;
         let Some(command) = command else {
-            return guard.cleanup();
+            guard.cleanup()?;
+            return Ok(DaemonExit::Shutdown);
         };
         match command {
             Err(e) => eprintln!("[cantd] restart preflight failed: {e}; restoring service"),
             Ok(command) => {
                 guard.cleanup()?;
                 match relaunch(socket.clone(), command).await {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return Ok(DaemonExit::Shutdown),
                     Err(e) => eprintln!("[cantd] restart failed: {e}; restoring service"),
                 }
                 let Some(reclaimed) = reclaim_socket(&socket).await? else {
-                    return Ok(());
+                    return Ok(DaemonExit::Shutdown);
                 };
                 guard = reclaimed;
             }
@@ -367,9 +415,57 @@ pub(crate) fn spawn_ephemeral_gc(
     })
 }
 
+fn spawn_systemd_watchdog(
+    socket: PathBuf,
+    store: Arc<crate::store::StateStore>,
+    notifier: Arc<crate::systemd::Notifier>,
+    interval: Duration,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let probe_timeout = (interval / 2).clamp(Duration::from_millis(200), Duration::from_secs(5));
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await; // consume immediate 0s tick
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                _ = tick.tick() => {
+                    // Probe real Tokio + SQLite actor + Unix accept-loop liveness.
+                    let store_ok = tokio::time::timeout(probe_timeout, store.health_ping())
+                        .await
+                        .unwrap_or(false);
+                    let self_pid = std::process::id();
+                    let sock_ok = if store_ok {
+                        matches!(
+                            tokio::time::timeout(
+                                probe_timeout,
+                                send_daemon_request_if_running(&socket, &DaemonRequest::Ping),
+                            )
+                            .await,
+                            Ok(Ok(Some(DaemonResponse::Pong { pid, .. }))) if pid == self_pid
+                        )
+                    } else {
+                        false
+                    };
+                    if store_ok && sock_ok {
+                        notifier.notify_watchdog();
+                    } else {
+                        eprintln!(
+                            "[cantd] watchdog liveness probe failed (store_ok={store_ok}, sock_ok={sock_ok}); skipping WATCHDOG=1"
+                        );
+                    }
+                }
+            }
+        }
+    })
+}
+
 async fn serve_epoch(
     guard: &DaemonSocketGuard,
     manager: &Arc<ReplManager>,
+    notifier: Arc<crate::systemd::Notifier>,
     shutdown: CancellationToken,
 ) -> Result<bool, String> {
     use tokio::signal::unix::{signal, SignalKind};
@@ -426,6 +522,16 @@ async fn serve_epoch(
             }
         });
     }
+    let watchdog = notifier.watchdog_interval().map(|interval| {
+        spawn_systemd_watchdog(
+            guard.socket_path.clone(),
+            Arc::clone(manager.store()),
+            Arc::clone(&notifier),
+            interval,
+            shutdown.clone(),
+        )
+    });
+    notifier.notify_ready();
     let stopping = manager.sessions().wait_stopping();
     tokio::pin!(stopping);
     let restart = loop {
@@ -439,8 +545,9 @@ async fn serve_epoch(
                     Ok((stream, _)) => {
                         let mgr = Arc::clone(manager);
                         let shutdown = shutdown.clone();
+                        let client_notifier = Arc::clone(&notifier);
                         tokio::spawn(async move {
-                            handle_client(stream, mgr, shutdown).await;
+                            handle_client_with_notifier(stream, mgr, client_notifier, shutdown).await;
                         });
                     }
                     Err(e) => {
@@ -450,6 +557,12 @@ async fn serve_epoch(
             }
         }
     };
+    // Stop watchdog before reporting STOPPING=1 or unlinking the socket.
+    shutdown.cancel();
+    if let Some(watchdog) = watchdog {
+        watchdog.abort();
+        let _ = watchdog.await;
+    }
 
     Ok(restart)
 }
@@ -478,9 +591,25 @@ fn valid_repl_selector(line: &str, target: ReplTarget<'_>) -> bool {
         .is_ok_and(|fields| fields.selected != matches!(target, ReplTarget::Plain))
 }
 
+#[allow(dead_code)]
 pub(crate) async fn handle_client(
     stream: UnixStream,
     manager: Arc<ReplManager>,
+    shutdown: CancellationToken,
+) {
+    handle_client_with_notifier(
+        stream,
+        manager,
+        Arc::new(crate::systemd::Notifier::disabled()),
+        shutdown,
+    )
+    .await;
+}
+
+async fn handle_client_with_notifier(
+    stream: UnixStream,
+    manager: Arc<ReplManager>,
+    notifier: Arc<crate::systemd::Notifier>,
     shutdown: CancellationToken,
 ) {
     let (read_half, mut write_half) = stream.into_split();
@@ -618,6 +747,7 @@ pub(crate) async fn handle_client(
                 pid: std::process::id(),
                 languages: vec![manager.language().identity().id.into()],
                 drivers: manager.jobs().drivers.ids(),
+                supervised: notifier.is_supervised(),
             },
             DaemonRequest::CheckManagedLaunchV1 {
                 driver,
@@ -1702,12 +1832,31 @@ pub(crate) async fn handle_client(
                 }
             }
             DaemonRequest::Shutdown | DaemonRequest::DrainShutdown { .. } => {
-                let duration = match req {
-                    DaemonRequest::DrainShutdown { drain_ms } => Some(drain_ms),
-                    _ => None,
+                let (duration, restart, force) = match req {
+                    DaemonRequest::DrainShutdown {
+                        drain_ms,
+                        restart,
+                        force,
+                    } => {
+                        // Only hand restart off to the daemon exit path when supervised
+                        // (exiting RESTART_EXIT_CODE=75 for systemd). Unsupervised CLI
+                        // `cant restart` spawns the replacement itself with caller flags.
+                        let sup = notifier.is_supervised();
+                        (Some(drain_ms), restart && sup, force && sup)
+                    }
+                    _ => (None, false, false),
                 };
-                match manager.sessions().request_shutdown(duration) {
-                    Ok((response, token)) => {
+                match manager
+                    .sessions()
+                    .request_shutdown_with_restart(duration, restart, force)
+                {
+                    Ok((mut response, token)) => {
+                        if let DaemonResponse::Draining {
+                            ref mut supervised, ..
+                        } = response
+                        {
+                            *supervised = notifier.is_supervised();
+                        }
                         ack = Some(token);
                         response
                     }
@@ -2516,12 +2665,57 @@ fn drain_progress(
 /// Retry only against the original endpoint: older daemons could acknowledge
 /// shutdown but wake a subscriber instead of the accept loop. Never signal a PID.
 pub async fn stop_daemon(path: &Path, mode: StopMode) -> Result<(), String> {
+    let _ = stop_daemon_inner(path, mode, false).await?;
+    Ok(())
+}
+
+async fn stop_daemon_inner(path: &Path, mode: StopMode, restart: bool) -> Result<bool, String> {
     let id = socket_id(path)?;
-    let (request, wait) = match mode {
+    let mut supervised = false;
+    let mut force_restart = false;
+    if restart && matches!(mode, StopMode::Immediate) && id.is_some() {
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            send_daemon_request_if_running(path, &DaemonRequest::Ping),
+        )
+        .await
+        {
+            Ok(Ok(Some(DaemonResponse::Pong {
+                supervised: true, ..
+            }))) => {
+                supervised = true;
+                force_restart = true;
+            }
+            Ok(Ok(Some(DaemonResponse::Pong { .. }))) | Ok(Ok(None)) => {}
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                return Err(format!(
+                    "Failed checking daemon supervision before force restart on {}: {e}",
+                    path.display()
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "Timed out checking daemon supervision before force restart on {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let effective_mode = if force_restart {
+        // Force-restarting a supervised daemon uses DrainShutdown(force=true, restart=true)
+        // so it aborts any active drain and exits RESTART_EXIT_CODE (75) for systemd.
+        StopMode::Drain(Duration::from_millis(1))
+    } else {
+        mode
+    };
+    let (request, wait) = match effective_mode {
         StopMode::Immediate => (DaemonRequest::Shutdown, Duration::ZERO),
         StopMode::Drain(wait) => (
             DaemonRequest::DrainShutdown {
                 drain_ms: wait.as_millis() as u64,
+                restart,
+                force: force_restart,
             },
             wait,
         ),
@@ -2563,7 +2757,9 @@ pub async fn stop_daemon(path: &Path, mode: StopMode) -> Result<(), String> {
                 total,
                 sessions,
                 queued,
+                supervised: s,
             })) if !wait.is_zero() => {
+                supervised |= s;
                 if !accepted {
                     // We may have joined an older, longer drain. Only the first
                     // reply sets our budget; polling never renews it.
@@ -2614,7 +2810,7 @@ pub async fn stop_daemon(path: &Path, mode: StopMode) -> Result<(), String> {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    Ok(())
+    Ok(supervised)
 }
 
 pub(crate) fn pong_guest(response: DaemonResponse) -> Result<GuestId, String> {
@@ -2656,13 +2852,35 @@ pub(crate) fn pong_guest(response: DaemonResponse) -> Result<GuestId, String> {
 pub async fn restart_daemon(path: &Path, mode: StopMode, expected: GuestId) -> Result<(), String> {
     // Resolve the exact child paths while failure can still spare the listener.
     let command = daemon_command(path, Launch::Restart(expected))?;
-    stop_daemon(path, mode).await?;
-    let reply = tokio::time::timeout(Duration::from_secs(5), async {
-        let stream = connect_with_command(path, || Ok(command)).await?;
-        exchange_on_stream(stream, &DaemonRequest::Ping).await
-    })
-    .await
-    .map_err(|_| format!("Timed out pinging daemon on {}", path.display()))??;
+    let supervised = stop_daemon_inner(path, mode, true).await?;
+    let reply = if supervised {
+        // Supervisor (e.g. systemd RestartForceExitStatus=75) owns launching the
+        // replacement daemon in its service cgroup; never spawn a competing child.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ok(stream) = UnixStream::connect(path).await {
+                    if let Ok(reply) = exchange_on_stream(stream, &DaemonRequest::Ping).await {
+                        return Ok::<_, String>(reply);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "Timed out waiting for supervised daemon to restart on {}",
+                path.display()
+            )
+        })??
+    } else {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let stream = connect_with_command(path, || Ok(command)).await?;
+            exchange_on_stream(stream, &DaemonRequest::Ping).await
+        })
+        .await
+        .map_err(|_| format!("Timed out pinging daemon on {}", path.display()))??
+    };
     let observed = pong_guest(reply)?;
     if observed != expected {
         return Err(format!(
@@ -2787,6 +3005,9 @@ const STRIPPED_DAEMON_ENV_KEYS: &[&str] = &[
     "CANT_MCP_CWD",
     "CANT_REPL_LAUNCH",
     "CANT_REPL_GUEST",
+    "NOTIFY_SOCKET",
+    "WATCHDOG_USEC",
+    "WATCHDOG_PID",
 ];
 
 const STRIPPED_DAEMON_ENV_PREFIXES: &[&str] = &["BEAVER_", "CARGO_PKG_", "CARGO_BIN_EXE_"];
@@ -3376,6 +3597,26 @@ pub(crate) mod tests {
                 original.read_line(&mut line).await.unwrap();
                 assert!(matches!(
                     serde_json::from_str(&line),
+                    Ok(DaemonRequest::Ping)
+                ));
+                write_response(
+                    &mut writer,
+                    &mut DaemonResponse::Pong {
+                        version: "test".into(),
+                        pid: 1,
+                        languages: vec!["janet".into()],
+                        drivers: vec![],
+                        supervised: false,
+                    },
+                )
+                .await
+                .unwrap();
+                let (reader, mut writer) = old.accept().await.unwrap().0.into_split();
+                let mut original = BufReader::new(reader);
+                line.clear();
+                original.read_line(&mut line).await.unwrap();
+                assert!(matches!(
+                    serde_json::from_str(&line),
                     Ok(DaemonRequest::Shutdown)
                 ));
                 std::fs::remove_file(&path).unwrap();
@@ -3398,6 +3639,7 @@ pub(crate) mod tests {
                         pid: 1,
                         languages: languages.into_iter().map(String::from).collect(),
                         drivers: vec![],
+                        supervised: false,
                     },
                 )
                 .await

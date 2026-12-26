@@ -145,7 +145,10 @@ pub(crate) fn child_command(program: &str, env: &BTreeMap<String, String>) -> Co
         env.iter()
             .filter(|(key, _)| !key.starts_with("CANT_REPL_LAUNCH=")),
     )
-    .env_remove("CANT_REPL_LAUNCH");
+    .env_remove("CANT_REPL_LAUNCH")
+    .env_remove("NOTIFY_SOCKET")
+    .env_remove("WATCHDOG_USEC")
+    .env_remove("WATCHDOG_PID");
     cmd
 }
 
