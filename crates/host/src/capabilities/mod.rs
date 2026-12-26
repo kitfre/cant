@@ -3,7 +3,7 @@ pub mod discovery;
 pub mod files;
 mod json;
 pub mod llm;
-mod modules;
+pub(crate) mod modules;
 pub mod net;
 pub mod output;
 pub mod process;

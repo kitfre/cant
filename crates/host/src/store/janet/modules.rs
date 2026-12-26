@@ -94,9 +94,13 @@ fn directory(path: &Path, create: bool) -> io::Result<File> {
     let invalid = || io::Error::other("Invalid private module directory");
     let modules = path.parent().ok_or_else(invalid)?;
     let root = modules.parent().ok_or_else(invalid)?;
+    if !root.is_absolute() || std::fs::symlink_metadata(root)?.file_type().is_symlink() {
+        return Err(invalid());
+    }
+    let canonical_root = std::fs::canonicalize(root)?;
     let mut dir = File::open("/")?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    for part in root
+    for part in canonical_root
         .strip_prefix("/")
         .map_err(io::Error::other)?
         .components()

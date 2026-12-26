@@ -6,10 +6,7 @@ use cant_protocol::runner::{
     MAX_MODULE_SOURCE_BYTES,
 };
 use rustix::fs::{self as at, AtFlags, Mode, OFlags};
-use std::{
-    collections::HashSet, fs::File, io::Read, os::unix::fs::MetadataExt, path::Component,
-    sync::LazyLock,
-};
+use std::{collections::HashSet, fs::File, io::Read, os::unix::fs::MetadataExt, sync::LazyLock};
 
 const LIMIT: &str = "Modules omitted: directory or source limits exceeded.";
 const UNAVAILABLE: &str = "Modules omitted: cannot read module directory.";
@@ -132,27 +129,11 @@ fn merge(
 }
 
 fn directory(cwd: &Path) -> Result<Option<File>, &'static str> {
-    let path = cwd
-        .strip_prefix("/")
-        .map_err(|_| UNAVAILABLE)?
-        .join(".cant/modules");
-    let mut dir = File::open("/").map_err(|_| UNAVAILABLE)?;
-    for part in path.components() {
-        let Component::Normal(name) = part else {
-            return Err(UNAVAILABLE);
-        };
-        dir = match at::openat(
-            &dir,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd.into(),
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(_) => return Err(UNAVAILABLE),
-        };
+    match crate::capabilities::modules::open_modules_dir(cwd, false) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(UNAVAILABLE),
     }
-    Ok(Some(dir))
 }
 
 fn source(dir: &File, name: &str) -> Option<String> {

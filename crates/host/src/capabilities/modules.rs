@@ -274,7 +274,7 @@ async fn promote(
 // workspace root, while allowing OS-level ancestor symlinks (such as macOS
 // `/var -> /private/var` or `/tmp -> /private/tmp`) by canonicalizing `cwd`
 // before walking with `O_NOFOLLOW`. Only create `.cant` and `modules`.
-fn directory(cwd: &Path, create: bool) -> io::Result<File> {
+pub(crate) fn open_modules_dir(cwd: &Path, create: bool) -> io::Result<File> {
     if !cwd.is_absolute() || std::fs::symlink_metadata(cwd)?.file_type().is_symlink() {
         return Err(io::Error::other("Invalid cwd"));
     }
@@ -307,6 +307,10 @@ fn directory(cwd: &Path, create: bool) -> io::Result<File> {
         dir = open(&dir, part.as_ref())?;
     }
     Ok(dir)
+}
+
+fn directory(cwd: &Path, create: bool) -> io::Result<File> {
+    open_modules_dir(cwd, create)
 }
 
 fn publish(
