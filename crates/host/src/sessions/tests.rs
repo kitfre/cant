@@ -4101,6 +4101,7 @@ exec sleep 30
         },
         Arc::clone(&store),
     ));
+    mgr.set_config_path_override(Some(store_dir.path().join("config.json")));
     let mut events = mgr.subscribe_events();
 
     let started = mgr
@@ -12190,6 +12191,7 @@ exec sleep 10"#;
                 ..Default::default()
             },
         ));
+        mgr.set_config_path_override(Some(dir.path().join("config.json")));
         let mut events = mgr.subscribe_events();
         let sid = mgr
             .start_session(StartSessionOpts {

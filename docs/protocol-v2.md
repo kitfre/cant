@@ -3,9 +3,9 @@
 Cant Protocol v2 replaces the legacy raw newline-delimited JSON (NDJSON) Unix-socket protocol with a single **HTTP/1.1 + RFC 6455 WebSocket** protocol served identically over:
 
 1. **Local Unix domain socket** (default, `/run/user/<uid>/cant.sock` or `--socket` / `CANT_SOCKET`, mode `0600` owner-only)
-2. **Opt-in TCP loopback listener** (`http.listen = "127.0.0.1:7420"` in `config.json`, `CANT_HTTP_LISTEN`, or `cant daemon --listen 127.0.0.1:7420`) for remote access via **Tailscale Serve**, WireGuard, or SSH port forwarding (e.g., phone apps, mobile web/PWAs, or remote Blood Kea clients)
+2. **Opt-in TCP loopback listener** (`http.listen = "127.0.0.1:7420"` in `config.json`, `CANT_HTTP_LISTEN`, or `cant daemon --listen 127.0.0.1:7420`) for remote access via **Tailscale Serve**, WireGuard, or SSH port forwarding (e.g., phone apps, web clients, or remote Kea clients)
 
-This is a **hard cutover** with **no v1 NDJSON shims or backwards-compatibility layer**. Every Cant client (CLI, MCP bridge, hooks, Pi adapter, Blood Kea, mobile/web apps) speaks v2 directly.
+This is a **hard cutover** with **no v1 NDJSON shims or backwards-compatibility layer**. Every Cant client (CLI, MCP bridge, hooks, Pi adapter, Kea, mobile/web apps) speaks v2 directly.
 
 ---
 
@@ -117,7 +117,7 @@ Standard RFC 6455 WebSocket upgrade (`Upgrade: websocket`, `Connection: Upgrade`
    }
    ```
    - Supports every `DaemonRequest` variant, **including `attach_adapter`**, which binds the adapter's lifetime to this WebSocket connection.
-   - **No `sync` required:** a dedicated adapter connection (such as Blood Kea's `ProjectAdapter`) may send `request` (`attach_adapter`) on `/v2/ws` without ever sending `sync`, receiving zero chat/session event traffic.
+   - **No `sync` required:** a dedicated adapter connection (such as Kea's `ProjectAdapter`) may send `request` (`attach_adapter`) on `/v2/ws` without ever sending `sync`, receiving zero chat/session event traffic.
    - Requests execute concurrently (except `attach_adapter`, which binds this connection's adapter slot) and reply with matching `"id"`.
 
 3. **Adapter callback result (`adapter_result`):**

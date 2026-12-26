@@ -376,7 +376,7 @@ fn has_json_content_type(headers: &http::HeaderMap) -> bool {
 
 /// Enforce same-origin WebSocket upgrades when `Origin` is present to block Cross-Site
 /// WebSocket Hijacking (CSWSH) from malicious browser pages against loopback TCP.
-/// Native clients (CLI, Blood Kea, Pi adapter) omit `Origin` and are allowed.
+/// Native clients (CLI, Kea, Pi adapter) omit `Origin` and are allowed.
 fn validate_ws_origin(headers: &http::HeaderMap) -> Result<(), &'static str> {
     let mut origins = headers.get_all(header::ORIGIN).iter();
     let Some(first) = origins.next() else {

@@ -489,7 +489,8 @@ while [ "$#" -gt 0 ]; do
     if [ "$1" = "--session" ] && [ "$#" -gt 1 ]; then sess="$2"; shift 2; else shift; fi
 done
 if [ -n "${CANT_REPL_LAUNCH:-}" ] && [ -n "${CANT_WORKER_SESSION_ID:-}" ]; then
-    printf '%s' "$CANT_REPL_LAUNCH" > "launch.$CANT_WORKER_SESSION_ID"
+    printf '%s' "$CANT_REPL_LAUNCH" > "launch.$CANT_WORKER_SESSION_ID.tmp"
+    mv "launch.$CANT_WORKER_SESSION_ID.tmp" "launch.$CANT_WORKER_SESSION_ID"
 fi
 read -r init || exit 1
 printf '{"type":"response","id":"init-1","command":"get_state","success":true,"data":{"sessionFile":"%s","sessionId":"mock-pi-1"}}\n' "$sess"
@@ -2661,10 +2662,17 @@ fn systemd_notify_ready_watchdog_and_steward_restart_exits_75() {
     let sid = started["session"]["id"].as_str().unwrap();
     let launch_file = dir.0.join(format!("launch.{sid}"));
     let launch_deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !launch_file.is_file() {
+    loop {
+        let ready = launch_file.is_file()
+            && exchange(&socket, json!({"type": "list_sessions"})).0["sessions"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|s| s["id"] == sid && s["status"] == "idle"));
+        if ready {
+            break;
+        }
         assert!(
             std::time::Instant::now() < launch_deadline,
-            "mock pi did not write launch token"
+            "mock pi did not finish startup and write launch token"
         );
         std::thread::sleep(Duration::from_millis(20));
     }

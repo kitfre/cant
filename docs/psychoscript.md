@@ -71,7 +71,7 @@ temporary directory. Never restart a shared daemon just to try this guest.
 ## How it fits
 
 The Rust provider in `crates/lang-psychoscript` projects the visible Cant catalog.
-The compiled runner in `runner/` speaks Cant's existing NDJSON protocol over
+The compiled runner in `runner/` speaks Cant's internal runner NDJSON protocol over
 private pipes and uses the separate checkpoint socket for snapshot bytes.
 PsychoScript's experimental session API owns the bindings. Cant owns workspace
 identity, tool dispatch, checkpoint authentication, and inline/deferred saves.

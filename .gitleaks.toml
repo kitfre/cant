@@ -1,0 +1,13 @@
+title = "Cant gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "RFC 6455 Section 1.3 example Sec-WebSocket-Key ('the sample nonce') in WebSocket tests"
+paths = [
+  '''^crates/cli/tests/protocol_v2\.rs$''',
+]
+regexes = [
+  '''dGhlIHNhbXBsZSBub25jZQ==''',
+]

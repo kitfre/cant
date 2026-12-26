@@ -4,12 +4,12 @@
 
 A local daemon and persistent REPL for coding agents.
 
-Coding agents usually start from scratch on every tool call and stay trapped inside one harness. Cant puts a shared local runtime underneath them over a Unix socket: a serializable REPL, file-backed reusable helpers, multi-agent rooms, durable context, and isolated Git/`jj` checkouts. Connect it to [Pi](#pi), [Antigravity](#antigravity), [Codex](#codex), Claude, the CLI, stdio MCP, or your own frontend.
+Coding agents usually start from scratch on every tool call and stay trapped inside one harness. Cant puts a shared local runtime underneath them over HTTP/1.1 and WebSocket (local Unix socket by default, plus an opt-in loopback TCP listener): a serializable REPL, file-backed reusable helpers, multi-agent rooms, durable context, and isolated Git/`jj` checkouts. Connect it to [Pi](#connect-an-agent), [Antigravity](#connect-an-agent), [Codex](#connect-an-agent), [Claude Code](#connect-an-agent), the CLI, stdio MCP, or your own frontend.
 
 ```text
-Clients (CLI, MCP, custom frontends)
-              │  local Unix socket
-              ▼
+Clients (CLI, MCP, TUIs, mobile/web frontends)
+        │  HTTP/1.1 + WebSocket (UDS or 127.0.0.1)
+        ▼
 ┌──────────── Cant ────────────┐
 │  REPLs       Janet, Monty, JS│
 │  Modules     drafts → repo   │
@@ -17,9 +17,9 @@ Clients (CLI, MCP, custom frontends)
 │  Rooms       chat, env, watch│
 │  Workspaces  Git / jj leases │
 └──────────────────────────────┘
-              │
-              ▼
-Harnesses (Pi, Antigravity, Codex, Claude)
+        │
+        ▼
+Harnesses (Pi, Antigravity, Codex, Claude Code)
 ```
 
 ## What's in it
@@ -32,13 +32,13 @@ Harnesses (Pi, Antigravity, Codex, Claude)
 
 ## Install
 
-On Linux or macOS with Rust 1.98+:
+Prebuilt tarballs for Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) are published on [GitHub Releases](https://github.com/kitfre/cant/releases) for tagged builds, or install from source on Linux or macOS with Rust 1.98+:
 
 ```sh
 cargo install --locked --git https://github.com/kitfre/cant.git cant
 ```
 
-From a local checkout, run `cargo install --locked --path crates/cli` (or `cargo build --release --locked` and put `"$PWD/target/release"` first on `PATH`). Keep `cant`, `cant-janet-runner`, and `cant-monty-runner` from the same build. No system Python, Janet, or container runtime is required.
+From a local checkout, run `cargo install --locked --path crates/cli` (or `cargo build --release --locked` and put `"$PWD/target/release"` first on `PATH`). Both `cargo install` and release tarballs bundle `cant`, `cant-janet-runner`, and `cant-monty-runner` from the same build; no system Python, Janet, or container runtime is required. The optional PsychoScript (JavaScript) runner requires Bun and is built separately with `just build-psychoscript`.
 
 For continuous use or self-iterating on Linux, install [`cant.service`](docs/systemd/cant.service) and [`cant-rollback.service`](docs/systemd/cant-rollback.service) and swap builds live with `scripts/install-cant.py` (see [operations](docs/operations.md#self-healing-systemd-supervision--live-swap-linux)).
 
@@ -128,8 +128,31 @@ Host capabilities are defined once in the [capability catalog](docs/capability-b
 For stdio MCP (Janet or Monty), run `cant mcp` with `cant` on `PATH` (for Janet, pass `--session <name>` and `"language": "janet"` on each `repl` call).
 
 - **Pi:** `pi install "$PWD/adapters/pi"` (set `CANT_BIN` if needed). Strict mode replaces built-in file/bash/MCP tools with `repl`. Use `/repl`, `/jobs`, and `/cant [status|strict|hybrid|off|driver pi|agy]`. Extensions can register REPL providers via `cant:repl:collect:v1` ([`repl-providers.ts`](adapters/pi/src/repl-providers.ts)).
+- **Claude Code:** Register Cant over stdio MCP with `claude mcp add cant -- cant mcp --session demo` (or pass `--language monty` if you run a Monty daemon).
 - **Antigravity:** `mkdir -p ~/.gemini/config/plugins && ln -s "$PWD/adapters/antigravity" ~/.gemini/config/plugins/cant`. Start the Janet daemon first. Cant's own `agy` workers run `agy acp --stdio` (`CANT_AGY_BIN` overrides `agy`) with permissions denied by default.
 - **Codex:** See [`adapters/codex/`](adapters/codex/) for managed JavaScript and standalone Monty setup. Delegated workers run a private `codex app-server` (`CANT_CODEX_BIN` overrides `codex`).
+
+## Build a client or harness
+
+Cant exposes one HTTP/1.1 + WebSocket control plane ([Protocol v2](docs/protocol-v2.md)) over both the local Unix socket and an opt-in loopback TCP address (`cant daemon --listen 127.0.0.1:7420`, `CANT_HTTP_LISTEN`, or `http.listen` in `config.json`).
+
+- `GET /v2/health` returns daemon metadata and the current event-log frontier (`epoch`, `earliest_seq`, `latest_seq`).
+- `POST /v2/rpc` handles stateless JSON RPCs (`Content-Type: application/json`, fixed `Content-Length`, optional `Idempotency-Key`).
+- `GET /v2/ws` upgrades to RFC 6455 WebSocket for cursor-based event sync (`sync` / `event` / `resync_required` / `synced`), multiplexed requests, and bidirectional adapter hooks (`attach_adapter`, `invoke_capability`, `rotation_policy_v1`).
+
+```sh
+# Start a daemon with an opt-in loopback listener alongside the Unix socket
+cant daemon --listen 127.0.0.1:7420
+
+# Probe health or call an RPC from curl or the CLI
+curl -s http://127.0.0.1:7420/v2/health
+curl -s http://127.0.0.1:7420/v2/rpc \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"ping"}'
+cant --url http://127.0.0.1:7420 status
+```
+
+To expose the loopback listener to a phone or remote terminal, put it behind Tailscale Serve (`tailscale serve https / http://127.0.0.1:7420`) or an SSH tunnel. See [Protocol v2](docs/protocol-v2.md), [Client protocol](docs/client-protocol.md), and [Capability bindings](docs/capability-bindings.md) for wire types and extension hooks.
 
 ## Jobs, rooms & workspaces
 
@@ -139,6 +162,7 @@ Sessions on the same daemon can discover peers (`peers/list`), talk in channels 
 
 ## Documentation
 
+- [Protocol v2](docs/protocol-v2.md) — HTTP/1.1 + WebSocket control plane, sync cursors, idempotency, loopback TCP
 - [Capability bindings & Monty SDK](docs/capability-bindings.md)
 - [Client protocol](docs/client-protocol.md) — mounted helpers, previews, room documents, live capability updates
 - [Context, sub-LM calls & skills](docs/context-and-skills.md) — `ctx/*`, `llm/ask`, `llm/map`, skill delivery
@@ -171,7 +195,8 @@ Lookup order: `$CANT_CONFIG`, `$XDG_CONFIG_HOME/cant/config.json`, `~/.config/ca
 ## Security & notes
 
 - **Not a sandbox:** Guest runners use separate processes with cleared environments, resource limits, and timeouts, but host capabilities and delegated workers run with your user permissions. Use Cant only with trusted projects and agents; put OS sandboxing in a container or VM.
-- **Socket boundary:** The `0600` Unix socket is a same-user admin interface. Private rooms scope what agents see via Cant, but aren't isolated from other processes running as your OS user.
+- **Socket & loopback boundary:** The `0600` Unix socket is a same-user admin interface. When `http.listen` is enabled, Cant refuses non-loopback bind addresses (`127.0.0.1` / `[::1]` only), requires `Content-Type: application/json` on `POST /v2/rpc` (`415` otherwise, blocking simple-request CSRF), and checks `Origin` against `Host` on `GET /v2/ws` (`403` on mismatch). Private rooms scope what agents see via Cant, but are not isolated from other processes running as your OS user.
+- **Roadmap — scoped capability tokens:** Per-client bearer tokens (`admin`, `ui`, `worker`, `adapter`) are deferred and tracked in [docs/protocol-v2.md](docs/protocol-v2.md#deferred-scoped-capability-tokens). Non-loopback binds stay disabled until scoped tokens land.
 
 ## License
 

@@ -202,8 +202,8 @@ fn snapshot(dir: &File, name: &str) -> Result<Option<Snapshot>> {
         .take(MAX_MODULE_SOURCE_BYTES as u64 + 1)
         .read_to_string(&mut source)?;
     let after = at::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if (stat.st_dev, stat.st_ino) != (meta.dev(), meta.ino())
-        || (after.st_dev, after.st_ino) != (meta.dev(), meta.ino())
+    if dev_ino(&stat) != (meta.dev(), meta.ino())
+        || dev_ino(&after) != (meta.dev(), meta.ino())
         || stamp(&file.metadata()?) != stamp(&meta)
         || source.len() as u64 != meta.len()
     {
@@ -217,6 +217,11 @@ fn snapshot(dir: &File, name: &str) -> Result<Option<Snapshot>> {
         meta,
         source,
     }))
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn dev_ino(stat: &rustix::fs::Stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
 }
 
 struct Workspace {
@@ -383,7 +388,7 @@ impl Workspace {
             // a visible file on an uncertain publication.
             if let Ok(stat) = at::statat(&self.dir, temp.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
                 let meta = file.metadata()?;
-                if (stat.st_dev, stat.st_ino) == (meta.dev(), meta.ino()) {
+                if dev_ino(&stat) == (meta.dev(), meta.ino()) {
                     at::unlinkat(&self.dir, temp.as_str(), AtFlags::empty())?;
                 }
             }

@@ -1,8 +1,14 @@
 [package]
 name = "cant"
+description = "Local daemon and persistent REPL for coding agents"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["agent", "repl", "mcp", "janet", "daemon"]
+categories = ["command-line-utilities", "development-tools"]
 default-run = "cant"
 
 [[bin]]
