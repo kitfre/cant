@@ -196,18 +196,30 @@ impl DaemonSocketGuard {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
         }
-        match lock_file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(format!(
-                    "Cant daemon is already running on {} (lock held: {})",
-                    socket_path.display(),
-                    lock_path.display()
-                ));
+        // Brief retry on WouldBlock avoids losing a race against a transient
+        // `stop_daemon` probe lock during a rapid supervised restart.
+        let mut locked = false;
+        for attempt in 0..6 {
+            match lock_file.try_lock() {
+                Ok(()) => {
+                    locked = true;
+                    break;
+                }
+                Err(TryLockError::WouldBlock) if attempt < 5 => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => break,
+                Err(TryLockError::Error(e)) => {
+                    return Err(format!("Failed locking {}: {e}", lock_path.display()));
+                }
             }
-            Err(TryLockError::Error(e)) => {
-                return Err(format!("Failed locking {}: {e}", lock_path.display()));
-            }
+        }
+        if !locked {
+            return Err(format!(
+                "Cant daemon is already running on {} (lock held: {})",
+                socket_path.display(),
+                lock_path.display()
+            ));
         }
 
         // Also probe the socket path itself in case an older cantd (without
@@ -2376,8 +2388,8 @@ async fn stop_daemon_inner(path: &Path, mode: StopMode, restart: bool) -> Result
         if socket_id(path)?.is_some_and(|current| Some(current) != id) {
             break;
         }
-        match OpenOptions::new().read(true).write(true).open(&lock_path) {
-            Ok(file) => match file.try_lock() {
+        match OpenOptions::new().read(true).open(&lock_path) {
+            Ok(file) => match file.try_lock_shared() {
                 Ok(()) => break,
                 Err(TryLockError::WouldBlock) => (),
                 Err(TryLockError::Error(e)) => {
@@ -2441,7 +2453,12 @@ pub async fn restart_daemon(path: &Path, mode: StopMode, expected: GuestId) -> R
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Ok(stream) = UnixStream::connect(path).await {
-                    if let Ok(reply) = exchange_on_stream(stream, &DaemonRequest::Ping).await {
+                    if let Ok(Ok(reply)) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        exchange_on_stream(stream, &DaemonRequest::Ping),
+                    )
+                    .await
+                    {
                         return Ok::<_, String>(reply);
                     }
                 }

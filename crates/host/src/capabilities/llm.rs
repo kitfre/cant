@@ -1018,7 +1018,21 @@ async fn execute(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd.spawn().map_err(TurnError::Spawn)?;
+    // Retry briefly on ETXTBSY (ExecutableFileBusy), which Linux can return when
+    // another thread forks while a freshly written script/binary FD is closing.
+    let mut child = {
+        let mut attempt = 0u8;
+        loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(10 * u64::from(attempt))).await;
+                }
+                Err(err) => return Err(TurnError::Spawn(err)),
+            }
+        }
+    };
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take();
