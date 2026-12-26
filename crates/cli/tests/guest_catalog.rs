@@ -91,6 +91,24 @@ fn check_catalog(
             expected.len(),
             "{language}: descriptors"
         );
+        let signature = |op: &str| {
+            entries
+                .iter()
+                .find(|b| b.meta.api_path == ["modules", op])
+                .unwrap()
+                .signature
+                .as_str()
+        };
+        let save = signature("save");
+        match language {
+            "Janet" => assert!(save.starts_with("(modules/save name source based-on)")),
+            "Python" => assert!(save.starts_with("modules.save(name, source, based_on)")),
+            "JavaScript" => {
+                assert!(save.starts_with("cant().modules.save({") && save.contains("basedOn"));
+                assert_eq!(signature("list"), "cant().modules.list()");
+            }
+            _ => unreachable!(),
+        }
         let mut paths = HashSet::new();
         let mut owners = HashMap::new();
         for ((meta, projected), entry) in expected.iter().zip(plan.metas()).zip(&entries) {

@@ -29,6 +29,8 @@ pub struct CheckpointMeta {
     pub pin: String,
     pub baseline: BTreeMap<String, String>,
     pub mounted_roles: Vec<MountedRoleMeta>,
+    #[serde(default)]
+    pub modules: crate::modules::Modules,
     pub active_roots: Vec<String>,
     pub usage: RunnerUsage,
 }

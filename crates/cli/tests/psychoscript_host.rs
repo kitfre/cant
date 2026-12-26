@@ -186,6 +186,75 @@ async fn cold_restore_keeps_closures_not_tool_handles() {
 
 #[tokio::test]
 #[ignore = "requires the Bun-compiled cant-psychoscript-runner sibling"]
+async fn native_module_keeps_last_good_across_cold_restore_without_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join(".cant/modules");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("parcel.js");
+    let marker = root.join("seal.txt");
+    fs::write(
+        &source,
+        r#"function seal(text) {
+    "Seal a parcel.";
+    cant().files.write({path: "seal.txt", content: text});
+}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("parcel.py"), "def seal(): 'Wrong guest.'").unwrap();
+
+    let mgr = open(&root, Guests::Js, 8);
+    let key = key(&root, GuestId::PsychoScript);
+    let describe = || ReplRequest::Describe {
+        name: "parcel.seal".into(),
+    };
+    let help = run(&mgr, &key, describe()).await.raw_value.unwrap();
+    let import = r#"import { parcel } from "cant""#;
+    assert_eq!(help["path"], ".cant/modules/parcel.js");
+    assert_eq!(help["import"], import);
+    assert_eq!(help["loaded"], false);
+    run(&mgr, &key, eval(import)).await;
+    assert!(!marker.exists());
+
+    fs::write(&source, "function seal(text) { return null }").unwrap();
+    let reload = r#"import { parcel } from "cant" with {reload:"true"}"#;
+    let bad = mgr.run(key.clone(), eval(reload)).await.unwrap();
+    assert!(bad.is_error && bad.text.contains("doc"), "{}", bad.text);
+    let call = r#"parcel.seal('first');
+cant().modules.save({name:'stamp', source:"function label() { 'Label a seal.'; return 'second' }", basedOn:0})"#;
+    let saved = run(&mgr, &key, eval(call)).await.raw_value.unwrap();
+    let receipt: serde_json::Value =
+        serde_json::from_str(saved["preview"].as_str().unwrap()).unwrap();
+    assert!((1..=9_007_199_254_740_991).contains(&receipt["revision"].as_u64().unwrap()));
+    let draft = Path::new(receipt["path"].as_str().unwrap());
+    assert_eq!(draft.file_name().unwrap(), "stamp.js");
+    assert_eq!(
+        draft.ancestors().nth(2).unwrap(),
+        root.join("state/modules")
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "first");
+    mgr.shutdown().await;
+    drop(mgr);
+
+    fs::remove_file(source).unwrap();
+    fs::remove_file(&marker).unwrap();
+    let edited = fs::read_to_string(draft)
+        .unwrap()
+        .replace("second", "edited");
+    fs::write(draft, edited).unwrap();
+    let mgr = open(&root, Guests::Js, 8);
+    let restored = run(&mgr, &key, describe()).await.raw_value.unwrap();
+    assert_eq!(restored["loaded"], true);
+    assert_eq!(restored["stale"], true);
+    assert!(!marker.exists(), "restoring replayed the host write");
+    let call = r#"import { stamp } from "cant"; parcel.seal(stamp.label())"#;
+    run(&mgr, &key, eval(call)).await;
+    assert_eq!(fs::read_to_string(marker).unwrap(), "edited");
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the Bun-compiled cant-psychoscript-runner sibling"]
 async fn mixed_guests_isolate_live_state_checkpoints_and_reset() {
     use GuestId::{Janet, Monty, PsychoScript};
 

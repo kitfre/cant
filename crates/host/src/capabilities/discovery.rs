@@ -20,6 +20,7 @@ pub const INTENTS: &[(&str, [&str; 2])] = &[
     ("Unix socket", ["unix", "request"]),
     ("run commands", ["system", "exec"]),
     ("background jobs", ["background", "start"]),
+    ("save a helper", ["modules", "save"]),
 ];
 
 mod search;

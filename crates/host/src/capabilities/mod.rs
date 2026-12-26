@@ -3,6 +3,7 @@ pub mod discovery;
 pub mod files;
 mod json;
 pub mod llm;
+mod modules;
 pub mod net;
 pub mod output;
 pub mod process;
@@ -22,6 +23,7 @@ pub fn register_builtin_capabilities(catalog: &CapabilityCatalog) {
     pty::register(catalog);
     output::register(catalog);
     workspace::register(catalog);
+    modules::register(catalog);
     workspaces::register(catalog);
     net::register(catalog);
     unix::register(catalog);

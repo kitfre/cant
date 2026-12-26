@@ -8,6 +8,7 @@ use crate::sessions::reply_routes::Snapshot;
 use cant_protocol::daemon::AdapterScope;
 use std::collections::HashSet;
 
+const MODULE_OPS: [&str; 6] = ["save", "read", "list", "directory", "discard", "promote"];
 const MAX_BINDINGS: usize = 4096;
 const MAX_REPLY_NAMES: usize = 64;
 const MAX_CONTRACT_BYTES: usize = 4 * 1024 * 1024;
@@ -33,6 +34,7 @@ struct Contract {
 enum Builtins {
     #[default]
     Current,
+    BeforeModules,
     BeforeUnix,
     BeforeReadUntil,
     BeforeDataTools,
@@ -42,7 +44,8 @@ impl Builtins {
     fn excludes(self, path: &[String]) -> bool {
         let [ns, op] = path else { return false };
         match (ns.as_str(), op.as_str()) {
-            ("unix", "request") => self != Self::Current,
+            ("modules", op) if MODULE_OPS.contains(&op) => self != Self::Current,
+            ("unix", "request") => !matches!(self, Self::Current | Self::BeforeModules),
             ("pty", "readUntil") => matches!(self, Self::BeforeReadUntil | Self::BeforeDataTools),
             ("json", "encode" | "decode")
             | ("sqlite", "query" | "backup")
@@ -326,21 +329,35 @@ impl CallCatalog {
                 .filter(|m| generations.iter().any(|g| g.builtins.excludes(&m.api_path)))
                 .map(CapabilityMeta::public_name),
         );
-        // A socket request needs both process and network access. Apply this
-        // to the dispatch policy as well as the visible guest bindings.
+        // Resolve prerequisites against builtins only, before adapters join.
+        // Apply them to dispatch as well as the visible guest bindings.
+        let guest = language.identity();
         let enabled = |path: [&str; 2]| {
             metas
                 .iter()
                 .any(|m| m.api_path == path && !is_path_disabled(&m.api_path, &disabled_namespaces))
         };
+        let drafts = modules::extension(guest).is_some()
+            && enabled(["modules", "read"])
+            && enabled(["files", "read"])
+            && enabled(["files", "list"]);
+        let write = enabled(["files", "write"]);
+        let discard = enabled(["modules", "discard"]);
         if enabled(["unix", "request"])
             && !(enabled(["system", "exec"]) && enabled(["http", "request"]))
         {
             disabled_namespaces.push("unix.request".into());
         }
+        for op in MODULE_OPS {
+            if !drafts
+                || (!write && !matches!(op, "read" | "list"))
+                || (op == "promote" && !discard)
+            {
+                disabled_namespaces.push(format!("modules.{op}"));
+            }
+        }
         let disabled = &disabled_namespaces;
         metas.retain(|m| !is_path_disabled(&m.api_path, disabled));
-        let guest = language.identity();
         let exact = guest.mounts() == Some(MountNames::Exact);
         for meta in &mut metas {
             describe_launch_builtin(meta, guest);

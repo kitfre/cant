@@ -28,23 +28,23 @@ With Cant stopped, check the socket and config. Enable persistence and set `lang
 
 Confirmation is permanent and happens during startup, before session recovery. It cannot change an existing pin. Omit both flags on subsequent normal starts; don't add them to a service definition.
 
+### Private module files
+
+Workspace drafts are ordinary UTF-8 files under `<Cant data dir>/modules/<opaque scope>/`, named `<name>.janet`, `<name>.py` or `<name>.js`. `(modules/directory)` in Janet, `modules.directory()` in Monty or `cant().modules.directory()` in PsychoScript creates the directory if needed and returns its absolute path as a string. Directory, save, discard and promote require `files.write`; read and list do not. Save, read and list report absolute file paths. Keep directories and files private (`0700` and `0600`), owned by the user running Cant, without symlinks or hard links.
+
+You can read the files without Cant. For automatic rediscovery, back up and restore the entire Cant data directory together. On first directory creation or save, Cant records only a scope nonce in v29 `meta`—no module rows, names, paths, revisions or source.
+
+Drafts survive upgrades, restores and REPL reset or close. Losing a scope leaves its files on disk; a new scope doesn't inherit them. Promoted files in the checkout's `.cant/modules/` are outside this backup.
+
+List omits malformed files. Inspect the directory directly for missing drafts or after an editor conflict. Avoid concurrent edits: Cant can't prevent writes through already-open file descriptors. After an external edit, restore or conflict, read the draft again: its revision is a fingerprint, not a counter.
+
+Promotion creates the checkout file before removing the draft. If promotion fails, check the checkout and re-read any remaining draft before retrying. Edits never automatically load or reload code.
+
 ### Guarded local upgrade (Linux)
 
-Use [upgrade-cant.py](../scripts/upgrade-cant.py) instead of installing over a persistent schema v29 deployment. It executes the **candidate**; review the build and rehearse cold starts on synthetic state first. A host must authorize the previous checkpoint producers **at build time** (`CANT_BUILD_JANET_PRODUCERS`). A producer digest alone is not enough: a clean image also authenticates the exact runner offer. Never infer trust from checkpoint contents or strings in a binary.
+Use [upgrade-cant.py](../scripts/upgrade-cant.py) instead of installing over a persistent schema v29 deployment. It executes the **candidate**; review the build and rehearse cold starts on synthetic state first. A host pins only the single current `cant-janet-runner` (`CANT_BUILD_JANET_SHA256`) and `cant-monty-runner` (`CANT_BUILD_MONTY_SHA256`). When a host-only release keeps the same `cant-janet-runner` binary, set `CANT_BUILD_JANET_PRODUCERS` at build time so existing checkpoints remain readable. When `cant-janet-runner` itself changes, older checkpoints are rejected cleanly without silent replay and agents recover autonomously by calling `repl` with `op="reset"` (private module files under `<Cant data dir>/modules/` survive reset and upgrade).
 
-For Janet compatibility, build the host with distinct lowercase SHA-256 pins and ship the exact siblings in order, without gaps:
-
-| Build pin | Sibling |
-| --- | --- |
-| `CANT_BUILD_JANET_SHA256` | `cant-janet-runner` |
-| `CANT_BUILD_JANET_PREVIOUS_SHA256` | `cant-janet-runner-previous` |
-| `CANT_BUILD_JANET_PREVIOUS_2_SHA256` | `cant-janet-runner-previous-2` |
-| `CANT_BUILD_JANET_PREVIOUS_3_SHA256` | `cant-janet-runner-previous-3` |
-| `CANT_BUILD_JANET_PREVIOUS_4_SHA256` | `cant-janet-runner-previous-4` |
-
-Use the primary and up to four previous runners. To keep all four installed generations when adding a fifth, work **in the candidate directory**. Move `-previous-3` to `-previous-4`, `-previous-2` to `-previous-3`, `-previous` to `-previous-2`, and the old primary to `-previous` before adding the new primary. Fresh sessions use the new primary. Older runners can only restore matching images; failures after selection never trigger another attempt.
-
-1. Independently approve a JSON manifest with exactly two objects, `installed` and `candidate`. Each maps literal binary basenames to lowercase SHA-256 hex digests. Include `cant`, `cant-janet-runner`, `cant-monty-runner` and, where present, `cant-psychoscript-runner` and all previous Janet runners from the table. No installed sibling may disappear. The candidate directory must contain **only** its listed executables. Retain the SHA-256 of the exact manifest bytes separately, not computed from the files at upgrade time.
+1. Independently approve a JSON manifest with exactly two objects, `installed` and `candidate`. Each maps literal binary basenames to lowercase SHA-256 hex digests. Include `cant`, `cant-janet-runner`, `cant-monty-runner` and, where present, `cant-psychoscript-runner`. Any legacy `cant-janet-runner-previous*` binaries listed in `installed` are backed up and removed cleanly during `--apply` (and are rejected in `candidate`). The candidate directory must contain **only** its listed executables. Retain the SHA-256 of the exact manifest bytes separately, not computed from the files at upgrade time.
 2. Finish work, disable all auto-starts and competing installers, then shut down Cant cleanly. Keep them stopped throughout. The script takes nonblocking exclusive locks on the bin directory and existing `cant.db.lock`. These are advisory: they cannot exclude e.g. `cargo install`. Use separate absolute, owned paths under trusted parents (no links); the state directory and backup parent must be `0700`. Use Python 3.11+ and a local filesystem supporting `renameat2`.
 3. Preflight, then repeat with explicit apply and a **new** backup path. Example:
 
@@ -58,9 +58,9 @@ python3 -I -B scripts/upgrade-cant.py "$@" &&
 )
 ```
 
-Both runs stage and verify the binaries, then run `cant checkpoint-check --data-dir …` with a fresh environment on a private copy of the database, key and checkpoint files. Nonempty WAL or journal files block the operation; **do not delete them**. All counts must match the copy: `verified` counts clean images, `evicted` authenticated tombstones. Neither evictions nor pre-existing `inFlight` or `unavailable` rows have restored definitions. Verification is not execution or proof of restoration. If any check fails, investigate before proceeding; do not reset, re-sign or replay sessions.
+Both runs stage and verify the binaries, check SQLite integrity (`user_version` 29, `quick_check`, `foreign_key_check`) on a private immutable copy of the database, and run `cant --version` on the staged candidate in a clean environment. Nonempty WAL or journal files block the operation; **do not delete them**.
 
-Apply backs up all state (including blobs and driver sessions) in `data/` and old managed executables in `bin/` before switching. Keep this backup private. Each replacement is atomic, host last; the **set** is not crash-atomic. On a switch error the script attempts rollback and retains private staging (`.cant-upgrade-…`) for inspection. Keep clients stopped, preserve any displaced binaries, and check the complete set. After an interrupted switch or incomplete rollback, recover the matching full backup, including removal of any newly added sibling. Never run an older reader on newer state. The script does not start services, change config or adopt sessions. Start manually with the intended environment and verify cold restoration before reopening access.
+Apply backs up all state (including blobs, private module files, and driver sessions) in `data/` and old managed executables (including any stale `cant-janet-runner-previous*` files) in `bin/` before switching. Keep this backup private. Each replacement is atomic, host last, followed by atomic removal of any stale `cant-janet-runner-previous*` binaries; the **set** is not crash-atomic. On a switch error the script attempts rollback and retains private staging (`.cant-upgrade-…`) for inspection. Keep clients stopped, preserve any displaced binaries, and check the complete set. After an interrupted switch or incomplete rollback, recover the matching full backup. Never run an older reader on newer state. The script does not start services, change config or adopt sessions. Start manually with the intended environment and verify health before reopening access.
 
 ### Trying Monty without changing your normal daemon
 

@@ -1,4 +1,5 @@
 import { Host, Runtime, type Snapshot, fromBytes, toBytes } from "psychoscript";
+import { Modules, type ModuleSource } from "./modules.ts";
 import { UnsupportedCheckpoint } from "./checkpoint.ts";
 
 type Tool = {
@@ -24,6 +25,7 @@ export type Execute = {
   bindings: { apiPaths: string[][]; spreadApiPaths?: string[][]; languageBindings: Tool[] };
   checkpoint?: "inline" | "deferred";
   preludes?: unknown[];
+  modules?: ModuleSource[];
 };
 type Call = (path: string[], args: unknown) => unknown;
 type Reply = {
@@ -67,12 +69,13 @@ function argumentsFor(tool: Tool, args: readonly unknown[]) {
   return arg;
 }
 
-function inspect(session: Runtime.Session, tools: Tool[], op: Query): Reply {
+function inspect(session: Runtime.Session, tools: Tool[], op: Query, modules?: Modules): Reply {
   const userOnly = op.origin === "user" || (!op.origin && op.op === "inspect" && !op.name);
   const entries = [
-    ...session.bindings().map(({ kind, preview, ...row }) => ({
+    ...session.bindings().filter(b => !modules?.owns(b.name)).map(({ kind, preview, ...row }) => ({
       ...row, preview: preview.toWellFormed(), origin: "user", kind: "binding", declaration: kind, initialized: true,
     })),
+    ...(userOnly ? [] : modules?.rows(op.op === "inspect") ?? []),
     ...(userOnly ? [] : tools.map(({ name, signature, doc }) => ({
       name, signature, doc, origin: "builtin", kind: "binding", type: "function", initialized: true,
       provenance: "capability-catalog",
@@ -92,7 +95,8 @@ function inspect(session: Runtime.Session, tools: Tool[], op: Query): Reply {
   const items = matches.slice(offset, offset + Math.min(Math.max(op.limit ?? 20, 1), 50));
   const next = offset + items.length;
   const hasMore = next < matches.length;
-  return { ok: true, value: { total: matches.length, items, hasMore, nextOffset: hasMore ? next : null } };
+  const hints = !userOnly && op.op === "search" && !query && !offset ? modules?.hints() : undefined;
+  return { ok: true, value: { total: matches.length, items, hasMore, nextOffset: hasMore ? next : null, ...hints } };
 }
 
 // In PsychoScript 0.21.0 restoring a session restarts its cell tags. A delayed
@@ -114,11 +118,15 @@ function idleImage(image: Snapshot): Snapshot {
 
 export class Workspace {
   readonly #session: Runtime.Session;
+  #run!: Runtime.Run;
   #current?: { token: symbol; runId: string; tools: Tool[]; call: Call };
 
   constructor(bytes?: Uint8Array) {
     const runtime = Runtime.make({
-      globals: () => ({ cant: Host.fn((_, call) => this.#catalog(call)) }),
+      globals: run => {
+        this.#run = run;
+        return { cant: Host.fn((_, call) => this.#catalog(call)) };
+      },
       limits: { maxOutputBytes: 128 << 10, maxValueDepth: 96 },
     });
     this.#session = bytes === undefined
@@ -173,10 +181,22 @@ export class Workspace {
         tools.some((t, i) => t.name !== t.path.join(".") || t.name !== bindings.apiPaths[i].join("."))) {
       throw new Error("Invalid workspace execution");
     }
-    if (op.op !== "eval") return inspect(this.#session, tools, op);
+    let modules: Modules | undefined;
+    let source = program.source;
+    const importing = op.op === "eval" && source.includes("import");
+    if (frame.modules?.length || this.#run.metadata || importing) {
+      try {
+        modules = new Modules(this.#session, this.#run, frame.modules ?? [], tools.map(t => t.name.split(".", 1)[0]));
+        if (importing) source = await modules.prepare(source);
+      } catch (error) {
+        const message = error instanceof Error ? error.message.toWellFormed() : "Cannot import module";
+        return { ok: false, error: { name: "ModuleError", message } };
+      }
+    }
+    if (op.op !== "eval") return inspect(this.#session, tools, op, modules);
     this.#current = { token: Symbol(), runId, tools, call };
     try {
-      const result = await this.#session.eval(program.source, { runId, bindings: { inputs } });
+      const result = await this.#session.eval(source, { runId, bindings: { inputs } });
       const logs: Reply["logs"] = (result.logs ?? []).map(line => ({ level: "log", values: [line.toWellFormed()] }));
       if (!result.ok) {
         const { kind, message, location } = result.error;
@@ -184,7 +204,7 @@ export class Workspace {
         return { ok: false, logs, error: { name: kind.toWellFormed(), message: message.toWellFormed() + at } };
       }
       const preview = JSON.stringify(result.value);
-      return { ok: true, logs, value: { kind: "javascript", preview, truncated: !!result.truncated } };
+      return { ok: true, logs, value: { kind: "javascript", preview, truncated: !!result.truncated, ...modules?.hints() } };
     } finally {
       this.#current = undefined;
     }

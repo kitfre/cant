@@ -252,9 +252,9 @@ impl StateStore {
                         params![next.version.0, json, next.id.0, old.0, next.repo.0, next.index])
                 }.map_err(unavailable)?;
                 if changed != 1 { return Err(PoolError::Changed); }
-                // No checkpoint may cross a lease/version transition, even on a
+                // No workspace state may cross a lease/version transition, even on a
                 // host with the opt-in feature disabled. Historical bindings remain.
-                let revoked_blobs = super::revoke_checkpoints(tx, "slot=?1", params![next.id.0])
+                let revoked_blobs = super::revoke_workspaces(tx, "slot=?1", params![next.id.0])
                     .map_err(|_| PoolError::PersistenceUnavailable)?;
                 match binding {
                     // Fence a detach that won the race during VCS preflight.

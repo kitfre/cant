@@ -27,12 +27,10 @@ use std::{
 };
 
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_PREVIOUS: usize = 4;
 
 #[derive(Clone)]
 pub struct PinnedRunner {
     current: Arc<PinnedImage>,
-    previous: [Option<Arc<PinnedImage>>; MAX_PREVIOUS],
 }
 
 struct PinnedImage {
@@ -118,7 +116,6 @@ impl RunnerExecutable {
     fn pinned(image: PinnedImage) -> Self {
         Self::Pinned(PinnedRunner {
             current: Arc::new(image),
-            previous: Default::default(),
         })
     }
 
@@ -252,70 +249,16 @@ impl RunnerExecutable {
             .map_err(|e| format!("Cannot pin {label} runner at {}: {e}", runner.display()))
     }
 
-    /// Restoring older images requires explicit pins for the whole chain.
+    /// Resolve and pin the single current sibling `cant-janet-runner` next to
+    /// `exe`, enforcing an optional lowercase hex SHA-256 `CANT_BUILD_JANET_SHA256` pin.
     pub fn pin_sibling_janet(exe: &Path, pin: Option<&str>) -> Result<Self, String> {
-        Self::pin_janet_chain(
-            exe,
-            [
-                pin,
-                option_env!("CANT_BUILD_JANET_PREVIOUS_SHA256"),
-                option_env!("CANT_BUILD_JANET_PREVIOUS_2_SHA256"),
-                option_env!("CANT_BUILD_JANET_PREVIOUS_3_SHA256"),
-                option_env!("CANT_BUILD_JANET_PREVIOUS_4_SHA256"),
-            ],
-        )
-    }
-
-    fn pin_janet_chain(exe: &Path, pins: [Option<&str>; MAX_PREVIOUS + 1]) -> Result<Self, String> {
-        let [pin, previous, previous_2, previous_3, previous_4] = pins;
-        let older = [
-            (
-                previous,
-                "cant-janet-runner-previous",
-                "cant-janet-previous",
-                "CANT_BUILD_JANET_PREVIOUS_SHA256",
-            ),
-            (
-                previous_2,
-                "cant-janet-runner-previous-2",
-                "cant-janet-previous-2",
-                "CANT_BUILD_JANET_PREVIOUS_2_SHA256",
-            ),
-            (
-                previous_3,
-                "cant-janet-runner-previous-3",
-                "cant-janet-previous-3",
-                "CANT_BUILD_JANET_PREVIOUS_3_SHA256",
-            ),
-            (
-                previous_4,
-                "cant-janet-runner-previous-4",
-                "cant-janet-previous-4",
-                "CANT_BUILD_JANET_PREVIOUS_4_SHA256",
-            ),
-        ];
-        for (index, (pin, _, _, env)) in older.iter().enumerate() {
-            let newer = &pins[..=index];
-            if pin.is_some() && (newer.contains(&None) || newer.contains(pin)) {
-                return Err(format!("{env} requires contiguous, distinct Janet pins"));
-            }
-        }
-        let mut runner = Self::pin_sibling(
+        Self::pin_sibling(
             exe,
             "cant-janet-runner",
             "cant-janet",
             pin,
             "CANT_BUILD_JANET_SHA256",
-        )?;
-        for (index, (pin, stem, label, env)) in older.into_iter().enumerate() {
-            let Some(pin) = pin else { break };
-            let prior = Self::pin_sibling(exe, stem, label, Some(pin), env)?;
-            let (Self::Pinned(main), Self::Pinned(prior)) = (&mut runner, prior) else {
-                return Err("Expected pinned Janet runners".into());
-            };
-            main.previous[index] = Some(prior.current);
-        }
-        Ok(runner)
+        )
     }
 
     /// Resolve and pin the sibling `cant-monty-runner` next to `exe`, enforcing
@@ -373,13 +316,6 @@ impl PinnedRunner {
         self.current.digest
     }
 
-    pub(super) fn previous(&self) -> Option<Self> {
-        let mut previous = self.previous.clone();
-        let current = previous[0].take()?;
-        previous.rotate_left(1);
-        Some(Self { current, previous })
-    }
-
     pub(super) fn label(&self) -> &str {
         &self.current.label
     }
@@ -406,74 +342,36 @@ mod tests {
     };
 
     #[test]
-    fn janet_fallback_requires_contiguous_distinct_exact_siblings() {
+    fn pin_sibling_janet_enforces_exact_single_runner() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("cant");
-        let install = |name: &str, bytes: &[u8]| {
-            let path = dir.path().join(name);
-            fs::write(&path, bytes).unwrap();
-            fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
-        };
-        let names = [
-            "cant-janet-runner",
-            "cant-janet-runner-previous",
-            "cant-janet-runner-previous-2",
-            "cant-janet-runner-previous-3",
-            "cant-janet-runner-previous-4",
-        ];
-        let images = ["current", "previous", "older", "even older", "oldest"];
-        let hashes = images.map(|image| format!("{:x}", Sha256::digest(image.as_bytes())));
-        let pins = hashes.each_ref().map(|hash| Some(hash.as_str()));
-        let chain = |pins| RunnerExecutable::pin_janet_chain(&exe, pins);
-        let mut prefix = [None; MAX_PREVIOUS + 1];
-        for (index, name) in names.into_iter().enumerate() {
-            prefix[index] = pins[index];
-            assert!(chain(prefix).unwrap_err().contains(name));
-            install(name, b"changed");
-            assert!(chain(prefix).unwrap_err().contains("digest mismatch"));
-            install(name, images[index].as_bytes());
+        let runner = dir.path().join("cant-janet-runner");
+        let image = b"current";
+        let digest = format!("{:x}", Sha256::digest(image));
 
-            let mut malformed = prefix;
-            malformed[index] = Some("bad");
-            assert!(chain(malformed)
-                .unwrap_err()
-                .contains("Invalid packaged runner pin"));
-            for (earlier, &pin) in pins[..index].iter().enumerate() {
-                let mut gap = prefix;
-                gap[earlier] = None;
-                assert!(chain(gap).unwrap_err().contains("contiguous"));
-                let mut duplicate = prefix;
-                duplicate[index] = pin;
-                assert!(chain(duplicate).unwrap_err().contains("distinct"));
-            }
-        }
+        assert!(RunnerExecutable::pin_sibling_janet(&exe, Some(&digest))
+            .unwrap_err()
+            .contains("cant-janet-runner"));
 
-        let check = |pins, expected: &[&str]| {
-            let command = RunnerCommand {
-                executable: chain(pins).unwrap(),
-                args: vec![],
-            };
-            let mut candidates =
-                std::iter::successors(Some(command), RunnerCommand::previous_checkpoint);
-            for &image in expected {
-                let mut bytes = String::new();
-                candidates
-                    .next()
-                    .unwrap()
-                    .executable
-                    .checkpoint_reader()
-                    .unwrap()
-                    .read_to_string(&mut bytes)
-                    .unwrap();
-                assert_eq!(bytes, image);
-            }
-            assert!(candidates.next().is_none());
-        };
-        check([None; MAX_PREVIOUS + 1], &images[..1]);
-        for len in 1..=pins.len() {
-            let mut prefix = pins;
-            prefix[len..].fill(None);
-            check(prefix, &images[..len]);
+        fs::write(&runner, b"changed").unwrap();
+        fs::set_permissions(&runner, Permissions::from_mode(0o700)).unwrap();
+        assert!(RunnerExecutable::pin_sibling_janet(&exe, Some(&digest))
+            .unwrap_err()
+            .contains("digest mismatch"));
+
+        fs::write(&runner, image).unwrap();
+        assert!(RunnerExecutable::pin_sibling_janet(&exe, Some("bad"))
+            .unwrap_err()
+            .contains("Invalid packaged runner pin"));
+
+        for pin in [None, Some(digest.as_str())] {
+            let exec = RunnerExecutable::pin_sibling_janet(&exe, pin).unwrap();
+            let mut bytes = String::new();
+            exec.checkpoint_reader()
+                .unwrap()
+                .read_to_string(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, "current");
         }
     }
 

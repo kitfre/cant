@@ -886,7 +886,7 @@ fn script(messages: &[Value], success: bool) -> Vec<Value> {
     output.read_line(&mut ready).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&ready).unwrap(),
-        json!({"type":"ready","protocolVersion":1,"runner":{"id":"janet","programFormat":"janet","submissionIds":true,"additiveBindings":true,"mountedPreludes":true}})
+        json!({"type":"ready","protocolVersion":1,"runner":{"id":"janet","programFormat":"janet","submissionIds":true,"additiveBindings":true,"mountedPreludes":true,"projectModules":true}})
     );
     #[cfg(target_os = "linux")]
     assert_isolation(child.id());

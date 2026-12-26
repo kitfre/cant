@@ -176,7 +176,7 @@ mod tests {
             limit: None,
         };
         let page = Registry::default()
-            .metadata(&mut vm, frozen, op)
+            .metadata(&mut vm, frozen, &crate::Project::default(), op)
             .unwrap()
             .unwrap();
         assert_eq!(page["total"], 1);

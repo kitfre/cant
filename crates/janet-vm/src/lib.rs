@@ -2,6 +2,8 @@
 //! A VM and all of its roots belong to one thread. No Rust callbacks run
 //! inside the interpreter, including while waiting for a capability reply.
 mod codec;
+mod modules;
+pub use modules::{LoadedExport, ModuleExport, ProjectModule};
 mod mounts;
 pub use mounts::{Export, Mode, Mount};
 #[cfg(test)]
@@ -162,6 +164,7 @@ pub enum Discovery {
 pub struct Visible {
     pub name: String,
     pub origin: Origin,
+    pub project: Option<LoadedExport>,
     pub doc: Option<Prefix>,
     pub sample: Sample,
     pub approx_bytes: Option<u64>,
@@ -257,6 +260,7 @@ enum Op {
     Scan,
     Exact,
     Mounts,
+    ModuleExports,
     Eval,
     Resume,
     Deny,
@@ -539,6 +543,18 @@ impl Vm {
         inputs: &BTreeMap<String, String>,
         submission_id: Option<NonZeroU64>,
     ) -> Result<Step, Error> {
+        self.eval_with_modules(source, inputs, submission_id, &[])
+    }
+
+    /// As `eval`, with an admitted source snapshot for explicit, top-level
+    /// imports in this submission only. Never used by compute or restore.
+    pub fn eval_with_modules(
+        &mut self,
+        source: &str,
+        inputs: &BTreeMap<String, String>,
+        submission_id: Option<NonZeroU64>,
+        modules: &[ProjectModule<'_>],
+    ) -> Result<Step, Error> {
         let mut data = Encoder::default();
         data.bytes
             .extend(submission_id.map_or(0, NonZeroU64::get).to_le_bytes());
@@ -547,6 +563,9 @@ impl Vm {
         for (key, value) in inputs {
             data.string(key)?;
             data.string(value)?;
+        }
+        for module in modules {
+            module.encode(&mut data)?;
         }
         self.step(Op::Eval, &data.bytes)
     }

@@ -4,9 +4,9 @@ use crate::capability::{CallContext, CapabilityError};
 use crate::language::{HostCalls, Presentation};
 use crate::runner_process::{RunnerCommand, RunnerProcess};
 use cant_protocol::runner::{
-    BudgetExceeded, CheckpointMode, ChildMessage, ConsoleLevel, HostCallRequest, ParentMessage,
-    RunnerExecution, RunnerReplOp, RunnerUsage, SerializedError, DEFAULT_MAX_PROTOCOL_BYTES,
-    RUNNER_PROTOCOL_VERSION,
+    BudgetExceeded, CheckpointMode, ChildMessage, ConsoleLevel, HostCallRequest, ModuleSource,
+    ParentMessage, RunnerExecution, RunnerReplOp, RunnerUsage, SerializedError,
+    DEFAULT_MAX_PROTOCOL_BYTES, RUNNER_PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -82,6 +82,8 @@ pub(crate) struct PreparedRun {
     run_id: String,
     frame: String,
     monty_eval: bool,
+    pub project_modules: bool,
+    pub module_warning: Option<&'static str>,
 }
 
 pub(crate) enum PrepareError {
@@ -95,18 +97,42 @@ pub(crate) fn encode_execution(
     execution: RunnerExecution,
     preludes: Vec<cant_protocol::runner::MountedPrelude>,
     checkpoint: CheckpointMode,
-) -> Result<String, String> {
-    cant_protocol::runner::encode_frame(
-        &ParentMessage::Execute {
-            run_id: run_id.into(),
-            program: execution.program,
-            inputs: execution.inputs,
-            bindings: execution.bindings,
-            preludes,
-            checkpoint,
-        },
-        DEFAULT_MAX_PROTOCOL_BYTES,
-    )
+    modules: Result<Vec<ModuleSource>, &'static str>,
+) -> Result<(String, Option<&'static str>), String> {
+    let (modules, warning) = match modules {
+        Ok(modules) => (modules, None),
+        Err(reason) => (vec![], Some(reason)),
+    };
+    let mut message = ParentMessage::Execute {
+        run_id: run_id.into(),
+        program: execution.program,
+        inputs: execution.inputs,
+        bindings: execution.bindings,
+        preludes,
+        modules,
+        checkpoint,
+    };
+    let encode = |message: &ParentMessage| {
+        cant_protocol::runner::encode_frame(message, DEFAULT_MAX_PROTOCOL_BYTES)
+    };
+    match encode(&message) {
+        Ok(frame) => Ok((frame, warning)),
+        Err(err) => {
+            // Escaping source can push an otherwise legal submission over the wire
+            // limit. Omit the whole optional snapshot, never a prefix of it.
+            let ParentMessage::Execute { modules, .. } = &mut message else {
+                unreachable!()
+            };
+            if modules.is_empty() {
+                return Err(err);
+            }
+            modules.clear();
+            Ok((
+                encode(&message)?,
+                Some("Project modules omitted: runner frame limit."),
+            ))
+        }
+    }
 }
 
 pub struct RunnerExecutor {
@@ -344,7 +370,7 @@ impl RunnerExecutor {
         .await
     }
 
-    /// Encode exactly once, with the negotiated runner features and current
+    /// Prepare the frame with the negotiated runner features and current
     /// preludes. Nothing has been submitted if this frame doesn't fit.
     pub(crate) async fn prepare(
         &mut self,
@@ -352,8 +378,14 @@ impl RunnerExecutor {
         language: crate::language::Language,
         preludes: Vec<cant_protocol::runner::MountedPrelude>,
     ) -> Result<PreparedRun, PrepareError> {
-        self.prepare_with_checkpoint(execution, language, preludes, CheckpointMode::Inline)
-            .await
+        self.prepare_with_checkpoint(
+            execution,
+            language,
+            preludes,
+            CheckpointMode::Inline,
+            async { Ok(vec![]) },
+        )
+        .await
     }
 
     pub(crate) async fn prepare_with_checkpoint(
@@ -362,6 +394,7 @@ impl RunnerExecutor {
         language: crate::language::Language,
         preludes: Vec<cant_protocol::runner::MountedPrelude>,
         checkpoint: CheckpointMode,
+        modules: impl std::future::Future<Output = Result<Vec<ModuleSource>, &'static str>>,
     ) -> Result<PreparedRun, PrepareError> {
         let run_id = format!("r{}", self.next_run_id + 1);
         let child = self.ensure_started().await.map_err(PrepareError::Startup)?;
@@ -395,13 +428,24 @@ impl RunnerExecutor {
         }
         let monty_eval = language.integration().presentation == Presentation::Display
             && matches!(execution.program.repl, Some(RunnerReplOp::Eval { .. }));
-        let frame = encode_execution(&run_id, execution, preludes, checkpoint)
-            .map_err(PrepareError::Frame)?;
+        // Only poll discovery after the actual worker (including an older
+        // pinned checkpoint runner) has explicitly advertised support.
+        let project_modules = child.identity.project_modules;
+        let modules = if project_modules {
+            modules.await
+        } else {
+            Ok(vec![])
+        };
+        let (frame, module_warning) =
+            encode_execution(&run_id, execution, preludes, checkpoint, modules)
+                .map_err(PrepareError::Frame)?;
         child.frozen_mounts = mounts;
         Ok(PreparedRun {
             run_id,
             frame,
             monty_eval,
+            project_modules,
+            module_warning,
         })
     }
 
@@ -434,6 +478,7 @@ impl RunnerExecutor {
             run_id,
             frame,
             monty_eval,
+            ..
         }: PreparedRun,
         dispatch: Arc<Dispatch>,
         mut budget: RunBudget,
@@ -822,6 +867,38 @@ fn resolve_by_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaping_optional_modules_cannot_break_an_ordinary_submission() {
+        use cant_protocol::runner::{
+            Bindings, ModuleOrigin, Program, MAX_MODULE_SOURCE_BYTES, MAX_SOURCE_BYTES,
+        };
+        let execution = RunnerExecution {
+            program: Program {
+                format: "janet".into(),
+                source: "\"".repeat(MAX_SOURCE_BYTES),
+                repl: None,
+            },
+            inputs: Default::default(),
+            bindings: Bindings {
+                api_paths: vec![],
+                spread_api_paths: vec![],
+                language_bindings: Value::Null,
+            },
+        };
+        let modules = (0..4)
+            .map(|i| ModuleSource {
+                name: format!("demo{i}"),
+                source: "\x01".repeat(MAX_MODULE_SOURCE_BYTES),
+                origin: ModuleOrigin::Repo,
+            })
+            .collect();
+        let (frame, warning) =
+            encode_execution("r1", execution, vec![], CheckpointMode::Inline, Ok(modules)).unwrap();
+        assert!(warning.is_some());
+        assert!(frame.len() <= DEFAULT_MAX_PROTOCOL_BYTES);
+        assert!(!frame.contains("\"modules\""));
+    }
 
     #[test]
     fn guest_budget_credits_only_the_union_of_pending_calls() {

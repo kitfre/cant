@@ -1,6 +1,7 @@
 use super::*;
 
 mod compute;
+mod modules;
 mod mounts;
 mod views;
 

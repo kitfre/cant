@@ -422,9 +422,11 @@ static int image_registry(Graph *g) {
     /* The parent establishes the exact ordered set before decode. Use a
      * private ordinal namespace, not export names: even unexported helpers,
      * cant/attempt (slot zero) and the resolver can escape as values. */
+    /* Project functions also capture this private resolver, even when
+     * the ordered mount set is empty. Never register a live tool wrapper. */
+    if (!register_identity(g, janet_csymbolv("#mount/resolve"), janet_wrap_cfunction(mount_resolve)))
+        return 0;
     if (b->declarations) {
-        if (!register_identity(g, janet_csymbolv("#mount/resolve"), janet_wrap_cfunction(mount_resolve)))
-            return 0;
         for (int32_t i = 0; i < b->declarations->count; i++) {
             JanetString token = janet_formatc("#mount/%d", i);
             Janet key = janet_symbolv(token, janet_string_length(token));

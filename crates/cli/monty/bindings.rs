@@ -120,7 +120,8 @@ pub struct Registry {
     pub routes: BTreeMap<String, MontyBinding>,
     pub baseline: BTreeMap<String, String>,
     mounted_roles: Vec<MountedRoleMeta>,
-    sdk: sdk::Sdk,
+    pub(super) sdk: sdk::Sdk,
+    pub modules: crate::modules::Modules,
     serial: u64,
     // A refused refresh still revokes methods. Republish their roots on retry.
     dirty: BTreeSet<String>,
@@ -177,6 +178,7 @@ impl Registry {
         self.mounts = mounts;
         self.mounted_roles = meta.mounted_roles;
         self.baseline = meta.baseline;
+        self.modules = meta.modules;
         self.serial = serial as u64;
         self.routes.clear();
         self.active_bytes.clear();
@@ -196,6 +198,7 @@ impl Registry {
         CheckpointMeta {
             pin: self.sdk.pin.clone(),
             baseline: self.baseline.clone(),
+            modules: self.modules.clone(),
             mounted_roles: self.mounted_roles.clone(),
             active_roots: active_roots.into_iter().collect(),
             usage,
@@ -213,7 +216,9 @@ impl Registry {
         let current = globals(vm, NamedValues::new())?;
         Ok(current
             .into_iter()
-            .filter(|(name, id)| self.baseline.get(name) != Some(id))
+            .filter(|(name, id)| {
+                self.baseline.get(name) != Some(id) && !self.modules.owns(name, id)
+            })
             .map(|(name, _)| name)
             .collect())
     }
@@ -263,6 +268,15 @@ impl Registry {
                 false
             }
         });
+        // An adapter can appear after an import, including across a cold
+        // restore. Refuse the submission before installing a conflicting SDK
+        // root; prior routes have already been revoked above.
+        if let Some(method) = next.keys().find(|name| self.modules.contains(root(name))) {
+            let name = root(method);
+            return Ok(Some(format!(
+                "Capability {method} conflicts with loaded module {name}; disable the conflicting adapter before continuing."
+            )));
+        }
         if next.is_empty() && self.dirty.is_empty() {
             return Ok(None);
         }

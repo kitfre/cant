@@ -4,6 +4,7 @@ mod catalog;
 mod completion;
 mod display;
 mod janet;
+pub(crate) mod modules;
 mod upgrade;
 use crate::adapter::AdapterHub;
 use crate::capability::{
@@ -92,7 +93,8 @@ pub struct WorkspaceMeta {
     state: std::sync::Mutex<WorkspaceLiveState>,
     contracts: std::sync::Mutex<GenerationContracts>,
     pub(crate) ptys: crate::capabilities::pty::Terminals,
-    managed: Option<(ReplLaunchId, crate::store::janet::ScopeGuard)>,
+    // A durable scope need not be a managed launch (e.g. a room workspace).
+    authority: Option<(crate::store::janet::ScopeGuard, Option<ReplLaunchId>)>,
 }
 
 #[cfg(test)]
@@ -117,14 +119,19 @@ impl WorkspaceMeta {
             state: Default::default(),
             contracts: Default::default(),
             ptys: Default::default(),
-            managed: None,
+            authority: None,
         }
     }
 
     pub(crate) fn managed_caller(
         &self,
     ) -> Option<(&ReplLaunchId, &crate::store::janet::ScopeGuard)> {
-        self.managed.as_ref().map(|(id, scope)| (id, scope))
+        let (scope, launch) = self.authority.as_ref()?;
+        Some((launch.as_ref()?, scope))
+    }
+
+    pub(crate) fn module_scope(&self) -> Option<&crate::store::janet::ScopeGuard> {
+        self.authority.as_ref().map(|(scope, _)| scope)
     }
 
     // Neither a plain key nor a room route proves a managed launch.
@@ -132,7 +139,7 @@ impl WorkspaceMeta {
         self.language
             .integration()
             .exposure
-            .allows_session(self.managed.is_some())
+            .allows_session(self.managed_caller().is_some())
     }
 
     fn adapter_registrations(
@@ -803,7 +810,9 @@ impl ReplWorkspace {
         // Once admitted, use only this call's projection. An empty search can
         // refresh the map after policy changes without submitting source.
         let show_map = match &runner_op {
-            RunnerReplOp::Eval { .. } => self.installed_catalog.is_none(),
+            RunnerReplOp::Eval { .. } => {
+                self.installed_catalog.is_none() || self.history.is_empty()
+            }
             RunnerReplOp::Search {
                 query,
                 origin,
@@ -851,6 +860,7 @@ impl ReplWorkspace {
         };
         let source =
             submission_id.map(|_| crate::pool::runtime::redact(execution.program.source.clone()));
+        let mut conflict = None;
         let prepared = match self
             .executor
             .as_mut()
@@ -860,6 +870,13 @@ impl ReplWorkspace {
                 self.language.identity(),
                 std::mem::take(&mut catalog.preludes),
                 checkpoint_mode,
+                modules::discover(
+                    &self.meta,
+                    &self.store,
+                    &self.catalog,
+                    catalog.projection.metas(),
+                    &mut conflict,
+                ),
             )
             .await
         {
@@ -932,6 +949,12 @@ impl ReplWorkspace {
             }
         }
         let mut cancel = OnCancel(Some(self.meta.clone()));
+        let project_modules = prepared.as_ref().is_ok_and(|run| run.project_modules);
+        let module_warning = prepared
+            .as_ref()
+            .ok()
+            .and_then(|run| run.module_warning)
+            .or(conflict.as_deref());
         let exec_res = match prepared {
             Ok(run) if attempt.is_some() => {
                 attempt
@@ -980,6 +1003,17 @@ impl ReplWorkspace {
 
         match exec_res {
             Ok(mut output) => {
+                let mut map = show_map.then(|| projection.intent_map());
+                if project_modules {
+                    modules::take_hint(&mut output.value, &mut map);
+                }
+                if let Some(warning) = module_warning {
+                    let map = map.get_or_insert_default();
+                    if !map.is_empty() {
+                        map.push('\n');
+                    }
+                    map.push_str(warning);
+                }
                 let display =
                     display::take(self.language.identity(), submission_id, &mut output.value);
                 let value = if let Some(name) = describe_name {
@@ -987,19 +1021,19 @@ impl ReplWorkspace {
                 } else {
                     output.value
                 };
-                self.format_ok_reply(
-                    submission_id,
-                    value,
-                    &output.console,
-                    display,
-                    show_map.then(|| projection.intent_map()),
-                )
+                self.format_ok_reply(submission_id, value, &output.console, display, map)
             }
             Err(ExecutorError::Guest {
                 name,
                 message,
                 console,
-            }) => self.error_reply(submission_id, &name, &message, Some(&console)),
+            }) => {
+                let message = match module_warning {
+                    Some(warning) => format!("{warning}\n{message}"),
+                    None => message,
+                };
+                self.error_reply(submission_id, &name, &message, Some(&console))
+            }
             Err(ExecutorError::Runtime {
                 name,
                 message,
@@ -2079,6 +2113,7 @@ impl ReplManager {
                 },
                 plan.preludes,
                 cant_protocol::runner::CheckpointMode::Inline,
+                Ok(vec![]),
             )?;
         }
         let description = plan.projection.tool_description();

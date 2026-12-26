@@ -643,6 +643,7 @@ fn wide_single_and_aggregate_external_plans_fall_back_before_the_frame_limit() {
             language_bindings: serde_json::to_value(&bindings).unwrap(),
         },
         preludes: vec![],
+        modules: vec![],
         checkpoint: Default::default(),
     };
     let wire = encode_frame(&frame, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();

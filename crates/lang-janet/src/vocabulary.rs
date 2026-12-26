@@ -4,6 +4,7 @@ use cant_protocol::runner::is_valid_api_path;
 
 pub(super) const REVIEWED: &[(&str, &str)] = &[
     ("files", "read readMany grep find findMany list stats write edit replace"),
+    ("modules", "save read list directory discard promote"),
     ("json", "encode decode"),
     ("sqlite", "query backup"),
     ("pty", "start send read readUntil resize close"),

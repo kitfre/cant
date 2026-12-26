@@ -1,6 +1,11 @@
 //! Authority lives here, not in Janet globals or the public spelling of a
 //! function. Captured functions may outlive the registration that created them.
-use crate::{error, mounts::Frozen, Reply};
+use crate::{
+    error,
+    modules::{Export, Project},
+    mounts::Frozen,
+    Reply,
+};
 use cant_host::capabilities::discovery::{Rank, SearchQuery};
 use cant_janet_vm::{Binding, Discovery, Origin, Sample, Visible, Vm};
 use cant_lang_janet::CheckedBinding;
@@ -12,6 +17,20 @@ enum Owner<'a> {
     Host(&'a CheckedBinding),
     Mounted(&'a str, &'a PreludeExport),
     Native,
+}
+
+enum Entry<'a> {
+    Binding(&'a Visible, Owner<'a>),
+    Module(Export<'a>),
+}
+
+impl Entry<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Entry::Binding(item, _) => &item.name,
+            Entry::Module(export) => &export.name,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -78,7 +97,13 @@ impl Registry {
         self.live.get(&serial)
     }
 
-    pub fn metadata(&self, vm: &mut Vm, mounts: &Frozen, op: RunnerReplOp) -> io::Result<Reply> {
+    pub fn metadata(
+        &self,
+        vm: &mut Vm,
+        mounts: &Frozen,
+        project: &Project<'_>,
+        op: RunnerReplOp,
+    ) -> io::Result<Reply> {
         let inspect = matches!(op, RunnerReplOp::Inspect { .. });
         let (name, query, origin, offset, limit) = match op {
             RunnerReplOp::Describe { name } => (Some(name), None, None, None, None),
@@ -104,6 +129,10 @@ impl Registry {
             return Ok(Err(error("JanetError", "Invalid binding name or query")));
         }
         let user_only = origin.map_or(inspect && name.is_none(), |o| o == ReplOrigin::User);
+        let show_hint = !inspect
+            && !user_only
+            && offset.unwrap_or_default() == 0
+            && query.as_deref().unwrap_or_default().is_empty();
         let query = SearchQuery::new(query.as_deref().unwrap_or_default());
         let Discovery::Rows(rows) = vm.discover(name.as_deref()).map_err(io::Error::other)? else {
             return Ok(Err(error(
@@ -127,6 +156,17 @@ impl Registry {
                     "JanetError",
                     "Binding name exceeds discovery limit",
                 )));
+            }
+            if let Some(export) = &item.project {
+                if !user_only {
+                    let export = project.loaded(&item.name, export);
+                    if let Some(rank) =
+                        query.rank([&item.name], export.doc, &export.signature(), None)
+                    {
+                        matches.push((rank, Entry::Module(export)));
+                    }
+                }
+                continue;
             }
             let owner = match item.origin {
                 Origin::Host(id) => Owner::Host(
@@ -165,44 +205,64 @@ impl Registry {
                 }
             };
             if let Some(rank) = query.rank([&item.name], doc, signature, path) {
-                matches.push((rank, item, owner));
+                matches.push((rank, Entry::Binding(item, owner)));
+            }
+        }
+        // Unloaded exports are searchable declarations, not inspectable bindings.
+        if !user_only && !inspect {
+            for export in project.pending() {
+                if name.as_ref().is_some_and(|n| n != &export.name) {
+                    continue;
+                }
+                if let Some(rank) =
+                    query.rank([&export.name], export.doc, &export.signature(), None)
+                {
+                    matches.push((rank, Entry::Module(export)));
+                }
             }
         }
         if let Some(name) = name {
             return Ok(match matches.pop() {
-                Some((_, item, owner)) => Ok(row(item, owner, inspect)),
+                Some((_, entry)) => Ok(row(entry, inspect)),
                 None if inspect => {
                     Ok(json!({"name":name,"kind":"missing","type":"unknown","initialized":false}))
                 }
                 None => Err(error("JanetError", "Unknown binding")),
             });
         }
-        // Stable ties preserve the VM's name order, including for empty queries.
-        matches.sort_by_key(|m| m.0);
+        // Rank *and* break ties across both sources before applying the offset.
+        matches.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name().cmp(b.1.name())));
         page(
             matches,
             inspect,
             docs_truncated,
             offset.unwrap_or(0),
             limit.unwrap_or(20).clamp(1, 50),
+            show_hint.then_some(project),
         )
     }
 }
 
 fn page(
-    matches: Vec<(Rank, &Visible, Owner<'_>)>,
+    matches: Vec<(Rank, Entry<'_>)>,
     inspect: bool,
     docs_truncated: bool,
     offset: usize,
     limit: usize,
+    hint: Option<&Project<'_>>,
 ) -> io::Result<Reply> {
     let total = matches.len();
     // Reserve the envelope including two usize counts. Charge each escaped
     // JSON row plus its separator; never advance past an omitted row.
+    let mut page = json!({});
     let mut remaining = 32 * 1024 - 128;
+    if let Some(project) = hint {
+        project.hint(&mut page);
+        remaining -= serde_json::to_vec(&page)?.len();
+    }
     let mut items = Vec::new();
-    for (_, item, owner) in matches.into_iter().skip(offset).take(limit) {
-        let value = row(item, owner, inspect);
+    for (_, entry) in matches.into_iter().skip(offset).take(limit) {
+        let value = row(entry, inspect);
         let size = serde_json::to_vec(&value)?.len() + 1;
         if size > remaining {
             if items.is_empty() {
@@ -214,17 +274,27 @@ fn page(
         items.push(value);
     }
     let next = offset.saturating_add(items.len());
-    let mut page = json!({
-        "items": items, "total": total, "hasMore": next < total,
-        "nextOffset": (next < total).then_some(next),
-    });
+    page["items"] = Value::Array(items);
+    page["total"] = total.into();
+    page["hasMore"] = (next < total).into();
+    page["nextOffset"] = json!((next < total).then_some(next));
     if !inspect && docs_truncated {
         page["docsTruncated"] = true.into();
     }
     Ok(Ok(page))
 }
 
-fn row(item: &Visible, owner: Owner<'_>, inspect: bool) -> Value {
+fn row(entry: Entry<'_>, inspect: bool) -> Value {
+    let mut row = match entry {
+        Entry::Module(export) => export.describe(),
+        Entry::Binding(item, owner) => binding(item, owner, inspect),
+    };
+    clip(&mut row, "signature", 2048);
+    clip(&mut row, "doc", 2048);
+    row
+}
+
+fn binding(item: &Visible, owner: Owner<'_>, inspect: bool) -> Value {
     let mut row = match owner {
         Owner::Host(binding) => binding.describe(),
         Owner::Mounted(mount, export) => {
@@ -270,8 +340,6 @@ fn row(item: &Visible, owner: Owner<'_>, inspect: bool) -> Value {
         }
     )
     .into();
-    clip(&mut row, "signature", 2048);
-    clip(&mut row, "doc", 2048);
     row
 }
 

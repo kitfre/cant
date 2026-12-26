@@ -9,6 +9,8 @@ mod data;
 mod deferred_reap;
 #[path = "durable/finish.rs"]
 mod finish;
+#[path = "durable/modules.rs"]
+mod modules;
 #[path = "durable/pinned.rs"]
 mod pinned;
 #[path = "durable/restart.rs"]
@@ -677,4 +679,67 @@ async fn readonly_metadata_op_respects_drain_ticket_gate() {
         assert_eq!(inspect_reply.status, "lost", "{}", inspect_reply.text);
     }
     d.close().await;
+}
+
+#[tokio::test]
+async fn incompatible_runner_checkpoint_guides_agent_to_op_reset_and_recovers() {
+    use cant_host::runner_process::RunnerExecutable;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let worker_a = dir.path().join("runner-a");
+    let worker_b = dir.path().join("runner-b");
+    let raw = fs::read(WORKER).unwrap();
+    for (path, extra) in [(&worker_a, false), (&worker_b, true)] {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(path)
+            .unwrap();
+        f.write_all(&raw).unwrap();
+        if extra {
+            // Append a trailing NUL byte so the ELF still executes cleanly but
+            // produces a distinct SHA-256 runner offer digest (upgraded runner).
+            f.write_all(&[0]).unwrap();
+        }
+    }
+
+    let lang_a = JanetLanguage::with_runner(RunnerExecutable::pin_janet(&worker_a, None).unwrap());
+    let mut a = Disk::with_spec_for(dir.path(), spec(), SID, lang_a);
+    assert_eq!(
+        envelope(&a.run(eval("(def old-answer 42) old-answer")).await)["preview"],
+        "42"
+    );
+    a.close().await;
+
+    let lang_b = JanetLanguage::with_runner(RunnerExecutable::pin_janet(&worker_b, None).unwrap());
+    let mut b = Disk::with_spec_for(dir.path(), spec(), SID, lang_b);
+    for code in ["(tools/demo/read {})", "(+ 1 2)"] {
+        let lost = b.run(eval(code)).await;
+        assert!(lost.is_error, "{}", lost.text);
+        assert_eq!(lost.status, "lost", "{}", lost.text);
+        assert!(
+            lost.text
+                .contains("Invalid or incompatible Janet checkpoint"),
+            "{}",
+            lost.text
+        );
+        assert!(lost.text.contains("op=\"reset\""), "{}", lost.text);
+    }
+    assert!(b.calls.is_empty());
+
+    let reset = b.run(ReplRequest::Reset).await;
+    assert!(!reset.is_error, "{}", reset.text);
+    assert_eq!(reset.status, "ok", "{}", reset.text);
+
+    let fresh = b.run(eval("(+ 20 22)")).await;
+    assert!(!fresh.is_error, "{}", fresh.text);
+    assert_eq!(fresh.status, "ok", "{}", fresh.text);
+    assert_eq!(envelope(&fresh)["preview"], "42");
+    assert_eq!((fresh.generation, fresh.submission_id), (1, Some(1)));
+    assert_ne!(fresh.workspace_id, reset.workspace_id);
+    assert_eq!(b.run(eval("old-answer")).await.status, "error");
+    b.close().await;
 }

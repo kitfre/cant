@@ -570,6 +570,12 @@ pub(super) fn delete_channel_and_fts(
     conn: &Connection,
     channel_id: &str,
 ) -> Result<Vec<String>, String> {
+    // Revoke before the session and channel rows (and their FK cascades) disappear.
+    super::janet::revoke_admissions(
+        conn,
+        "home = ?1 OR owner IN (SELECT id FROM sessions WHERE channel_id = ?1)",
+        params![channel_id],
+    )?;
     let blobs: Vec<String> = collect_channel_checkpoint_blobs(conn, channel_id)?
         .into_iter()
         .map(|(b, _)| b)
@@ -621,7 +627,7 @@ pub(super) fn reset_session_tx(
     status: &str,
     updated_at: u64,
 ) -> Result<Vec<String>, String> {
-    let revoked_blobs = super::revoke_checkpoints(conn, "owner = ?1", params![session_id])?;
+    let revoked_blobs = super::revoke_workspaces(conn, "owner = ?1", params![session_id])?;
     prune_recovery_child(conn, session_id, None)?;
     conn.execute(
         "DELETE FROM coordination WHERE recipient = ?1 OR child_id = ?1",
@@ -690,7 +696,7 @@ pub(super) fn reset_channel_tx(
 ) -> Result<Vec<String>, String> {
     let channel_id = &channel.id;
     // Retaining a Board binding never retains guest state, including cold aliases.
-    let mut revoked_blobs = super::revoke_checkpoints(conn, "home = ?1", params![channel_id])?;
+    let mut revoked_blobs = super::revoke_workspaces(conn, "home = ?1", params![channel_id])?;
     conn.execute(
         "DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
         params![channel_id],
@@ -743,7 +749,7 @@ pub(super) fn reset_channel_tx(
     )
     .map_err(|e| format!("delete channel imports: {e}"))?;
     for sid in pruned_session_ids {
-        revoked_blobs.extend(super::revoke_checkpoints(conn, "owner = ?1", params![sid])?);
+        revoked_blobs.extend(super::revoke_workspaces(conn, "owner = ?1", params![sid])?);
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid])
             .map_err(|e| format!("delete pruned session {sid}: {e}"))?;
     }

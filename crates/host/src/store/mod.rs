@@ -1371,11 +1371,7 @@ fn require_one(rows: usize, operation: &str) -> Result<(), String> {
 
 // A scoped delete can legitimately affect zero rows. Verify its postcondition
 // before committing so a trigger cannot silently ignore even one revocation.
-fn revoke_all(
-    conn: &Connection,
-    scope: &'static str,
-    args: &[&dyn rusqlite::ToSql],
-) -> Result<(), String> {
+fn revoke_all(conn: &Connection, scope: &str, args: &[&dyn rusqlite::ToSql]) -> Result<(), String> {
     conn.execute(&format!("DELETE FROM {scope}"), args)
         .map_err(|e| e.to_string())?;
     let remaining: bool = conn
@@ -1391,10 +1387,21 @@ fn revoke_all(
     Ok(())
 }
 
+/// Authority loss (unlike REPL reset/close) revokes admissions and images
+/// with the same scope predicate in the same transaction.
+fn revoke_workspaces(
+    conn: &Connection,
+    where_clause: &'static str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<String>, String> {
+    janet::revoke_admissions(conn, where_clause, args)?;
+    delete_checkpoints(conn, where_clause, args)
+}
+
 /// Delete matching rows from `repl_checkpoints`, verifying the postcondition so a
 /// trigger cannot silently ignore revocation, and return their sidecar `blob_id`s
 /// for post-commit file cleanup.
-fn revoke_checkpoints(
+fn delete_checkpoints(
     conn: &Connection,
     where_clause: &'static str,
     args: &[&dyn rusqlite::ToSql],
@@ -1413,21 +1420,11 @@ fn revoke_checkpoints(
             blob_ids.push(id);
         }
     }
-    conn.execute(
-        &format!("DELETE FROM repl_checkpoints WHERE {where_clause}"),
+    revoke_all(
+        conn,
+        &format!("repl_checkpoints WHERE {where_clause}"),
         args,
-    )
-    .map_err(|e| e.to_string())?;
-    let remaining: bool = conn
-        .query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM repl_checkpoints WHERE {where_clause})"),
-            args,
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if remaining {
-        return Err("Revocation rejected".into());
-    }
+    )?;
     Ok(blob_ids)
 }
 
@@ -1511,7 +1508,7 @@ fn apply_op_collecting(
                 )
                 .map_err(|e| e.to_string())?;
             if home {
-                revoked_blobs.extend(revoke_checkpoints(
+                revoked_blobs.extend(revoke_workspaces(
                     conn,
                     "home=?1 AND owner=?2",
                     params![row.id, sid],
@@ -1531,7 +1528,7 @@ fn apply_op_collecting(
         } => {
             gc::prune_recovery_child(conn, session_id, None)?;
             // A managed home requires membership even in a public room.
-            revoked_blobs.extend(revoke_checkpoints(
+            revoked_blobs.extend(revoke_workspaces(
                 conn,
                 "owner=?1 AND home IS NOT NULL AND
                  (NOT ?2 OR home IN (SELECT id FROM channels WHERE private=0))",
@@ -1702,7 +1699,7 @@ fn apply_op_collecting(
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
             require_one(n, "upsert channel")?;
             if row.closed {
-                revoked_blobs.extend(revoke_checkpoints(conn, "home = ?1", params![row.id])?);
+                revoked_blobs.extend(revoke_workspaces(conn, "home = ?1", params![row.id])?);
                 revoke_all(conn, "room_env_watches WHERE managed_session_id IN (SELECT id FROM sessions WHERE channel_id=?1)", params![row.id])?;
                 revoke_all(
                     conn,
@@ -1718,7 +1715,7 @@ fn apply_op_collecting(
             {
                 // The original viewer and (for aliases) the managed home owner
                 // must both still be admitted. Never revive an image on rejoin.
-                revoked_blobs.extend(revoke_checkpoints(
+                revoked_blobs.extend(revoke_workspaces(
                     conn,
                     "home=?1 AND
                      (sid NOT IN (SELECT value FROM json_each(?2)) OR
@@ -2006,7 +2003,7 @@ fn apply_op_collecting(
             require_one(n, "stop session")?;
         }
         StoreOp::DeleteSession(session_id) => {
-            revoked_blobs.extend(revoke_checkpoints(conn, "owner = ?1", params![session_id])?);
+            revoked_blobs.extend(revoke_workspaces(conn, "owner = ?1", params![session_id])?);
             let n = conn
                 .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
                 .map_err(|e| format!("delete session {session_id}: {e}"))?;

@@ -3,6 +3,7 @@ mod bindings;
 mod bridge;
 mod image;
 mod metadata;
+mod modules;
 mod mounts;
 #[path = "../process_setup.rs"]
 mod process_setup;
@@ -64,6 +65,7 @@ fn run(
             submission_ids: true,
             additive_bindings: true,
             mounted_preludes: true,
+            project_modules: true,
         },
     })?;
     let mut images = if let Some(port) = inherited {
@@ -82,15 +84,18 @@ fn run(
     };
     loop {
         let frame = wire.read()?;
-        let (run_id, program, inputs, bindings, preludes, checkpoint) = match frame {
+        let (run_id, program, inputs, bindings, preludes, modules, checkpoint) = match frame {
             ParentMessage::Execute {
                 run_id,
                 program,
                 inputs,
                 bindings,
                 preludes,
+                modules,
                 checkpoint,
-            } => (run_id, program, inputs, bindings, preludes, checkpoint),
+            } => (
+                run_id, program, inputs, bindings, preludes, modules, checkpoint,
+            ),
             ParentMessage::Checkpoint { run_id } => {
                 let Some(port) = &mut images else {
                     return Err(io::Error::other(
@@ -133,21 +138,36 @@ fn run(
         let result = if let Some(reason) = registry.sync(&mut vm, bindings, preludes)? {
             Err(vm::error(reason))
         } else {
+            let catalog = modules::Catalog::new(&mut vm, &registry, &modules)?;
             match op {
                 RunnerReplOp::Eval { submission_id } => {
                     charge(&mut usage, &program.source)?;
-                    let bridge = Bridge {
-                        wire,
-                        run: &run_id,
-                        inputs: &inputs,
-                        results: &results,
-                        records: registry.records(),
-                        routes: &registry.routes,
-                    };
-                    vm.eval(&program.source, bridge)?
-                        .map(|value| results.reply(value, submission_id, registry.records()))
+                    match registry.modules.prepare(
+                        &mut vm,
+                        &registry.sdk.pin,
+                        &catalog,
+                        &program.source,
+                    ) {
+                        Err(reason) => Err(vm::error(reason)),
+                        Ok(source) => {
+                            let bridge = Bridge {
+                                wire,
+                                run: &run_id,
+                                inputs: &inputs,
+                                results: &results,
+                                records: registry.records(),
+                                routes: &registry.routes,
+                            };
+                            vm.eval(source, bridge)?.map(|value| {
+                                let mut reply =
+                                    results.reply(value, submission_id, registry.records());
+                                catalog.hints(&mut reply);
+                                reply
+                            })
+                        }
+                    }
                 }
-                _ => metadata::inspect(&mut vm, &registry, op).map_err(vm::error),
+                _ => metadata::inspect(&mut vm, &registry, &catalog, op).map_err(vm::error),
             }
         };
         let (value, error) = match result {

@@ -52,6 +52,7 @@ impl Reservations {
         // neither old declarations nor new capabilities into a retained worker.
         for set in [
             Builtins::Current,
+            Builtins::BeforeModules,
             Builtins::BeforeUnix,
             Builtins::BeforeReadUntil,
             Builtins::BeforeDataTools,
@@ -264,8 +265,8 @@ mod tests {
         fn binding_key(&self, path: &[String]) -> String {
             if path == ["room", "set"] {
                 "room/put".into()
-            } else if path == ["unix", "request"] {
-                "unix/request".into()
+            } else if path == ["unix", "request"] || Builtins::BeforeModules.excludes(path) {
+                path.join("/")
             } else if path == ["pty", "readUntil"] {
                 "pty/read-until".into()
             } else {
@@ -528,7 +529,73 @@ mod tests {
     }
 
     #[test]
-    fn retired_unix_spellings_conflict_even_in_offline_preflight() {
+    fn modules_require_current_builtins_and_their_underlying_permissions() {
+        let catalog = CapabilityCatalog::new();
+        crate::capabilities::register_builtin_capabilities(&catalog);
+        let previous = CapabilityCatalog::new();
+        for cap in catalog.list() {
+            if cap.meta().api_path[0] != "modules" {
+                previous.register(cap);
+            }
+        }
+        let id = id(&[]);
+        // A noncolliding older adapter under the same root keeps its claim.
+        let mut saved = GenerationContracts::default();
+        let external = cap("modules/custom", "modules/custom");
+        let m = external.meta();
+        assert!(saved.admit(Owner::Reply, m, &names(m, &Janet), previous.list().len()));
+        let bytes = saved.pack(&previous, id).unwrap();
+        let mut old = GenerationContracts::unpack(&bytes, &catalog, &Janet, id, &[]).unwrap();
+        assert!(old.builtins == Builtins::BeforeModules);
+        let check = |locks: &mut GenerationContracts, disabled: &[String], visible: &[&str]| {
+            let call = CallCatalog::plan(
+                &catalog,
+                &Janet,
+                vec![],
+                vec![],
+                &Snapshot::default(),
+                disabled,
+                std::slice::from_mut(locks),
+            );
+            let paths = call.bindings().api_paths;
+            assert!(paths.iter().any(|p| p.as_slice() == ["unix", "request"]));
+            for op in MODULE_OPS {
+                let path = vec!["modules".into(), op.into()];
+                let enabled = visible.contains(&op);
+                assert_eq!(paths.contains(&path), enabled, "{disabled:?}: {op}");
+                assert_eq!(!is_path_disabled(&path, &call.disabled_namespaces), enabled);
+            }
+        };
+        check(&mut old, &[], &[]);
+        assert_eq!(old.pack(&catalog, id).unwrap(), bytes);
+        let mut current = GenerationContracts::default();
+        check(&mut current, &[], &MODULE_OPS);
+        check(
+            &mut current,
+            &["modules.directory".into()],
+            &["save", "read", "list", "discard", "promote"],
+        );
+        for denied in ["modules", "modules/read", "files.read", "files/list"] {
+            check(&mut current, &[denied.into()], &[]);
+        }
+        check(&mut current, &["files.write".into()], &["read", "list"]);
+        check(
+            &mut current,
+            &["modules.discard".into()],
+            &["save", "read", "list", "directory"],
+        );
+        check(
+            &mut current,
+            &["modules.save".into()],
+            &["read", "list", "directory", "discard", "promote"],
+        );
+        // A future addition in this namespace is not part of this exception.
+        catalog.register(cap("modules/other", "other"));
+        assert!(!catalog.accepts_checkpoint_reservations(&bytes));
+    }
+
+    #[test]
+    fn retired_builtin_spellings_conflict_even_in_offline_preflight() {
         let catalog = CapabilityCatalog::new();
         let aliases = [
             cap("unix/request", "demo"),
@@ -536,7 +603,11 @@ mod tests {
             cap("demo/read", "unix.request"),
             cap("demo/read", "tools.unix.request"),
             cap("demo/read", "__cant_unix_request"),
+            cap("modules/save", "demo"),
+            cap("demo/read", "tools.modules.save"),
+            cap("demo/read", "__cant_modules_save"),
         ];
+        catalog.register(cap("modules/save", "__cant_modules_save"));
         catalog.register(cap("unix/request", "__cant_unix_request"));
         for alias in aliases {
             let mut locks = GenerationContracts::default();

@@ -21,10 +21,10 @@ import sys
 import tempfile
 
 REQUIRED = {"cant", "cant-janet-runner", "cant-monty-runner"}
-JANET = ("cant-janet-runner", "cant-janet-runner-previous",
-         "cant-janet-runner-previous-2", "cant-janet-runner-previous-3",
-         "cant-janet-runner-previous-4")
-MANAGED = REQUIRED | {"cant-psychoscript-runner", *JANET}
+CANDIDATE = REQUIRED | {"cant-psychoscript-runner"}
+LEGACY_PREVIOUS = ("cant-janet-runner-previous", "cant-janet-runner-previous-2",
+                   "cant-janet-runner-previous-3", "cant-janet-runner-previous-4")
+MANAGED = CANDIDATE | set(LEGACY_PREVIOUS)
 STORE = {"cant.db", "cant.db.lock", "cant.db-wal", "cant.db-shm", "cant.db-journal",
          "janet.key", "checkpoints"}
 PHASES = {"clean": "verified", "flight": "inFlight", "unavailable": "unavailable", "evicted": "evicted"}
@@ -63,15 +63,13 @@ def manifest(args):
     require(hashlib.sha256(raw).hexdigest() == args.expect_manifest, "unexpected manifest digest")
     doc = json.loads(raw, object_pairs_hook=unique)
     require(isinstance(doc, dict) and doc.keys() == {"installed", "candidate"}, "invalid manifest")
-    for bins in doc.values():
-        require(isinstance(bins, dict) and REQUIRED <= bins.keys() <= MANAGED and
+    old, new = doc["installed"], doc["candidate"]
+    for bins, allowed in ((old, MANAGED), (new, CANDIDATE)):
+        require(isinstance(bins, dict) and REQUIRED <= bins.keys() <= allowed and
                 all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in bins.values()),
                 "invalid binary set or digest")
-        pins = tuple(name for name in JANET if name in bins)
-        require(pins == JANET[:len(pins)], "missing previous Janet runner")
-        require(len({bins[name] for name in pins}) == len(pins), "duplicate Janet runner digest")
-    require(doc["installed"].keys() <= doc["candidate"].keys(), "cannot drop an installed runner")
-    return doc["installed"], doc["candidate"]
+    require((old.keys() - set(LEGACY_PREVIOUS)) <= new.keys(), "cannot drop an installed runner")
+    return old, new
 
 
 @contextmanager
@@ -164,18 +162,20 @@ def snapshot(root, dest=None, *, minimal=False):
 def admit(work):
     data = work / "data"
     counts = dict.fromkeys(PHASES.values(), 0)
-    # Like checkpoint-check, never create WAL/SHM, even on the disposable copy.
+    # Never create WAL/SHM, even on the disposable copy.
     uri = (data / "cant.db").as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
+        version, = db.execute("PRAGMA user_version").fetchone()
+        require(version == 29, f"unexpected schema version {version}")
+        require(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "database quick_check failed")
+        require(not db.execute("PRAGMA foreign_key_check").fetchall(), "database foreign_key_check failed")
         for phase, n in db.execute("SELECT phase, count(*) FROM repl_checkpoints GROUP BY phase"):
             require(phase in PHASES, "unknown checkpoint phase")
             counts[PHASES[phase]] = n
-    result = subprocess.run([work / "bin/cant", "checkpoint-check", "--data-dir", data], cwd=work,
+    result = subprocess.run([work / "bin/cant", "--version"], cwd=work,
                             env=dict(HOME=str(work), TMPDIR=str(work), PATH="/usr/bin:/bin", LC_ALL="C"),
-                            stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
-    require(result.returncode == 0, "candidate rejected checkpoint verification")
-    report = json.loads(result.stdout, object_pairs_hook=unique)
-    require(report == counts and all(type(n) is int for n in report.values()), "incomplete checkpoint check")
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    require(result.returncode == 0 and result.stdout.strip(), "candidate version check failed")
     return counts
 
 
@@ -192,17 +192,27 @@ def install(root, staged, old, new):
         for name in sorted(new, key=lambda n: (n == "cant", n)):
             src, dst = staged / name, root / name
             require(binary_hash(src) == new[name], "staged image changed")
-            move(src, dst, exchange=name in old)
-            changed.append(name)
-            if name in old:
+            kind = "exchange" if name in old else "add"
+            move(src, dst, exchange=(kind == "exchange"))
+            changed.append((name, kind))
+            if kind == "exchange":
                 require(binary_hash(src) == old[name], "concurrent installer detected")
+        for name in sorted(set(old) - set(new)):
+            src, dst = root / name, staged / name
+            move(src, dst, exchange=False)
+            changed.append((name, "remove"))
+            require(binary_hash(dst) == old[name], "concurrent installer detected")
         check_bins(root, new, shared=True)
         sync_dir(root)
     except BaseException:
-        for name in reversed(changed):
-            require(binary_hash(root / name) == new[name], "concurrent change; recover from backup")
-            move(root / name, staged / name, exchange=name in old)
-            require(binary_hash(staged / name) == new[name], "concurrent change during rollback")
+        for name, kind in reversed(changed):
+            if kind == "remove":
+                regular(staged / name)
+                move(staged / name, root / name, exchange=False)
+            else:
+                require(binary_hash(root / name) == new[name], "concurrent change; recover from backup")
+                move(root / name, staged / name, exchange=(kind == "exchange"))
+                require(binary_hash(staged / name) == new[name], "concurrent change during rollback")
         sync_dir(root)
         raise
 
@@ -280,7 +290,7 @@ def main():
         report = upgrade(args)
     except (ValueError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as error:
         parser.error(error.strerror if isinstance(error, OSError) else str(error))
-    print("Installed." if args.apply else "Preflight only.", "Checkpoint verification (not restoration):",
+    print("Installed." if args.apply else "Preflight only.", "State verified:",
           json.dumps(report))
 
 

@@ -158,7 +158,7 @@ impl Worker {
         let ready = frame(&mut BufReader::new(Transfer::new(&worker.stdio, deadline)));
         assert!(
             ready
-                == json!({"type":"ready","protocolVersion":1,"runner":{"id":"janet","programFormat":"janet","submissionIds":true,"additiveBindings":true,"mountedPreludes":true}})
+                == json!({"type":"ready","protocolVersion":1,"runner":{"id":"janet","programFormat":"janet","submissionIds":true,"additiveBindings":true,"mountedPreludes":true,"projectModules":true}})
         );
         let expected = digest(pinned.try_clone().unwrap());
         #[cfg(target_os = "linux")]

@@ -3,6 +3,7 @@
 //! a failed save resurrects old bytes.
 mod check;
 mod identity;
+pub(crate) mod modules;
 pub(super) mod sidecar;
 mod switch;
 #[cfg(test)]
@@ -18,7 +19,7 @@ use cant_protocol::runner::{
     checkpoint::{Frontier, Offer, MAX_BODY_HARD},
     RunnerUsage,
 };
-pub(in crate::store) use identity::Seal;
+pub(in crate::store) use identity::{revoke_admissions, Seal};
 pub(crate) use identity::{Partition, Registry, Scope, ScopeGuard};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -1329,7 +1330,7 @@ impl StateStore {
         self.janet_command(move |db, _, _, _| {
             let result = guard.transaction(db, |tx| {
                 let s = guard.scope();
-                super::revoke_checkpoints(
+                super::delete_checkpoints(
                     tx,
                     "(language=?1 OR (?1='janet' AND language IN (?5,?6)))
                      AND sid=?2 AND cwd=?3 AND home IS ?4",

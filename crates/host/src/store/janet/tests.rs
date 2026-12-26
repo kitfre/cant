@@ -12,12 +12,12 @@ const OFFER: Offer = Offer {
 };
 const CWD: &str = "/workspace/demo";
 
-struct Disk {
+pub(super) struct Disk {
     _dir: tempfile::TempDir,
     path: std::path::PathBuf,
 }
 impl Disk {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().canonicalize().unwrap();
@@ -31,21 +31,21 @@ impl Disk {
         assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
         StateStore::open(&cfg).unwrap().0
     }
-    fn open(&self) -> StateStore {
+    pub(super) fn open(&self) -> StateStore {
         self.open_with(PersistenceConfig {
             max_total_mb: 1,
             repl_snapshots_max_mb: 1,
             ..Default::default()
         })
     }
-    fn db(&self) -> Connection {
+    pub(super) fn db(&self) -> Connection {
         Connection::open(self.path().join("cant.db")).unwrap()
     }
 }
-fn scope(store: &StateStore, sid: &str) -> ScopeGuard {
+pub(super) fn scope(store: &StateStore, sid: &str) -> ScopeGuard {
     partition(store, sid, None)
 }
-fn partition(store: &StateStore, sid: &str, channel: Option<&str>) -> ScopeGuard {
+pub(super) fn partition(store: &StateStore, sid: &str, channel: Option<&str>) -> ScopeGuard {
     store
         .janet_guard(
             Scope {
@@ -571,6 +571,7 @@ async fn route_changes_retire_empty_and_live_but_only_access_loss_purges_cold() 
     store.commit(StoreOp::UpsertChannel(row.clone())).unwrap();
     assert!(!g.is_revoked());
     saved(&store, &g).await;
+    let draft = store.module_save(&g, "demo", "private", 0).await.unwrap();
     store.commit(archive(Some(2))).unwrap();
     assert!(g.is_revoked());
     let archived = capture();
@@ -585,6 +586,7 @@ async fn route_changes_retire_empty_and_live_but_only_access_loss_purges_cold() 
         store.load(&resumed, OFFER).await.unwrap(),
         Load::Clean(..)
     ));
+    assert_eq!(store.module_list(&resumed).await.unwrap(), vec![draft]);
     store.commit(mount()).unwrap();
     assert!(resumed.is_revoked());
     let mounted = capture();
@@ -605,6 +607,7 @@ async fn route_changes_retire_empty_and_live_but_only_access_loss_purges_cold() 
     ));
     row.members.insert("guest".into());
     store.commit(StoreOp::UpsertChannel(row)).unwrap();
+    assert!(store.module_list(&capture()).await.unwrap().is_empty());
     assert!(matches!(
         store.load(&capture(), OFFER).await.unwrap(),
         Load::Empty(_)
@@ -887,6 +890,60 @@ async fn quota_and_refusal_fence_cold_recovery_but_permit_next_live_save() {
     ));
 }
 
+fn admissions(db: &Connection) -> usize {
+    db.query_row(
+        "SELECT count(*) FROM meta WHERE key GLOB 'admission:*'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn cold_alias_survives_rollback_but_not_managed_session_reset() {
+    let disk = Disk::new();
+    let store = disk.open();
+    store.enable_janet().unwrap();
+    switch_home(&disk);
+    let alias = |store: &StateStore| {
+        store
+            .janet_guard(
+                Scope {
+                    sid: "viewer".into(),
+                    ..switch_scope()
+                },
+                Default::default(),
+                None,
+            )
+            .unwrap()
+    };
+    let g = alias(&store);
+    assert!(store.module_list(&g).await.unwrap().is_empty());
+    assert!(store.module_read(&g, "demo").await.unwrap().is_none());
+    assert_eq!(admissions(&disk.db()), 0);
+    let draft = store.module_save(&g, "demo", "private", 0).await.unwrap();
+    // The second operation fails after the first revoked the owner's grant.
+    assert!(store
+        .commit(StoreOp::Atomic(vec![
+            StoreOp::DeleteSession("demo".into()),
+            StoreOp::StopSession("demo".into()),
+        ]))
+        .is_err());
+    store.shutdown();
+
+    let store = disk.open();
+    store.enable_janet().unwrap();
+    assert_eq!(
+        store.module_list(&alias(&store)).await.unwrap(),
+        vec![draft]
+    );
+    store
+        .reset_session("demo", cant_protocol::daemon::SessionStatus::Hibernated, 2)
+        .unwrap();
+    assert!(store.module_list(&alias(&store)).await.unwrap().is_empty());
+    assert_eq!(admissions(&disk.db()), 0);
+}
+
 #[tokio::test]
 async fn delete_close_and_gc_remove_cold_rows_and_revoke_warm_epochs() {
     let disk = Disk::new();
@@ -921,6 +978,7 @@ async fn delete_close_and_gc_remove_cold_rows_and_revoke_warm_epochs() {
             )
             .unwrap();
         saved(&store, &g).await;
+        store.module_directory(&g).await.unwrap();
         live.push(g);
     }
     store
@@ -947,9 +1005,11 @@ async fn delete_close_and_gc_remove_cold_rows_and_revoke_warm_epochs() {
     store.run_gc(true).unwrap();
     assert!(!live[3].is_revoked());
     assert_eq!(count(), 2);
+    assert_eq!(admissions(&db), 2);
     store.run_gc(false).unwrap();
     assert!(live[3].is_revoked());
     assert_eq!(count(), 1);
+    assert_eq!(admissions(&db), 1);
     assert!(matches!(
         store.load(&live[4], OFFER).await.unwrap(),
         Load::Clean(..)
@@ -993,6 +1053,7 @@ async fn same_cwd_new_lease_revokes_old_scope_and_cold_image_in_slot_cas() {
         .unwrap();
     let old = granted(slot.version.0);
     saved(&store, &old).await;
+    store.module_save(&old, "demo", "private", 0).await.unwrap();
     assert!(store
         .pool_rebind(&mut slot, "someone-else".into())
         .await
@@ -1003,6 +1064,12 @@ async fn same_cwd_new_lease_revokes_old_scope_and_cold_image_in_slot_cas() {
     store.pool_rebind(&mut slot, "demo".into()).await.unwrap();
     assert!(old.is_revoked());
     assert!(store.load(&old, OFFER).await.is_err());
+    assert_eq!(admissions(&db), 0);
+    assert!(store
+        .module_list(&granted(slot.version.0))
+        .await
+        .unwrap()
+        .is_empty());
     assert!(matches!(
         store.load(&granted(slot.version.0), OFFER).await.unwrap(),
         Load::Empty(_)

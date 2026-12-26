@@ -75,6 +75,7 @@ fn private_store(root: &Path) -> Arc<StateStore> {
         data_dir: Some(dir.clone()),
         ..Default::default()
     };
+    assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
     let (store, notice) = StateStore::open(&cfg).unwrap();
     assert!(notice.is_none() && store.is_persistent());
     Arc::new(store)
@@ -139,6 +140,84 @@ async fn wait_for(timeout: Duration, mut predicate: impl AsyncFnMut() -> bool) -
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     predicate().await
+}
+
+#[tokio::test]
+async fn native_module_keeps_last_good_across_cold_restore_without_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join(".cant/modules");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("parcel.py");
+    let marker = root.join("seal.txt");
+    fs::write(
+        &source,
+        r#"def seal(text):
+    "Seal a parcel."
+    cant.files.write("seal.txt", text)
+"#,
+    )
+    .unwrap();
+    fs::write(dir.join("parcel.js"), "function seal() { 'Wrong guest.'; }").unwrap();
+
+    let store = private_store(root);
+    let mgr = monty_manager(store.clone(), default_budgets());
+    let key = monty_key(root, "parcel-demo");
+    let describe = || ReplRequest::Describe {
+        name: "parcel.seal".into(),
+    };
+    let help = mgr.run(key.clone(), describe()).await.unwrap();
+    assert!(!help.is_error, "{}", help.text);
+    assert_eq!(envelope(&help)["path"], ".cant/modules/parcel.py");
+    assert_eq!(envelope(&help)["import"], "from cant import parcel");
+    assert_eq!(envelope(&help)["loaded"], false);
+    let import = mgr
+        .run(key.clone(), eval("from cant import parcel"))
+        .await
+        .unwrap();
+    assert!(!import.is_error, "{}", import.text);
+    assert!(!marker.exists());
+
+    fs::write(&source, "def seal(text): return None").unwrap();
+    let bad = mgr
+        .run(key.clone(), eval("cant.reload(parcel)"))
+        .await
+        .unwrap();
+    assert!(bad.is_error && bad.text.contains("doc"), "{}", bad.text);
+    let call = r#"parcel.seal('first')
+modules.save('stamp', "def label(): 'Label a seal.'; return 'second'", 0).path"#;
+    let saved = mgr.run(key.clone(), eval(call)).await.unwrap();
+    assert!(!saved.is_error, "{}", saved.text);
+    let draft = Path::new(envelope(&saved)["preview"].as_str().unwrap());
+    assert_eq!(draft.file_name().unwrap(), "stamp.py");
+    assert_eq!(
+        draft.ancestors().nth(2).unwrap(),
+        root.canonicalize().unwrap().join("state/modules")
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "first");
+    mgr.shutdown().await;
+    drop(mgr);
+    store.shutdown();
+    drop(store);
+
+    fs::remove_file(source).unwrap();
+    fs::remove_file(&marker).unwrap();
+    let edited = fs::read_to_string(draft)
+        .unwrap()
+        .replace("second", "edited");
+    fs::write(draft, edited).unwrap();
+    let store = private_store(root);
+    let mgr = monty_manager(store.clone(), default_budgets());
+    let restored = mgr.run(key.clone(), describe()).await.unwrap();
+    assert_eq!(envelope(&restored)["loaded"], true);
+    assert_eq!(envelope(&restored)["stale"], true);
+    assert!(!marker.exists(), "restoring replayed the host write");
+    let call = eval("from cant import stamp\nparcel.seal(stamp.label())");
+    let reply = mgr.run(key, call).await.unwrap();
+    assert!(!reply.is_error, "{}", reply.text);
+    assert_eq!(fs::read_to_string(marker).unwrap(), "edited");
+    mgr.shutdown().await;
+    store.shutdown();
 }
 
 /// Scenario 1:

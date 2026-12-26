@@ -3,23 +3,24 @@
 mod bindings;
 mod compute;
 mod image;
+mod modules;
 mod mounts;
 #[path = "../process_setup.rs"]
 mod process_setup;
 mod values;
 
 use bindings::Registry;
-use cant_janet_vm::{Event, Presentation, Value, Vm};
+use cant_janet_vm::{Event, Presentation, Step, Value, Vm};
 use cant_lang_janet::{validate_snapshot, CheckedBinding, JANET};
 use cant_protocol::runner::{
     encode_frame, CheckpointMode, ChildMessage as Child, ConsoleLevel, MountedPrelude,
     ParentMessage as Parent, RoomComputation, RunnerIdentity, RunnerReplOp, SerializedError,
     DEFAULT_MAX_PROTOCOL_BYTES, MAX_INPUTS_BYTES, MAX_SOURCE_BYTES, RUNNER_PROTOCOL_VERSION,
 };
+use modules::Project;
 use mounts::Frozen;
 use serde_json::Value as Json;
 use std::{
-    collections::BTreeMap,
     fs::File,
     io::{self, BufRead, BufReader, Read, Write},
     num::NonZeroU64,
@@ -150,11 +151,8 @@ impl Wire {
         vm: &mut Vm,
         registry: &Registry,
         run: &str,
-        source: &str,
-        inputs: &BTreeMap<String, String>,
-        id: Option<NonZeroU64>,
+        mut step: Step,
     ) -> io::Result<Reply<Presentation>> {
-        let mut step = vm.eval(source, inputs, id).map_err(io::Error::other)?;
         let mut calls = 0;
         loop {
             if !step.console.is_empty() {
@@ -201,6 +199,7 @@ impl Wire {
                 submission_ids: true,
                 additive_bindings: true,
                 mounted_preludes: true,
+                project_modules: true,
             },
         })?;
         let mut images = if let Some(port) = self.inherited.take() {
@@ -214,15 +213,18 @@ impl Wire {
         };
         loop {
             let frame = self.read()?;
-            let (run_id, program, inputs, bindings, preludes, checkpoint) = match frame {
+            let (run_id, program, inputs, bindings, preludes, modules, checkpoint) = match frame {
                 Parent::Execute {
                     run_id,
                     program,
                     inputs,
                     bindings,
                     preludes,
+                    modules,
                     checkpoint,
-                } => (run_id, program, inputs, bindings, preludes, checkpoint),
+                } => (
+                    run_id, program, inputs, bindings, preludes, modules, checkpoint,
+                ),
                 Parent::Checkpoint { run_id } => {
                     let Some(port) = &mut images else {
                         return Err(io::Error::other("Checkpoint requested without image port"));
@@ -272,11 +274,19 @@ impl Wire {
                 }
             }
             registry.sync(&mut vm, checked)?;
+            let project = Project::read(&mut vm, &modules)?;
             let reply = match op {
-                RunnerReplOp::Eval { .. } => self
-                    .eval(&mut vm, &registry, &run_id, &program.source, &inputs, id)?
-                    .map(|result| values::complete(result, id, mounts)),
-                op => registry.metadata(&mut vm, mounts, op)?,
+                RunnerReplOp::Eval { .. } => {
+                    let step = vm
+                        .eval_with_modules(&program.source, &inputs, id, &project.modules())
+                        .map_err(io::Error::other)?;
+                    self.eval(&mut vm, &registry, &run_id, step)?.map(|result| {
+                        let mut value = values::complete(result, id, mounts);
+                        project.hint(&mut value);
+                        value
+                    })
+                }
+                op => registry.metadata(&mut vm, mounts, &project, op)?,
             };
             let (value, error) = match reply {
                 Ok(v) => (v, None),

@@ -24,7 +24,7 @@ use cant_protocol::runner::{
 use tokio_util::task::AbortOnDropHandle;
 
 pub(super) const STALE: &str = "REPL workspace expired; check the current attachment.";
-const LOST: &str = "REPL workspace unavailable. External effects may remain. Nothing was replayed. Reset explicitly before continuing.";
+const LOST: &str = "REPL workspace unavailable. External effects may remain. Nothing was replayed. Reset explicitly with op=\"reset\" to start a fresh workspace.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LiveOnlyReason {
@@ -739,11 +739,13 @@ impl Watch {
         key: SlotKey,
     ) -> Self {
         let scope = selected.scope.clone();
-        if let JanetObservation::Managed(id) = &selected.observation {
-            // The slot is still private. Bind before publishing any metadata Arc.
-            Arc::get_mut(&mut ws.meta).expect("new workspace").managed =
-                Some((id.clone(), scope.clone()));
-        }
+        // Bind the exact admitted authority before publishing any metadata Arc.
+        let launch = match &selected.observation {
+            JanetObservation::Managed(id) => Some(id.clone()),
+            _ => None,
+        };
+        Arc::get_mut(&mut ws.meta).expect("new workspace").authority =
+            Some((scope.clone(), launch));
         ws.durable = Some(Durable {
             scope: scope.clone(),
             phase: Phase::Cold(None),
@@ -815,7 +817,7 @@ impl ReplWorkspace {
         self.installed_catalog = None;
         self.workspace_id = Uuid::new_v4().to_string();
         self.meta = Arc::new(WorkspaceMeta {
-            managed: self.meta.managed.clone(),
+            authority: self.meta.authority.clone(),
             ..WorkspaceMeta::new(
                 self.session_id.clone(),
                 &self.cwd,

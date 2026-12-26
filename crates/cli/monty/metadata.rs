@@ -3,6 +3,7 @@
 use crate::{
     bindings::{globals, Registry},
     bridge::HELPERS,
+    modules::{Catalog, Row},
     size,
     values::{bounded, PreviewBudget},
     vm::Vm,
@@ -24,6 +25,7 @@ struct Item<'a> {
     canonical: Option<&'a str>,
     signature: Option<&'a str>,
     doc: Option<&'a str>,
+    module: Option<Row<'a>>,
 }
 
 impl Registry {
@@ -94,7 +96,7 @@ impl Registry {
             }
         }
         for (name, id) in current {
-            if self.baseline.get(&name) != Some(&id) {
+            if self.baseline.get(&name) != Some(&id) && !self.modules.owns(&name, &id) {
                 let shadows = items.contains_key(&name) || self.baseline.contains_key(&name);
                 items.insert(
                     name,
@@ -110,7 +112,12 @@ impl Registry {
     }
 }
 
-pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result<Value> {
+pub fn inspect(
+    vm: &mut Vm,
+    registry: &Registry,
+    catalog: &Catalog<'_>,
+    op: RunnerReplOp,
+) -> io::Result<Value> {
     let describe = matches!(op, RunnerReplOp::Describe { .. });
     let is_inspect = matches!(op, RunnerReplOp::Inspect { .. });
     let (name, query, origin, offset, limit) = match op {
@@ -150,6 +157,17 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
     }
     let query = query.unwrap_or_default().to_lowercase();
     let mut matched = registry.items(vm, name.as_deref().filter(|_| describe))?;
+    if !is_inspect && origin == ReplOrigin::All {
+        for row in catalog.rows(&registry.modules) {
+            let export = row.export;
+            matched.entry(row.name.clone()).or_insert(Item {
+                signature: Some(&export.signature),
+                doc: Some(&export.doc),
+                module: Some(row),
+                ..Item::default()
+            });
+        }
+    }
     matched.retain(|key, item| {
         if let Some(target) = &name {
             return target == key;
@@ -173,6 +191,10 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
     let mut items = Vec::new();
     let mut keys = Vec::new();
     for (key, item) in page {
+        if let Some(row) = item.module {
+            items.push(row.describe());
+            continue;
+        }
         let kind = if item.namespace {
             "namespace"
         } else if !item.user && key == "inputs" {
@@ -272,9 +294,11 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
         ));
     }
     let next = offset.saturating_add(items.len());
-    Ok(
-        json!({"items":items, "total":total,"nextOffset":(next<total).then_some(next),"hasMore":next<total}),
-    )
+    let mut page = json!({"items":items, "total":total,"nextOffset":(next<total).then_some(next),"hasMore":next<total});
+    if !is_inspect && query.trim().is_empty() && origin == ReplOrigin::All {
+        catalog.hints(&mut page);
+    }
+    Ok(page)
 }
 
 #[test]
@@ -304,6 +328,7 @@ fn completion_uses_only_live_owned_roots_and_never_evaluates_names() {
     let users = inspect(
         &mut vm,
         &registry,
+        &Catalog::default(),
         RunnerReplOp::Inspect {
             name: None,
             origin: None,
@@ -314,7 +339,13 @@ fn completion_uses_only_live_owned_roots_and_never_evaluates_names() {
     .unwrap();
     assert_eq!(users["items"], json!([]));
     let describe = |vm: &mut Vm, name: &str| {
-        inspect(vm, &registry, RunnerReplOp::Describe { name: name.into() }).unwrap()
+        inspect(
+            vm,
+            &registry,
+            &Catalog::default(),
+            RunnerReplOp::Describe { name: name.into() },
+        )
+        .unwrap()
     };
     // A wire tool ID is not a guest alias. Retired globals must be absent
     // both in the search index and in exact-name lookups.
@@ -345,6 +376,7 @@ fn completion_uses_only_live_owned_roots_and_never_evaluates_names() {
     let page = inspect(
         &mut vm,
         &registry,
+        &Catalog::default(),
         RunnerReplOp::Search {
             query: Some("results.".into()),
             origin: None,
@@ -405,12 +437,19 @@ fn mounted_help_checks_each_slot_without_following_guest_replacements() {
     let mut vm = Vm::new();
     assert_eq!(registry.sync(&mut vm, bindings, vec![mount]).unwrap(), None);
     let describe = |vm: &mut Vm, name: &str| {
-        inspect(vm, &registry, RunnerReplOp::Describe { name: name.into() }).unwrap()
+        inspect(
+            vm,
+            &registry,
+            &Catalog::default(),
+            RunnerReplOp::Describe { name: name.into() },
+        )
+        .unwrap()
     };
     let search = |vm: &mut Vm| {
         inspect(
             vm,
             &registry,
+            &Catalog::default(),
             RunnerReplOp::Search {
                 query: Some("panel.draw".into()),
                 origin: None,
@@ -482,7 +521,13 @@ fn previews_never_export_values_that_can_run_guest_repr() {
     let mut vm = Vm::new();
     let registry = Registry::default();
     let describe = |vm: &mut Vm, name: &str| {
-        inspect(vm, &registry, RunnerReplOp::Describe { name: name.into() }).unwrap()
+        inspect(
+            vm,
+            &registry,
+            &Catalog::default(),
+            RunnerReplOp::Describe { name: name.into() },
+        )
+        .unwrap()
     };
     vm.isolated(
         r#"from functools import partial
@@ -506,7 +551,13 @@ type = 17"#,
         json!({"op":"inspect"}),
         json!({"op":"search", "origin":"user", "query":"callback"}),
     ] {
-        let page = inspect(&mut vm, &registry, serde_json::from_value(request).unwrap()).unwrap();
+        let page = inspect(
+            &mut vm,
+            &registry,
+            &Catalog::default(),
+            serde_json::from_value(request).unwrap(),
+        )
+        .unwrap();
         let rows = page["items"].as_array().unwrap();
         assert!(rows
             .iter()

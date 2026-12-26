@@ -1,8 +1,8 @@
 //! Private copy format (not a checkpoint): one-byte tags, LE integers,
 //! u32 byte lengths / element counts. See bridge.c for the other direction.
 use super::{
-    CAP, DEPTH, Discovery, Error, Key, NODES, Origin, Prefix, Presentation, Retention, Sample,
-    SaveIssue, Value, Visible,
+    CAP, DEPTH, Discovery, Error, Key, LoadedExport, ModuleExport, NODES, Origin, Prefix,
+    Presentation, Retention, Sample, SaveIssue, Value, Visible,
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -310,6 +310,22 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn params(&mut self) -> Result<Vec<String>, Error> {
+        (0..self.len()?).map(|_| self.string()).collect()
+    }
+
+    pub fn module_exports(mut self) -> Result<Vec<ModuleExport>, Error> {
+        let mut exports = Vec::new();
+        while !self.bytes.is_empty() {
+            exports.push(ModuleExport {
+                name: self.string()?,
+                doc: self.string()?,
+                params: self.params()?,
+            });
+        }
+        Ok(exports)
+    }
+
     pub fn discovery(mut self) -> Result<Discovery, Error> {
         // Layers arrive lowest first. Only an actual user slot can shadow
         // a builtin; never use the inspected value to infer provenance.
@@ -330,7 +346,7 @@ impl<'a> Reader<'a> {
                 prior => prior.is_some(),
             };
             let origin = match layer {
-                [b'U'] => Origin::User {
+                [b'U' | b'P'] => Origin::User {
                     shadows_builtin: shadow,
                 },
                 [b'C'] if !shadow => Origin::Core,
@@ -354,11 +370,22 @@ impl<'a> Reader<'a> {
                 };
                 (doc, sample, approx_bytes)
             };
+            let project = if layer == *b"P" {
+                Some(LoadedExport {
+                    sha256: self.string()?,
+                    origin: self.string()?,
+                    doc: self.string()?,
+                    params: self.params()?,
+                })
+            } else {
+                None
+            };
             rows.insert(
                 name,
                 Visible {
                     name: name.to_owned(),
                     origin,
+                    project,
                     doc,
                     sample,
                     approx_bytes,

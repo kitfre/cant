@@ -403,6 +403,7 @@ assert results.list()[1]['type'] == 'FileRead'
         let row = metadata::inspect(
             &mut vm,
             &registry,
+            &crate::modules::Catalog::default(),
             RunnerReplOp::Describe { name: "b".into() },
         )
         .unwrap();

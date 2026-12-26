@@ -15,6 +15,33 @@ pub const DEFAULT_MAX_PROTOCOL_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
 pub const MAX_INPUTS_BYTES: usize = 256 * 1024;
 
+pub const MAX_MODULES: usize = 32;
+pub const MAX_MODULE_SOURCE_BYTES: usize = 64 * 1024;
+pub const MAX_MODULES_BYTES: usize = 256 * 1024;
+
+pub fn is_valid_module_name(name: &str) -> bool {
+    (1..=48).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModuleOrigin {
+    Repo,
+    Workspace,
+}
+
+/// A candidate for explicit import in this submission, not an installed binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleSource {
+    pub name: String,
+    pub source: String,
+    pub origin: ModuleOrigin,
+}
+
 pub const MAX_PRELUDE_SOURCE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +120,9 @@ pub struct RunnerIdentity {
     pub additive_bindings: bool,
     #[serde(default)]
     pub mounted_preludes: bool,
+    /// Accept per-execution project module candidates, independent of frozen mounts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project_modules: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +252,8 @@ pub enum ParentMessage {
         bindings: Bindings,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         preludes: Vec<MountedPrelude>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modules: Vec<ModuleSource>,
         #[serde(default, skip_serializing_if = "CheckpointMode::is_default")]
         checkpoint: CheckpointMode,
     },
@@ -369,6 +401,7 @@ mod tests {
             },
             inputs: BTreeMap::new(),
             preludes: vec![],
+            modules: vec![],
             checkpoint: CheckpointMode::Inline,
             bindings: Bindings {
                 api_paths: vec![vec!["files".into(), "read".into()]],
@@ -383,6 +416,7 @@ mod tests {
             matches!(parsed, ParentMessage::Execute { run_id, checkpoint: CheckpointMode::Inline, .. } if run_id == "run-1")
         );
         assert!(!line.contains("\"checkpoint\""));
+        assert!(!line.contains("\"modules\""));
 
         let deferred = ParentMessage::Execute {
             run_id: "run-2".into(),
@@ -395,6 +429,11 @@ mod tests {
             },
             inputs: BTreeMap::new(),
             preludes: vec![],
+            modules: vec![ModuleSource {
+                name: "demo".into(),
+                source: "".into(),
+                origin: ModuleOrigin::Repo,
+            }],
             checkpoint: CheckpointMode::Deferred,
             bindings: Bindings {
                 api_paths: vec![],
@@ -404,6 +443,7 @@ mod tests {
         };
         let def_line = encode_frame(&deferred, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
         assert!(def_line.contains(r#""checkpoint":"deferred""#));
+        assert!(def_line.contains(r#""origin":"repo""#));
         let def_parsed: ParentMessage = serde_json::from_str(def_line.trim_end()).unwrap();
         assert!(
             matches!(def_parsed, ParentMessage::Execute { run_id, checkpoint: CheckpointMode::Deferred, .. } if run_id == "run-2")
@@ -469,6 +509,7 @@ mod tests {
                     submission_ids: false,
                     additive_bindings: false,
                     mounted_preludes: false,
+                    project_modules: false,
                     ..
                 }
             }

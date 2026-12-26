@@ -92,6 +92,7 @@ fn entire_catalog_has_reviewed_names_lossless_keys_and_one_help_source() {
         bindings: snapshot(plan.as_ref()),
         inputs: Default::default(),
         preludes: vec![],
+        modules: vec![],
         checkpoint: Default::default(),
     };
     let frame = encode_frame(&request, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
@@ -121,7 +122,16 @@ fn entire_catalog_has_reviewed_names_lossless_keys_and_one_help_source() {
     assert!(install_bytes <= 2 * 1024 * 1024, "{install_bytes} bytes");
     assert!(plan.tool_description().len() <= 16 * 1024);
 
+    // Module discovery reserves raw roots, so even aliases (background → jobs)
+    // must install under one of those roots, never a new project namespace.
+    let raw_roots: HashSet<_> = plan
+        .metas()
+        .iter()
+        .map(|m| m.api_path[0].as_str())
+        .collect();
     for (b, discovered) in checked.iter().zip(plan.discovery()) {
+        let (root, _) = b.name().split_once('/').unwrap();
+        assert!(raw_roots.contains(root), "unreserved root: {}", b.name());
         assert!(expected.remove(&discovered.meta.public_name()));
         assert_eq!(b.incarnation(), 0);
         assert_eq!(b.name(), discovered.name);
@@ -458,7 +468,11 @@ fn external_names_fit_the_describe_limit_including_namespace() {
         let mut snap = external(1, Arguments::Inferred);
         snap.language_bindings[0]["path"] = json!(path);
         snap.api_paths[0] = path;
-        assert_eq!(validate_snapshot(&snap).is_ok(), admitted);
+        let checked = validate_snapshot(&snap);
+        assert_eq!(checked.is_ok(), admitted);
+        if let Ok(bindings) = checked {
+            assert!(bindings[0].name().starts_with("tools/"));
+        }
     }
 }
 
@@ -484,6 +498,7 @@ fn registry_checks_contract_membership_and_identical_path_replacement() {
     assert!(validate_snapshot(&external(0, Arguments::Inferred)).is_err());
     let mut spread = external(3, Arguments::Spread);
     let b = &validate_snapshot(&spread).unwrap()[0];
+    assert_eq!(b.name(), "tools/demo/read");
     assert_eq!(
         wire(b, &[Json(json!(false)), Json(Value::Null)]),
         json!([false, null])

@@ -14,7 +14,7 @@
 
 /* Keep these declarations in sync with src/lib.rs. */
 enum { CAP = 2097152, CONSOLE = 65536, DEPTH = 64, NODES = 65536, FORMS = 4096 };
-enum Op { START, INSTALL, SCAN, EXACT, MOUNTS, EVAL, RESUME, DENY, COMPUTE };
+enum Op { START, INSTALL, SCAN, EXACT, MOUNTS, MODULE_EXPORTS, EVAL, RESUME, DENY, COMPUTE };
 enum Event { FATAL = -1, OK, COMPLETE, CALL, FAILED, LIMIT, UNSUPPORTED };
 typedef struct { size_t len, printed, tape_len; uint32_t serial; } Report;
 
@@ -33,7 +33,7 @@ typedef struct {
     JanetTryState trap;
     Results results;
     uint64_t submission;
-    JanetTable *base, *frozen, *env;
+    JanetTable *base, *frozen, *env, *projects;
     JanetArray *declarations;
     JanetFunction *factory;
     JanetFiber *pending;
@@ -41,7 +41,7 @@ typedef struct {
     enum { FRESH, MOUNTED, SEALED, BROKEN } phase;
     int pure, sandboxed, attempted_tool;
     int32_t next_form;
-    Janet null, inputs_key;
+    Janet null, inputs_key, project_let;
     size_t printed;
     uint8_t console[CONSOLE];
 } Bridge;
@@ -208,6 +208,10 @@ static void start(Bridge *b, int sandbox) {
         if (bridge_blocked(janet_unwrap_symbol(key))) continue;
         janet_table_put(b->base, key, entry);
     }
+    /* Pin the syntax transformer before any REPL definition can shadow it. */
+    if (janet_resolve(core, janet_csymbol("let"), &b->project_let) != JANET_BINDING_MACRO ||
+        !janet_checktype(b->project_let, JANET_FUNCTION)) janet_panic("missing core let macro");
+    janet_gcroot(b->project_let);
     b->null = janet_wrap_abstract(janet_abstract(&null_type, 1));
     janet_def(b->base, "cant/null", b->null, "Explicit JSON null, distinct from nil.");
 
@@ -749,6 +753,7 @@ static int symbol_slot(const JanetTable *layer, JanetSymbol key, const JanetKV *
 
 /* Emit physical layers in precedence order, low to high. The Rust fold
  * resolves shadows without probing every other table once per name. */
+static int project_info(Writer *w, Janet sym, JanetTable *entry);
 static int discover(Bridge *b, Reader *r, Writer *w, int exact) {
     if (r->n > NAME_BYTES) return LIMIT;
     JanetSymbol key = exact ? janet_symbol(r->p, (int32_t)r->n) : NULL;
@@ -786,9 +791,10 @@ static int discover(Bridge *b, Reader *r, Writer *w, int exact) {
             /* Reserve one worst-case row, including its tags, lengths and size estimate. */
             if (!rows || len > NAME_BYTES || CAP - w->len < len + DOC_BYTES + cap + 48) return LIMIT;
             rows--;
-            size_t cost = owners[i] == 'H' ? 1 : 5; /* maximum raw keyword lookups */
+            size_t cost = owners[i] == 'H' ? 1 : owners[i] == 'U' ? 7 : 5; /* maximum raw keyword lookups */
             if ((size_t)entry->capacity > probes / cost) return LIMIT;
             probes -= cost * entry->capacity;
+            size_t tag = w->len;
             text(w, owners[i], name);
             if (owners[i] == 'H') {
                 Janet id = janet_table_rawget(entry, keys.serial);
@@ -797,7 +803,12 @@ static int discover(Bridge *b, Reader *r, Writer *w, int exact) {
             } else {
                 int inputs = i == 0 && name == janet_unwrap_symbol(b->inputs_key);
                 local_info(w, entry, &keys, inputs, cap);
-                if (owners[i] == 'U') number(w, estimate_entry_bytes(entry, &keys, 256), 8);
+                if (owners[i] == 'U') {
+                    number(w, estimate_entry_bytes(entry, &keys, 256), 8);
+                    int project = project_info(w, sym, entry);
+                    if (project == LIMIT) return LIMIT;
+                    if (project) w->buf[tag] = 'P';
+                }
             }
         }
     }
@@ -825,6 +836,9 @@ static JanetArray *parse_forms(const uint8_t *source, uint32_t len) {
     return forms;
 }
 
+#include "mounts.inc"
+#include "modules.inc"
+
 static void prepare(Bridge *b, Reader *r) {
     b->submission = wide(r);
     uint32_t len = word(r);
@@ -839,12 +853,13 @@ static void prepare(Bridge *b, Reader *r) {
         Janet key = janet_wrap_string(string(r));
         janet_struct_put(inputs, key, janet_wrap_string(string(r)));
     }
-    if (r->n) janet_panic("trailing input");
+    if (r->n) prepare_projects(b, r);
     b->input_cell->data[0] = janet_wrap_struct(janet_struct_end(inputs));
 }
 
 static void compile_next(Bridge *b) {
     Janet form = b->forms->data[b->next_form++];
+    if (project_import(b, form)) form = janet_wrap_nil();
     JanetCompileResult cr = janet_compile(form, b->env, janet_cstring("repl"));
     if (cr.status != JANET_COMPILE_OK) janet_panics(cr.error);
     /* Compilation installs top-level definitions, including destructuring.
@@ -867,6 +882,8 @@ static void finish(Bridge *b) {
     release_fiber(b);
     if (b->forms) janet_gcunroot(janet_wrap_array(b->forms));
     b->forms = NULL;
+    if (b->projects) janet_gcunroot(janet_wrap_table(b->projects));
+    b->projects = NULL;
     b->input_cell->data[0] = janet_wrap_nil();
     janet_table_remove(b->env, b->inputs_key);
 }
@@ -912,7 +929,6 @@ static int advance(Bridge *b, int op, Reader *r, Writer *w, Report *out, int loc
     return COMPLETE;
 }
 
-#include "mounts.inc"
 #include "image.inc"
 
 /* Janet's setjmp target lives entirely inside this call. Only b and out
@@ -930,6 +946,7 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
     b->printed = 0;
     if (janet_try(&b->trap)) {
         janet_restore(&b->trap);
+        if (op == MODULE_EXPORTS) return LIMIT;
         if (op >= EVAL) finish(b);
         if (op < EVAL || op == COMPUTE || !janet_checktype(b->trap.payload, JANET_STRING)) return FATAL;
         Writer error = {buf, 0, 0};
@@ -959,6 +976,7 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
         }
         case INSTALL: install(b, &r); break;
         case MOUNTS: install_mounts(b, &r); b->phase = MOUNTED; break;
+        case MODULE_EXPORTS: module_exports(&r, &w); break;
         case SCAN: case EXACT:
             event = discover(b, &r, &w, op == EXACT);
             if (event != OK) w.len = 0;

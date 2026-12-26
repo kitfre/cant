@@ -335,8 +335,8 @@ impl Candidate {
     }
 }
 
-/// Authenticate each packaged runner as for a cold open, without sending any
-/// admission, checkpoint data or user code. Current first, then older pins in order.
+/// Authenticate the packaged current runner as for a cold open, without sending
+/// any admission, checkpoint data or user code.
 pub async fn checkpoint_offers(
     command: RunnerCommand,
     language: Language,
@@ -347,19 +347,16 @@ pub async fn checkpoint_offers(
     let deadline = Instant::now() + OPEN_TIMEOUT;
     timeout_at(deadline, async {
         let mounts = EncodedMounts::new(&[])?;
-        let mut offers = Vec::new();
-        for command in std::iter::successors(Some(command), RunnerCommand::previous_checkpoint) {
-            let candidate =
-                Candidate::probe(command, language, ReplBudgets::default(), &mounts, deadline)
-                    .await
-                    .map_err(|_| format!("Cannot identify {} checkpoint runner", language.name))?;
-            offers.push(candidate.link.offer);
-            candidate.terminate().await;
-        }
-        Ok(offers)
+        let candidate =
+            Candidate::probe(command, language, ReplBudgets::default(), &mounts, deadline)
+                .await
+                .map_err(|_| format!("Cannot identify {} checkpoint runner", language.name))?;
+        let offer = candidate.link.offer;
+        candidate.terminate().await;
+        Ok(vec![offer])
     })
     .await
-    .map_err(|_| format!("Timed out identifying {} checkpoint runners", language.name))?
+    .map_err(|_| format!("Timed out identifying {} checkpoint runner", language.name))?
 }
 
 fn checked_parts(
@@ -396,21 +393,18 @@ pub(crate) async fn verify_upgrade_candidate(
     mounts: EncodedMounts,
     validate: impl FnOnce(bool, Option<ResumeMeta>) -> Result<(), RestoreError>,
 ) -> Result<(), OpenError> {
-    let (index, command) = std::iter::successors(Some(command), RunnerCommand::previous_checkpoint)
-        .enumerate()
-        .find(|(_, cmd)| {
-            matches!(&cmd.executable, RunnerExecutable::Pinned(pin) if pin.digest() == expected.executable)
-        })
-        .ok_or(INVALID)?;
+    if !matches!(&command.executable, RunnerExecutable::Pinned(pin) if pin.digest() == expected.executable)
+    {
+        return Err(INVALID);
+    }
     let (frontier, meta, body) = match saved {
         Some(verified) => {
             let (frontier, meta, body) = checked_parts(verified, expected)?;
             (frontier, Some(meta), body)
         }
-        None if index == 0 => (Frontier::default(), None, Vec::new()),
-        None => return Err(INVALID),
+        None => (Frontier::default(), None, Vec::new()),
     };
-    validate(index == 0, meta)?;
+    validate(true, meta)?;
     let deadline = Instant::now() + OPEN_TIMEOUT;
     timeout_at(deadline, async {
         let Candidate {
@@ -444,22 +438,9 @@ impl RunnerExecutor {
     ) -> Result<Opened<T>, OpenError> {
         let deadline = Instant::now() + OPEN_TIMEOUT;
         timeout_at(deadline, async {
-            let probe =
-                |command| Candidate::probe(command, expected_language, budgets, &mounts, deadline);
-            let mut candidate = probe(command).await?;
-            let mut loaded = candidate.load(store, scope).await?;
-            while matches!(loaded, Load::Lost(Reason::Invalid)) {
-                // Only cold compatibility selection, never a retry of validation,
-                // admission or execution. Even an intervening reset must not turn
-                // a fallback load into a fresh start with an older runner.
-                let previous = candidate.command.previous_checkpoint().ok_or(INVALID)?;
-                candidate.terminate().await;
-                candidate = probe(previous).await?;
-                loaded = candidate.load(store, scope).await?;
-                if !matches!(loaded, Load::Clean(..) | Load::Lost(Reason::Invalid)) {
-                    return Err(INVALID);
-                }
-            }
+            let candidate =
+                Candidate::probe(command, expected_language, budgets, &mounts, deadline).await?;
+            let loaded = candidate.load(store, scope).await?;
             let Candidate {
                 command,
                 mut child,
@@ -489,7 +470,10 @@ impl RunnerExecutor {
                         body,
                     )
                 }
-                Load::Lost(reason) => return Err(OpenError::Lost(reason)),
+                Load::Lost(reason) => {
+                    child.process.terminate().await;
+                    return Err(OpenError::Lost(reason));
+                }
             };
             let max_body_u32 = max_body(budgets);
             let guard = scope.clone();

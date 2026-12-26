@@ -97,6 +97,10 @@ function submission(frame: Execute) {
     Object.values(inputs).every(v => typeof v === "string") &&
     Buffer.byteLength(JSON.stringify(inputs)) <= MAX_INPUTS);
   check(preludes === undefined || (Array.isArray(preludes) && preludes.length === 0));
+  if (frame.modules !== undefined) {
+    check(Array.isArray(frame.modules) && frame.modules.every(m =>
+      typeof m.name === "string" && typeof m.source === "string" && (m.origin === "repo" || m.origin === "workspace")));
+  }
   check(checkpoint === undefined || checkpoint === "inline" || checkpoint === "deferred");
   const op = program.repl;
   check(op !== undefined);
@@ -125,7 +129,7 @@ async function run() {
   check(args.length === 1 && fd !== null && Number(fd[1]) >= 3);
   send({ type: "ready", protocolVersion: 1, runner: {
     id: "psychoscript", programFormat: "javascript", submissionIds: true,
-    additiveBindings: true, mountedPreludes: false,
+    additiveBindings: true, mountedPreludes: false, projectModules: true,
   } });
   const port = admit(Number(fd[1]));
   const workspace = new Workspace(port.bytes);

@@ -5,7 +5,7 @@ use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -401,6 +401,36 @@ impl ScopeGuard {
         self.0.revoked.cancel();
     }
 
+    /// Resolve only inside a guarded transaction. The nonce survives runner
+    /// retirement and is shared across languages, directories and lease versions
+    /// for this admission. Only an explicit request to create may mint one.
+    pub(super) fn directory_id(&self, tx: &Connection, create: bool) -> Result<Option<String>> {
+        let s = self.scope();
+        let admission = serde_json::to_string(&(&s.sid, &s.owner, s.partition.channel(), s.slot()))
+            .map_err(|_| Fault::Invalid)?;
+        let key = format!("admission:{admission}");
+        let nonce = match tx
+            .query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            Some(nonce) => nonce,
+            None if !create => return Ok(None),
+            None => tx.query_row(
+                "INSERT INTO meta(key,value) VALUES (?1,hex(randomblob(16))) RETURNING value",
+                [&key],
+                |r| r.get(0),
+            )?,
+        };
+        if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Fault::Invalid);
+        }
+        let identity = serde_json::to_vec(&("cant/directory/v1", self.language(), s, nonce))
+            .map_err(|_| Fault::Invalid)?;
+        Ok(Some(format!("{:x}", Sha256::digest(identity))))
+    }
+
     pub(super) fn transaction<T>(
         &self,
         db: &mut Connection,
@@ -418,6 +448,30 @@ impl ScopeGuard {
         tx.commit()?;
         Ok(value)
     }
+}
+
+/// Project the admission key onto the same columns as the checkpoint predicate.
+/// Forgetting a grant makes its old directory unreachable even after rejoining;
+/// the user's files stay intact and a rolled-back revocation changes nothing.
+pub(in crate::store) fn revoke_admissions(
+    db: &Connection,
+    predicate: &'static str,
+    args: &[&dyn rusqlite::ToSql],
+) -> std::result::Result<(), String> {
+    crate::store::revoke_all(
+        db,
+        &format!(
+            "meta WHERE key IN (
+                SELECT key FROM (
+                    SELECT key, admission ->> 0 AS sid, admission ->> 1 AS owner,
+                           admission ->> 2 AS home, admission ->> 3 AS slot
+                    FROM (SELECT key, substr(key, length('admission:') + 1) AS admission
+                          FROM meta WHERE key GLOB 'admission:*')
+                ) WHERE {predicate}
+            )"
+        ),
+        args,
+    )
 }
 
 #[derive(Default)]

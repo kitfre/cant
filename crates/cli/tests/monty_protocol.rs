@@ -36,7 +36,7 @@ fn stream(frames: Vec<Value>, success: bool) -> Vec<Value> {
     assert_eq!(output.status.success(), success, "{replies:?}");
     assert_eq!(
         replies.remove(0),
-        json!({"type":"ready","protocolVersion":1,"runner":{"id":"monty-repl","programFormat":"python","submissionIds":true,"additiveBindings":true,"mountedPreludes":true}})
+        json!({"type":"ready","protocolVersion":1,"runner":{"id":"monty-repl","programFormat":"python","submissionIds":true,"additiveBindings":true,"mountedPreludes":true,"projectModules":true}})
     );
     replies
 }
