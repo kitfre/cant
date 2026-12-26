@@ -12,6 +12,7 @@ UMask=0077
 ExecStart=%h/.cargo/bin/cant daemon
 ExecStartPost=/usr/bin/python3 -I -B %h/.local/state/cant/ops/rollback-cant.py --mark-healthy
 Restart=on-failure
+SuccessExitStatus=75
 RestartForceExitStatus=75
 RestartSec=2s
 WatchdogSec=30s
