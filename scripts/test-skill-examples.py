@@ -207,13 +207,13 @@ def exercise(cant, guest, work, check_runtime):
             assert "(+ 1 2)" in request(json.loads(literal))["preview"]
 
         # Check the CLI examples as two guest submissions, never as a shell script.
-        janet_sh, python = fences(readme, "sh", "Keeping data across turns")
+        janet_sh, python = fences(readme, "sh", "1. Keep state between runs")[:2]
         words = shlex.split(python if monty else janet_sh)
         assert len(words) == 10
         for offset, expected in [(0, "1"), (5, "## Install")]:
             assert words[offset:offset + 4] == ["cant", "repl", "--language", guest]
             assert expected in evaluate(words[offset + 4])["preview"]
-        code = "len(inputs['label'])" if monty else '(length (get inputs "label"))'
+        code = 'len(inputs["label"])' if monty else '(length (get inputs "label"))'
         assert f"`{code}`" in readme.read_text()
         assert request(dict(op="eval", code=code, inputs={"label": "hello"}))["preview"] == "5"
 

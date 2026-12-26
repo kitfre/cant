@@ -2727,16 +2727,18 @@ fn cli_restart_and_shutdown_under_supervisor_exit_codes() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
 
-    let spawn_supervised = |sock: &Path, notify_sock: &Path| {
+    let spawn_supervised = |sock: &Path, notify_sock: &Path, tag: &str| {
+        let log = std::fs::File::create(sock.parent().unwrap().join(format!("{tag}.err"))).unwrap();
         cli_command(sock)
             .env("NOTIFY_SOCKET", notify_sock)
             .env("CANT_JANET_RUNNER", env!("CARGO_BIN_EXE_cant-janet-runner"))
             .arg("daemon")
+            .stderr(std::process::Stdio::from(log))
             .spawn()
             .unwrap()
     };
 
-    let mut first = spawn_supervised(&socket, &notify_path);
+    let mut first = spawn_supervised(&socket, &notify_path, "first");
     let first_pid = first.id();
     let pong1 = wait_for_ping(&socket);
     assert_eq!(pong1["pid"], first_pid);
@@ -2749,12 +2751,14 @@ fn cli_restart_and_shutdown_under_supervisor_exit_codes() {
     let supervisor = std::thread::spawn(move || {
         let status = first.wait().unwrap();
         let code = status.code();
+        let first_err = std::fs::read_to_string(sock_sup.parent().unwrap().join("first.err"))
+            .unwrap_or_default();
         assert_eq!(
             code,
             Some(75),
-            "expected exit 75 on restart, got {status:?}"
+            "expected exit 75 on restart, got {status:?}\nfirst stderr:\n{first_err}"
         );
-        let second = spawn_supervised(&sock_sup, &notify_sup);
+        let second = spawn_supervised(&sock_sup, &notify_sup, "second");
         let second_pid = second.id();
         tx.send(second_pid).unwrap();
         second
@@ -2762,7 +2766,16 @@ fn cli_restart_and_shutdown_under_supervisor_exit_codes() {
 
     // CLI `cant restart` must wait for the supervisor's replacement daemon rather
     // than spawning its own child or touching any live systemd unit.
-    cli(&socket, "restart");
+    let out = cli_command(&socket).arg("restart").output().unwrap();
+    if !out.status.success() {
+        let first_err = std::fs::read_to_string(dir.0.join("first.err")).unwrap_or_default();
+        let second_err = std::fs::read_to_string(dir.0.join("second.err")).unwrap_or_default();
+        let spawned = rx.try_recv().ok();
+        panic!(
+            "restart failed: {}\nspawned_second={spawned:?}\nfirst stderr:\n{first_err}\nsecond stderr:\n{second_err}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     let second_pid = rx.recv_timeout(Duration::from_secs(15)).unwrap();
     let mut second = supervisor.join().unwrap();
     let pong2 = wait_for_ping(&socket);
@@ -2803,17 +2816,19 @@ fn cli_force_restart_interrupts_active_drain_under_supervisor() {
     let _notify = UnixDatagram::bind(&notify_path).unwrap();
     let pi = mock_pi(&dir);
 
-    let spawn_supervised = |sock: &Path, notify_sock: &Path, pi_bin: &Path| {
+    let spawn_supervised = |sock: &Path, notify_sock: &Path, pi_bin: &Path, tag: &str| {
+        let log = std::fs::File::create(sock.parent().unwrap().join(format!("{tag}.err"))).unwrap();
         cli_command(sock)
             .env("NOTIFY_SOCKET", notify_sock)
             .env("CANT_PI_BIN", pi_bin)
             .env("CANT_JANET_RUNNER", env!("CARGO_BIN_EXE_cant-janet-runner"))
             .arg("daemon")
+            .stderr(std::process::Stdio::from(log))
             .spawn()
             .unwrap()
     };
 
-    let mut first = spawn_supervised(&socket, &notify_path, &pi);
+    let mut first = spawn_supervised(&socket, &notify_path, &pi, "first");
     let first_pid = first.id();
     assert_eq!(wait_for_ping(&socket)["pid"], first_pid);
 
@@ -2841,12 +2856,14 @@ fn cli_force_restart_interrupts_active_drain_under_supervisor() {
     let pi_sup = pi.clone();
     let supervisor = std::thread::spawn(move || {
         let status = first.wait().unwrap();
+        let first_err = std::fs::read_to_string(sock_sup.parent().unwrap().join("first.err"))
+            .unwrap_or_default();
         assert_eq!(
             status.code(),
             Some(75),
-            "force restart during active drain must exit 75, got {status:?}"
+            "force restart during active drain must exit 75, got {status:?}\nfirst stderr:\n{first_err}"
         );
-        let second = spawn_supervised(&sock_sup, &notify_sup, &pi_sup);
+        let second = spawn_supervised(&sock_sup, &notify_sup, &pi_sup, "second");
         tx.send(second.id()).unwrap();
         second
     });
@@ -2857,11 +2874,15 @@ fn cli_force_restart_interrupts_active_drain_under_supervisor() {
         .args(["restart", "--force"])
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "cant restart --force failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    if !out.status.success() {
+        let first_err = std::fs::read_to_string(dir.0.join("first.err")).unwrap_or_default();
+        let second_err = std::fs::read_to_string(dir.0.join("second.err")).unwrap_or_default();
+        let spawned = rx.try_recv().ok();
+        panic!(
+            "cant restart --force failed: {}\nspawned_second={spawned:?}\nfirst stderr:\n{first_err}\nsecond stderr:\n{second_err}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     let second_pid = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let mut second = supervisor.join().unwrap();
     assert_eq!(wait_for_ping(&socket)["pid"], second_pid);
