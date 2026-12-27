@@ -188,15 +188,25 @@ async fn peek_unix(stream: &UnixStream, buf: &mut [u8]) -> std::io::Result<usize
     use std::os::fd::AsRawFd;
     let fd = stream.as_raw_fd();
     stream
-        .async_io(Interest::READABLE, || {
+        .async_io(Interest::READABLE, || loop {
             // SAFETY: `fd` is owned by `stream` for the duration of the call, and
             // `buf.as_mut_ptr()` is valid for writes up to `buf.len()` bytes.
-            let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_PEEK) };
+            let n = unsafe {
+                libc::recv(
+                    fd,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
             if n < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(n as usize)
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
+            return Ok(n as usize);
         })
         .await
 }
