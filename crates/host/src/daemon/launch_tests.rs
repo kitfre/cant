@@ -1,6 +1,7 @@
 //! Inspect detached commands, never spawn a daemon. Run each environment in
 //! a filtered copy of this test so parallel tests cannot inherit overrides.
 use super::*;
+use crate::config::{CantConfig, GuestId};
 use std::{env, ffi::OsStr, fs, os::unix::ffi::OsStrExt, process::Command};
 
 // The command builder intentionally reads the real process environment. Run

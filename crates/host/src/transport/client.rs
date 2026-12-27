@@ -10,10 +10,18 @@ use http::{header, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use std::path::Path;
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::sync::OnceLock;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::{TcpStream, UnixStream};
 use tokio_tungstenite::tungstenite::{self, protocol::WebSocketConfig, Message};
 use tokio_tungstenite::WebSocketStream;
+
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+
+fn https_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(reqwest::Client::new)
+}
 
 fn ws_config() -> WebSocketConfig {
     let mut cfg = WebSocketConfig::default();
@@ -32,6 +40,33 @@ fn host_header_for_url(url: &url::Url) -> String {
 
 fn url_base_path(url: &url::Url) -> &str {
     url.path().trim_end_matches('/')
+}
+
+fn build_http1_request(
+    method: Method,
+    uri: String,
+    host: String,
+    body: Option<Bytes>,
+    idempotency_key: Option<&str>,
+) -> Result<Request<Full<Bytes>>, String> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, host)
+        .header(header::CONNECTION, "close");
+    let payload = match body {
+        Some(bytes) => {
+            builder = builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, bytes.len());
+            bytes
+        }
+        None => Bytes::new(),
+    };
+    if let Some(key) = idempotency_key {
+        builder = builder.header("Idempotency-Key", key);
+    }
+    builder.body(Full::new(payload)).map_err(|e| e.to_string())
 }
 
 async fn send_http1<I>(io: I, req: Request<Full<Bytes>>) -> Result<(StatusCode, Bytes), String>
@@ -58,21 +93,26 @@ where
     Ok((status, collected.to_bytes()))
 }
 
-/// Low-level HTTP/1.1 `GET /v2/health` against a UDS or HTTP(S) endpoint.
-pub async fn http_health(endpoint: &DaemonEndpoint) -> Result<HealthResponse, String> {
-    let (status, body) = match endpoint {
+async fn send_endpoint_http(
+    endpoint: &DaemonEndpoint,
+    method: Method,
+    sub_path: &str,
+    body: Option<Bytes>,
+    idempotency_key: Option<&str>,
+) -> Result<(StatusCode, Bytes), String> {
+    match endpoint {
         DaemonEndpoint::Unix(path) => {
             let stream = UnixStream::connect(path)
                 .await
                 .map_err(|e| format!("Cannot connect to {}: {e}", path.display()))?;
-            let req = Request::builder()
-                .method(Method::GET)
-                .uri("/v2/health")
-                .header(header::HOST, "localhost")
-                .header(header::CONNECTION, "close")
-                .body(Full::new(Bytes::new()))
-                .map_err(|e| e.to_string())?;
-            send_http1(stream, req).await?
+            let req = build_http1_request(
+                method,
+                sub_path.to_string(),
+                "localhost".to_string(),
+                body,
+                idempotency_key,
+            )?;
+            send_http1(stream, req).await
         }
         DaemonEndpoint::Http(url) if url.scheme() == "http" => {
             let host = url.host_str().ok_or("Missing host in URL")?;
@@ -80,32 +120,43 @@ pub async fn http_health(endpoint: &DaemonEndpoint) -> Result<HealthResponse, St
             let stream = TcpStream::connect((host, port))
                 .await
                 .map_err(|e| format!("Cannot connect to {host}:{port}: {e}"))?;
-            let path = format!("{}/v2/health", url_base_path(url));
-            let req = Request::builder()
-                .method(Method::GET)
-                .uri(path)
-                .header(header::HOST, host_header_for_url(url))
-                .header(header::CONNECTION, "close")
-                .body(Full::new(Bytes::new()))
-                .map_err(|e| e.to_string())?;
-            send_http1(stream, req).await?
+            let uri = format!("{}{sub_path}", url_base_path(url));
+            let req =
+                build_http1_request(method, uri, host_header_for_url(url), body, idempotency_key)?;
+            send_http1(stream, req).await
         }
         DaemonEndpoint::Http(url) => {
-            let target = format!("{}/v2/health", url.as_str().trim_end_matches('/'));
-            let resp = reqwest::Client::new()
-                .get(&target)
+            let target = format!("{}{sub_path}", url.as_str().trim_end_matches('/'));
+            let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
+                .map_err(|e| e.to_string())?;
+            let mut req = https_client().request(req_method, &target);
+            if let Some(bytes) = body {
+                req = req
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(bytes);
+            }
+            if let Some(key) = idempotency_key {
+                req = req.header("Idempotency-Key", key);
+            }
+            let resp = req
                 .send()
                 .await
-                .map_err(|e| format!("HTTPS health request to {target} failed: {e}"))?;
+                .map_err(|e| format!("HTTPS request to {target} failed: {e}"))?;
             let status = StatusCode::from_u16(resp.status().as_u16())
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            let body = resp
+            let bytes = resp
                 .bytes()
                 .await
                 .map_err(|e| format!("Failed reading HTTPS body: {e}"))?;
-            (status, body)
+            Ok((status, bytes))
         }
-    };
+    }
+}
+
+/// Low-level HTTP/1.1 `GET /v2/health` against a UDS or HTTP(S) endpoint.
+pub async fn http_health(endpoint: &DaemonEndpoint) -> Result<HealthResponse, String> {
+    let (status, body) =
+        send_endpoint_http(endpoint, Method::GET, "/v2/health", None, None).await?;
     if status != StatusCode::OK {
         return Err(format!(
             "Health request returned HTTP {}: {}",
@@ -122,69 +173,75 @@ pub async fn http_rpc_raw(
     raw_json: Bytes,
     idempotency_key: Option<&str>,
 ) -> Result<(StatusCode, Bytes), String> {
-    match endpoint {
-        DaemonEndpoint::Unix(path) => {
-            let stream = UnixStream::connect(path)
-                .await
-                .map_err(|e| format!("Cannot connect to {}: {e}", path.display()))?;
-            let mut builder = Request::builder()
-                .method(Method::POST)
-                .uri("/v2/rpc")
-                .header(header::HOST, "localhost")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::CONTENT_LENGTH, raw_json.len())
-                .header(header::CONNECTION, "close");
-            if let Some(key) = idempotency_key {
-                builder = builder.header("Idempotency-Key", key);
+    send_endpoint_http(
+        endpoint,
+        Method::POST,
+        "/v2/rpc",
+        Some(raw_json),
+        idempotency_key,
+    )
+    .await
+}
+
+/// Peek into a `UnixStream` without consuming bytes from the kernel buffer.
+async fn peek_unix(stream: &UnixStream, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    stream
+        .async_io(Interest::READABLE, || {
+            // SAFETY: `fd` is owned by `stream` for the duration of the call, and
+            // `buf.as_mut_ptr()` is valid for writes up to `buf.len()` bytes.
+            let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_PEEK) };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
             }
-            let req = builder
-                .body(Full::new(raw_json))
-                .map_err(|e| e.to_string())?;
-            send_http1(stream, req).await
+        })
+        .await
+}
+
+/// Read an HTTP/1.1 header block (`...\r\n\r\n`) from a borrowed `UnixStream`
+/// using `MSG_PEEK` + exact `read_exact` so it never over-reads into the body
+/// or a subsequent pipelined/WebSocket frame, without 1-byte-per-syscall reads.
+async fn read_http_headers_exact(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
+    let mut head = Vec::with_capacity(256);
+    let mut peek_buf = [0u8; 4096];
+    let mut boundary = Vec::with_capacity(4099);
+    loop {
+        let remaining = (MAX_HTTP_HEADER_BYTES + 1).saturating_sub(head.len());
+        let cap = peek_buf.len().min(remaining);
+        let n = peek_unix(stream, &mut peek_buf[..cap])
+            .await
+            .map_err(|e| format!("Failed reading HTTP response header from cant daemon: {e}"))?;
+        if n == 0 {
+            return Err("Incomplete HTTP response from cant daemon".into());
         }
-        DaemonEndpoint::Http(url) if url.scheme() == "http" => {
-            let host = url.host_str().ok_or("Missing host in URL")?;
-            let port = url.port_or_known_default().unwrap_or(80);
-            let stream = TcpStream::connect((host, port))
-                .await
-                .map_err(|e| format!("Cannot connect to {host}:{port}: {e}"))?;
-            let path = format!("{}/v2/rpc", url_base_path(url));
-            let mut builder = Request::builder()
-                .method(Method::POST)
-                .uri(path)
-                .header(header::HOST, host_header_for_url(url))
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::CONTENT_LENGTH, raw_json.len())
-                .header(header::CONNECTION, "close");
-            if let Some(key) = idempotency_key {
-                builder = builder.header("Idempotency-Key", key);
+        let overlap = head.len().min(3);
+        boundary.clear();
+        boundary.extend_from_slice(&head[head.len() - overlap..]);
+        boundary.extend_from_slice(&peek_buf[..n]);
+        if let Some(pos) = boundary.windows(4).position(|w| w == b"\r\n\r\n") {
+            let take = pos + 4 - overlap;
+            if head.len() + take > MAX_HTTP_HEADER_BYTES {
+                return Err("Oversized HTTP response header from cant daemon".into());
             }
-            let req = builder
-                .body(Full::new(raw_json))
-                .map_err(|e| e.to_string())?;
-            send_http1(stream, req).await
+            let start = head.len();
+            head.resize(start + take, 0);
+            stream.read_exact(&mut head[start..]).await.map_err(|e| {
+                format!("Failed reading HTTP response header from cant daemon: {e}")
+            })?;
+            return Ok(head);
         }
-        DaemonEndpoint::Http(url) => {
-            let target = format!("{}/v2/rpc", url.as_str().trim_end_matches('/'));
-            let mut req = reqwest::Client::new()
-                .post(&target)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(raw_json);
-            if let Some(key) = idempotency_key {
-                req = req.header("Idempotency-Key", key);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("HTTPS RPC request to {target} failed: {e}"))?;
-            let status = StatusCode::from_u16(resp.status().as_u16())
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("Failed reading HTTPS RPC body: {e}"))?;
-            Ok((status, body))
+        if head.len() + n > MAX_HTTP_HEADER_BYTES {
+            return Err("Oversized HTTP response header from cant daemon".into());
         }
+        let start = head.len();
+        head.resize(start + n, 0);
+        stream
+            .read_exact(&mut head[start..])
+            .await
+            .map_err(|e| format!("Failed reading HTTP response header from cant daemon: {e}"))?;
     }
 }
 
@@ -195,8 +252,6 @@ pub async fn http_rpc_keepalive_on_unix_stream(
     stream: &mut UnixStream,
     request: &DaemonRequest,
 ) -> Result<DaemonResponse, String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let body = serde_json::to_vec(request).map_err(|e| e.to_string())?;
     if body.len() > MAX_MESSAGE_BYTES {
         return Err("Request exceeds 16 MiB limit".into());
@@ -218,27 +273,7 @@ pub async fn http_rpc_keepalive_on_unix_stream(
         .await
         .map_err(|e| format!("Failed flushing HTTP request to cant daemon: {e}"))?;
 
-    // Read HTTP/1.1 response header block byte-by-byte (never over-reading into the body
-    // or a subsequent WebSocket frame on this borrowed stream).
-    let mut head = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    loop {
-        let n = stream
-            .read(&mut byte)
-            .await
-            .map_err(|e| format!("Failed reading HTTP response header from cant daemon: {e}"))?;
-        if n == 0 {
-            return Err("Incomplete HTTP response from cant daemon".into());
-        }
-        head.push(byte[0]);
-        if head.len() > 16 * 1024 {
-            return Err("Oversized HTTP response header from cant daemon".into());
-        }
-        if head.ends_with(b"\r\n\r\n") {
-            break;
-        }
-    }
-
+    let head = read_http_headers_exact(stream).await?;
     let head_str = std::str::from_utf8(&head)
         .map_err(|_| "Non-UTF-8 HTTP response header from cant daemon".to_string())?;
     let mut lines = head_str.split("\r\n");
@@ -282,17 +317,13 @@ pub async fn http_rpc_on_unix_stream(
     idempotency_key: Option<&str>,
 ) -> Result<DaemonResponse, String> {
     let raw = Bytes::from(serde_json::to_vec(request).map_err(|e| e.to_string())?);
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri("/v2/rpc")
-        .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CONTENT_LENGTH, raw.len())
-        .header(header::CONNECTION, "close");
-    if let Some(key) = idempotency_key {
-        builder = builder.header("Idempotency-Key", key);
-    }
-    let req = builder.body(Full::new(raw)).map_err(|e| e.to_string())?;
+    let req = build_http1_request(
+        Method::POST,
+        "/v2/rpc".to_string(),
+        "localhost".to_string(),
+        Some(raw),
+        idempotency_key,
+    )?;
     let (status, body) = send_http1(stream, req).await?;
     decode_rpc_response(status, &body)
 }
@@ -522,5 +553,53 @@ pub(crate) mod test_http {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn read_http_headers_exact_handles_split_crlf_without_overreading() {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let writer = tokio::spawn(async move {
+            server
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r")
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            server.write_all(b"\nBODY_TRAILING").await.unwrap();
+        });
+
+        let head = read_http_headers_exact(&mut client).await.unwrap();
+        assert_eq!(head, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n");
+
+        let mut rest = [0u8; 13];
+        client.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"BODY_TRAILING");
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_http_headers_exact_rejects_oversized_and_eof() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        drop(server);
+        assert!(read_http_headers_exact(&mut client)
+            .await
+            .unwrap_err()
+            .contains("Incomplete"));
+
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let writer = tokio::spawn(async move {
+            let huge = vec![b'A'; MAX_HTTP_HEADER_BYTES + 32];
+            let _ = server.write_all(&huge).await;
+        });
+        assert!(read_http_headers_exact(&mut client)
+            .await
+            .unwrap_err()
+            .contains("Oversized"));
+        writer.await.unwrap();
     }
 }
