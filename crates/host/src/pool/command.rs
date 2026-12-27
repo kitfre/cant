@@ -119,6 +119,8 @@ struct PoolDefaults {
 #[derive(Clone)]
 pub struct WorkspacePoolManager {
     lanes: Arc<std::sync::RwLock<BTreeMap<RepoId, Lane>>>,
+    buckets: Arc<std::sync::RwLock<BTreeMap<RepoId, PathBuf>>>,
+    repo_lock: Arc<tokio::sync::Mutex<()>>,
     tx: watch::Sender<Arc<PoolSnapshot>>,
     latest: watch::Receiver<Arc<PoolSnapshot>>,
     root: Arc<root::RootLock>,
@@ -307,6 +309,10 @@ impl WorkspacePoolManager {
             None => watch::channel(initial_snapshot),
         };
         store.pool_sources(sources).await?;
+        let mut bucket_map = BTreeMap::new();
+        for (id, actor) in &actors {
+            bucket_map.insert(id.clone(), actor.bucket().to_path_buf());
+        }
         let mut lanes = BTreeMap::new();
         for (id, actor) in actors {
             let (work, requests) = mpsc::channel(64);
@@ -316,6 +322,8 @@ impl WorkspacePoolManager {
         }
         Ok(Self {
             lanes: Arc::new(std::sync::RwLock::new(lanes)),
+            buckets: Arc::new(std::sync::RwLock::new(bucket_map)),
+            repo_lock: Arc::new(tokio::sync::Mutex::new(())),
             tx,
             latest,
             root,
@@ -735,6 +743,7 @@ impl WorkspacePoolManager {
         overlay: Option<Vec<OverlayEntry>>,
         run_cmd: Option<Vec<String>>,
     ) -> std::result::Result<PoolSnapshot, PoolFailure> {
+        let _repo_guard = self.repo_lock.lock().await;
         let canonical = tokio::task::spawn_blocking(move || std::fs::canonicalize(&repo_path))
             .await
             .map_err(|_| PoolFailure::new(PoolError::Unsafe))?
@@ -782,18 +791,29 @@ impl WorkspacePoolManager {
         let effective_limit = merged.slots.unwrap_or(default_slots);
         let effective_sccache = merged.sccache.unwrap_or(default_sccache);
 
-        let current_total: usize = self
-            .snapshot()
+        let snap_now = self.snapshot();
+        let current_other_total: usize = snap_now
             .repos
             .iter()
             .filter(|r| r.id != id)
-            .map(|r| r.limit as usize)
+            .map(|r| (r.limit as usize).max(r.slots.len()))
             .sum();
-        if current_total + effective_limit as usize > crate::config::MAX_POOL_SLOTS {
+        let existing_lane = self.lanes.read().unwrap().get(&id).map(|l| l.work.clone());
+        let this_repo_capacity = if existing_lane.is_some() {
+            let existing_slots = snap_now
+                .repos
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| r.slots.len())
+                .unwrap_or(0);
+            (effective_limit as usize).max(existing_slots)
+        } else {
+            effective_limit as usize
+        };
+        if current_other_total + this_repo_capacity > crate::config::MAX_POOL_SLOTS {
             return Err(PoolFailure::new(PoolError::InvalidConfig));
         }
 
-        let existing_lane = self.lanes.read().unwrap().get(&id).map(|l| l.work.clone());
         if let Some(work) = existing_lane {
             match self
                 .request_detailed(
@@ -820,6 +840,19 @@ impl WorkspacePoolManager {
                 .collect();
             let hash = blake3::hash(id.0.as_bytes()).to_hex();
             let bucket = self.root.path.join(format!("{slug}-{}", &hash[..8]));
+            if self.buckets.read().unwrap().values().any(|b| b == &bucket) {
+                return Err(PoolFailure::new(PoolError::Unsafe));
+            }
+            let existing_slots = self.store.pool_load_repo(id.0.clone()).await?;
+            let extra_above_limit = existing_slots
+                .iter()
+                .filter(|s| s.index > effective_limit)
+                .count();
+            if current_other_total + effective_limit as usize + extra_above_limit
+                > crate::config::MAX_POOL_SLOTS
+            {
+                return Err(PoolFailure::new(PoolError::InvalidConfig));
+            }
             let repo = Repository {
                 id: id.clone(),
                 source: canonical.clone(),
@@ -827,7 +860,7 @@ impl WorkspacePoolManager {
                 limit: effective_limit,
                 config: merged.clone(),
                 sccache: effective_sccache,
-                bucket,
+                bucket: bucket.clone(),
                 active_external: self.active_external.clone(),
             };
             let actor = actor::Actor::recover(
@@ -835,7 +868,7 @@ impl WorkspacePoolManager {
                 self.store.clone(),
                 self.backend.clone(),
                 self.root.clone(),
-                Vec::new(),
+                existing_slots,
             )
             .await?;
             let summary = actor.summary();
@@ -859,6 +892,7 @@ impl WorkspacePoolManager {
             let (work, requests) = mpsc::channel(64);
             let (renew, renewals) = mpsc::channel(64);
             let handle = tokio::spawn(actor.run(requests, renewals, self.tx.clone()));
+            self.buckets.write().unwrap().insert(id.clone(), bucket);
             self.lanes.write().unwrap().insert(
                 id,
                 Lane {
@@ -877,10 +911,27 @@ impl WorkspacePoolManager {
             let p = cfg_path.clone();
             let r = canonical.clone();
             let c = merged;
-            let _ = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 crate::config::CantConfig::persist_pool_repo_change(&p, &r, Some(&c))
             })
-            .await;
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        repo = %canonical.display(),
+                        error = %err,
+                        "failed to persist live pool repo upsert to config.json"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        repo = %canonical.display(),
+                        error = %err,
+                        "config persistence task failed on pool repo upsert"
+                    );
+                }
+            }
         }
         Ok((*self.snapshot()).clone())
     }
@@ -890,6 +941,7 @@ impl WorkspacePoolManager {
         repo_path: PathBuf,
         prune_disk: bool,
     ) -> std::result::Result<PoolSnapshot, PoolFailure> {
+        let _repo_guard = self.repo_lock.lock().await;
         let canonical = std::fs::canonicalize(&repo_path).unwrap_or_else(|_| repo_path.clone());
         let snap = self.snapshot();
         if let Some(found) = snap
@@ -914,6 +966,7 @@ impl WorkspacePoolManager {
                 _ => return Err(PoolFailure::new(PoolError::RecoveryRequired)),
             }
             let removed_lane = self.lanes.write().unwrap().remove(&repo_id);
+            self.buckets.write().unwrap().remove(&repo_id);
             if let Some(lane) = removed_lane {
                 let _ = lane.actor.await;
             }
@@ -928,11 +981,28 @@ impl WorkspacePoolManager {
             self.repo_configs.write().unwrap().remove(&repo_key_path);
             if let Some(ref cfg_path) = self.config_path {
                 let p = cfg_path.clone();
-                let r = repo_key_path;
-                let _ = tokio::task::spawn_blocking(move || {
+                let r = repo_key_path.clone();
+                match tokio::task::spawn_blocking(move || {
                     crate::config::CantConfig::persist_pool_repo_change(&p, &r, None)
                 })
-                .await;
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            repo = %repo_key_path.display(),
+                            error = %err,
+                            "failed to persist live pool repo removal to config.json"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            repo = %repo_key_path.display(),
+                            error = %err,
+                            "config persistence task failed on pool repo removal"
+                        );
+                    }
+                }
             }
             return Ok((*self.snapshot()).clone());
         }
@@ -953,13 +1023,31 @@ impl WorkspacePoolManager {
                 let p = cfg_path.clone();
                 let r = repo_path.clone();
                 let c = canonical.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = crate::config::CantConfig::persist_pool_repo_change(&p, &r, None);
+                match tokio::task::spawn_blocking(move || {
+                    crate::config::CantConfig::persist_pool_repo_change(&p, &r, None)?;
                     if c != r {
-                        let _ = crate::config::CantConfig::persist_pool_repo_change(&p, &c, None);
+                        crate::config::CantConfig::persist_pool_repo_change(&p, &c, None)?;
                     }
+                    Ok::<_, String>(())
                 })
-                .await;
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            repo = %repo_path.display(),
+                            error = %err,
+                            "failed to persist unavailable repo removal to config.json"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            repo = %repo_path.display(),
+                            error = %err,
+                            "config persistence task failed on unavailable repo removal"
+                        );
+                    }
+                }
             }
             return Ok((*self.snapshot()).clone());
         }

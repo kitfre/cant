@@ -1294,12 +1294,35 @@ pub(super) async fn diff(repo: &Repository, s: &SlotRecord, max_bytes: usize) ->
         .as_ref()
         .map(|r| r.0.clone())
         .unwrap_or_else(|| base_ref.clone());
-    let stat = run(&s.path, Vcs::Git, &["diff", "--no-color", "--stat", &from])
-        .await?
-        .success()?;
-    let raw_diff = run(&s.path, Vcs::Git, &["diff", "--no-color", &from])
-        .await?
-        .success()?;
+    let stat = run(
+        &s.path,
+        Vcs::Git,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--stat",
+            &from,
+            "--",
+        ],
+    )
+    .await?
+    .success()?;
+    let raw_diff = run(
+        &s.path,
+        Vcs::Git,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            &from,
+            "--",
+        ],
+    )
+    .await?
+    .success()?;
     let (diff, truncated) = truncate_utf8_bytes(raw_diff, max_bytes);
     Ok(SlotDiff {
         slot_id: s.id.clone(),

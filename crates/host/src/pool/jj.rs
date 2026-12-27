@@ -1414,11 +1414,13 @@ pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observe
 }
 
 pub(super) async fn diff(repo: &Repository, s: &SlotRecord, max_bytes: usize) -> Result<SlotDiff> {
-    let base_ref = s
+    let configured_base = s
         .anchor
         .as_ref()
         .map(|a| a.base_ref.clone())
-        .or_else(|| repo.config.base_ref.clone())
+        .or_else(|| repo.config.base_ref.clone());
+    let base_ref = configured_base
+        .clone()
         .unwrap_or_else(|| "trunk".to_owned());
     let base_rev = s
         .anchor
@@ -1437,10 +1439,13 @@ pub(super) async fn diff(repo: &Repository, s: &SlotRecord, max_bytes: usize) ->
             truncated: false,
         });
     }
-    let from = base_rev
-        .as_ref()
-        .map(id)
-        .unwrap_or_else(|| format!("exact:{base_ref}"));
+    let from = if let Some(ref rev) = base_rev {
+        id(rev)
+    } else if let Some(ref br) = configured_base {
+        format!("exactly(bookmarks(exact:\"{br}\"),1)")
+    } else {
+        "trunk()".to_owned()
+    };
     let stat = run(
         &s.path,
         Vcs::Jj,

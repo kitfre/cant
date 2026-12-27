@@ -1664,7 +1664,7 @@ impl SessionManager {
             match original.repo(&snapshot, &requested_path) {
                 Ok(found) => found.clone(),
                 Err(cant_protocol::pool::PoolError::NotFound)
-                    if original.mounted(&requested_path) && requested_path.is_dir() =>
+                    if original.can_manage_repo(&requested_path) && requested_path.is_dir() =>
                 {
                     let updated = manager
                         .upsert_repo_detailed(requested_path.clone(), None, None, None, None, None)
@@ -3099,7 +3099,11 @@ impl SessionManager {
                 }
                 SessionStatus::Idle
                     if matches!(entry.runtime.turn, TurnState::Idle)
-                        && entry.pending_permissions.is_empty() =>
+                        && entry.pending_permissions.is_empty()
+                        && entry.runtime.rotating_handoff.is_none()
+                        && entry.runtime.live.as_ref().is_none_or(|live| {
+                            live.queued.is_empty() && live.overflow.is_empty()
+                        }) =>
                 {
                     entry.summary.status = SessionStatus::Hibernated;
                     entry.runtime.generation = entry.runtime.generation.saturating_add(1);

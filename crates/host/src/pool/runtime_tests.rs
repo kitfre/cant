@@ -2640,7 +2640,7 @@ async fn auto_enroll_and_land_auto_hibernates_idle_bound_session_with_steward_ru
         .unwrap();
     wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
 
-    // Room Steward cannot set runCmd via workspaces/upsert-repo (Admin-only security boundary).
+    // Room Steward cannot set runCmd or overlay via workspaces/upsert-repo (Admin-only boundaries).
     ctx.session_id = steward.id.clone();
     ctx.cwd = r.clone();
     let denied = ctx
@@ -2653,6 +2653,48 @@ async fn auto_enroll_and_land_auto_hibernates_idle_bound_session_with_steward_ru
         )
         .await;
     assert!(denied.is_err(), "Steward must not be allowed to set runCmd");
+    let denied_overlay = ctx
+        .catalog
+        .get_by_api_path(&["workspaces".into(), "upsertRepo".into()])
+        .unwrap()
+        .call(
+            &ctx,
+            json!({
+                "repo": r,
+                "overlay": [{ "path": ".env", "mode": "copy" }]
+            }),
+        )
+        .await;
+    assert!(
+        denied_overlay.is_err(),
+        "Steward must not be allowed to set overlay"
+    );
+
+    // Non-Steward room member cannot auto-enroll an unconfigured repo via workspaces/acquire.
+    let regular_peer = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            role: cant_protocol::daemon::AgentRole::Peer,
+            handle: Some("regular".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &regular_peer.id, SessionStatus::Idle).await;
+    let mut peer_ctx = ctx.clone();
+    peer_ctx.session_id = regular_peer.id.clone();
+    let peer_enroll = peer_ctx
+        .catalog
+        .get_by_api_path(&["workspaces".into(), "acquire".into()])
+        .unwrap()
+        .call(&peer_ctx, json!({ "repo": r, "task": "unauthorized" }))
+        .await;
+    assert!(
+        peer_enroll.is_err(),
+        "non-Steward Peer must not auto-enroll an unconfigured repo"
+    );
 
     // Spawning a pooled peer on an unconfigured mounted repo auto-enrolls the repo live!
     let peer = sessions
@@ -2693,6 +2735,25 @@ async fn auto_enroll_and_land_auto_hibernates_idle_bound_session_with_steward_ru
     assert!(diff["stat"].as_str().unwrap().contains("auto.txt"));
     assert!(diff["diff"].as_str().unwrap().contains("auto landed"));
 
+    // EditSlot rejects Leased bound session slots with Busy without dropping the lease.
+    let edit_bound = ctx
+        .catalog
+        .get_by_api_path(&["workspaces".into(), "editSlot".into()])
+        .unwrap()
+        .call(
+            &ctx,
+            json!({
+                "slotId": slot_id,
+                "expectedVersion": slot_ver,
+                "task": "should-not-edit-bound"
+            }),
+        )
+        .await;
+    assert!(
+        edit_bound.is_err(),
+        "EditSlot must reject Leased bound session"
+    );
+
     // Steward calls workspaces/land directly on the Leased idle bound slot:
     // Cant auto-hibernates the idle peer -> settles to ReadyToLand -> lands onto main!
     let landed = call(
@@ -2707,6 +2768,34 @@ async fn auto_enroll_and_land_auto_hibernates_idle_bound_session_with_steward_ru
     .await;
     assert_eq!(landed["state"]["kind"], "idle");
     assert_eq!(get(&r, "auto.txt"), "auto landed\n");
+
+    // Non-Admin Steward cannot remove a repo that is also mounted in another active room.
+    let _other_room = mgr
+        .comms()
+        .open_channel(
+            "cli-demo",
+            &r,
+            crate::comms::OpenChannelOpts {
+                name: Some("other-shared-room".into()),
+                workspaces: vec![cant_protocol::daemon::ChannelWorkspace {
+                    path: r.to_string_lossy().into_owned(),
+                    label: None,
+                    added_by: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let remove_shared = ctx
+        .catalog
+        .get_by_api_path(&["workspaces".into(), "removeRepo".into()])
+        .unwrap()
+        .call(&ctx, json!({ "repo": r, "confirm": true }))
+        .await;
+    assert!(
+        remove_shared.is_err(),
+        "non-Admin Steward must not remove a repo mounted in another active room"
+    );
 
     // Peer was gracefully Hibernated (NOT permanently Stopped).
     let peer_now = sessions

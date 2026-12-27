@@ -422,6 +422,37 @@ impl StateStore {
         })
         .await
     }
+
+    pub(crate) async fn pool_load_repo(
+        &self,
+        repo_id: String,
+    ) -> Result<Vec<SlotRecord>, PoolError> {
+        self.pool(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT slot_id, repo_key, slot_no, version, record_json
+                     FROM local.pool_slots WHERE repo_key = ?1 ORDER BY slot_no",
+                )
+                .map_err(unavailable)?;
+            let mut rows = stmt.query([&repo_id]).map_err(unavailable)?;
+            let mut slots = Vec::new();
+            while let Some(row) = rows.next().map_err(unavailable)? {
+                let json: String = row.get(4).map_err(unavailable)?;
+                let slot: SlotRecord =
+                    serde_json::from_str(&json).map_err(|_| PoolError::RecoveryRequired)?;
+                if slot.id.0 != row.get::<_, String>(0).map_err(unavailable)?
+                    || slot.repo.0 != row.get::<_, String>(1).map_err(unavailable)?
+                    || slot.index != row.get::<_, u32>(2).map_err(unavailable)?
+                    || slot.version.0 != row.get::<_, u64>(3).map_err(unavailable)?
+                {
+                    return Err(PoolError::RecoveryRequired);
+                }
+                slots.push(slot);
+            }
+            Ok(slots)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

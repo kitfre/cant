@@ -92,7 +92,7 @@ impl Caller {
             }
         }
     }
-    fn can_manage_repo(&self, repo: &Path) -> bool {
+    pub(crate) fn can_manage_repo(&self, repo: &Path) -> bool {
         match self {
             Self::Admin => true,
             Self::Member { steward: true, .. } => self.mounted(repo),
@@ -185,7 +185,7 @@ pub(crate) async fn dispatch(
             if !caller.can_manage_repo(&repo) {
                 return Err(PoolFailure::new(PoolError::Unsafe));
             }
-            if run_cmd.is_some() && !matches!(caller, Caller::Admin) {
+            if (run_cmd.is_some() || overlay.is_some()) && !matches!(caller, Caller::Admin) {
                 return Err(PoolFailure::new(PoolError::Unsafe));
             }
             let manager = runtime.ensure_manager().await?;
@@ -199,6 +199,23 @@ pub(crate) async fn dispatch(
         PoolRequest::RemoveRepo { repo, prune_disk } => {
             if !caller.can_manage_repo(&repo) {
                 return Err(PoolFailure::new(PoolError::Unsafe));
+            }
+            if let Caller::Member { room, .. } = &caller {
+                let target_canon = std::fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
+                let used_by_other_room = comms.list_channels(None, true).into_iter().any(|ch| {
+                    ch.id != *room
+                        && !ch.closed
+                        && ch.archived_at.is_none()
+                        && ch.workspaces.iter().any(|w| {
+                            let wp = Path::new(&w.path);
+                            wp == repo
+                                || wp == target_canon
+                                || std::fs::canonicalize(wp).is_ok_and(|wc| wc == target_canon)
+                        })
+                });
+                if used_by_other_room {
+                    return Err(PoolFailure::new(PoolError::Busy));
+                }
             }
             let manager = runtime.manager()?;
             let snapshot = manager.remove_repo_detailed(repo, prune_disk).await?;
@@ -218,7 +235,7 @@ pub(crate) async fn dispatch(
             let snapshot = manager.snapshot();
             let source = match caller.repo(&snapshot, &repo) {
                 Ok(found) => found.clone(),
-                Err(PoolError::NotFound) if caller.mounted(&repo) && repo.is_dir() => {
+                Err(PoolError::NotFound) if caller.can_manage_repo(&repo) && repo.is_dir() => {
                     let updated = manager
                         .upsert_repo_detailed(repo.clone(), None, None, None, None, None)
                         .await?;

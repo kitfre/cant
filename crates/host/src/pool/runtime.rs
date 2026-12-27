@@ -333,7 +333,7 @@ impl PoolRuntime {
     /// Lazily start `WorkspacePoolManager` when `pool.repos` started empty on boot,
     /// so live `UpsertRepo` / auto-enroll works without restarting the daemon.
     pub(crate) async fn ensure_manager(&self) -> Result<Admission> {
-        {
+        let req_token = {
             let state = self.state.lock().unwrap();
             if state.stopped {
                 return Err(PoolError::Busy);
@@ -347,7 +347,10 @@ impl PoolRuntime {
             if let Some(err) = state.error {
                 return Err(err);
             }
-        }
+            // Hold a request token across boot_lock + start_with_watch so
+            // PoolRuntime::shutdown() waits for lazy startup to settle.
+            self.requests.token()
+        };
         let _guard = self.boot_lock.lock().await;
         let (cfg, backend, store) = {
             let state = self.state.lock().unwrap();
@@ -357,7 +360,7 @@ impl PoolRuntime {
             if let Some(manager) = state.manager.clone() {
                 return Ok(Admission {
                     manager,
-                    _request: self.requests.token(),
+                    _request: req_token,
                 });
             }
             if let Some(err) = state.error {
@@ -388,16 +391,24 @@ impl PoolRuntime {
             Some(self.snapshot_tx.clone()),
         )
         .await?;
-        let mut state = self.state.lock().unwrap();
-        if state.stopped {
+        let installed = {
+            let mut state = self.state.lock().unwrap();
+            if state.stopped {
+                false
+            } else {
+                state.root = Some(root_clone);
+                state.mode = mode;
+                state.manager = Some(manager.clone());
+                true
+            }
+        };
+        if !installed {
+            let _ = manager.shutdown().await;
             return Err(PoolError::Busy);
         }
-        state.root = Some(root_clone);
-        state.mode = mode;
-        state.manager = Some(manager.clone());
         Ok(Admission {
             manager,
-            _request: self.requests.token(),
+            _request: req_token,
         })
     }
 

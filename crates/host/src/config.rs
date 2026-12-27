@@ -682,14 +682,35 @@ impl PoolConfig {
 
     /// Partition `self.repos` into valid runnable repos and per-repo unavailable entries.
     pub fn partition_repos(&self) -> Result<(PoolConfig, Vec<UnavailableRepo>), PoolError> {
-        self.validate_global()
-            .map_err(|_| PoolError::InvalidConfig)?;
+        const LIMIT: std::ops::RangeInclusive<u32> = 1..=64;
+        if !LIMIT.contains(&self.slots) {
+            return Err(PoolError::InvalidConfig);
+        }
+        if serde_json::to_vec(self)
+            .map_err(|_| PoolError::InvalidConfig)?
+            .len()
+            > 128 * 1024
+        {
+            return Err(PoolError::InvalidConfig);
+        }
         let mut valid = BTreeMap::new();
         let mut unavailable = Vec::new();
+        let mut total_slots: u64 = 0;
         for (repo, cfg) in &self.repos {
             match Self::validate_repo_config(repo, cfg, self.slots) {
                 Ok(()) => {
-                    valid.insert(repo.clone(), cfg.clone());
+                    let count = cfg.slots.unwrap_or(self.slots) as u64;
+                    if total_slots + count > MAX_POOL_SLOTS as u64 {
+                        unavailable.push(UnavailableRepo {
+                            repo: repo.clone(),
+                            reason: format!(
+                                "exceeds global pool limit of {MAX_POOL_SLOTS} total slots"
+                            ),
+                        });
+                    } else {
+                        total_slots += count;
+                        valid.insert(repo.clone(), cfg.clone());
+                    }
                 }
                 Err(reason) => {
                     unavailable.push(UnavailableRepo {
@@ -1253,7 +1274,7 @@ impl CantConfig {
             config: self.pool.clone(),
             unavailable_repos: Vec::new(),
             resilient: false,
-            config_path: self.loaded_from.clone().or_else(Self::config_path),
+            config_path: self.loaded_from.clone(),
         })
     }
 
@@ -1292,7 +1313,7 @@ impl CantConfig {
             config,
             unavailable_repos,
             resilient: true,
-            config_path: self.loaded_from.clone().or_else(Self::config_path),
+            config_path: self.loaded_from.clone(),
         })
     }
 

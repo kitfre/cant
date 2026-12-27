@@ -638,6 +638,10 @@ impl Actor {
         })
     }
 
+    pub(super) fn bucket(&self) -> &Path {
+        &self.repo.bucket
+    }
+
     pub(super) fn summary(&self) -> RepoSummary {
         let r = &self.repo;
         RepoSummary {
@@ -1040,6 +1044,10 @@ impl Actor {
                         continue;
                     }
                     if prune_disk {
+                        if let Err(e) = root.verify() {
+                            let _ = reply.send(Err(PoolFailure::from(e)));
+                            continue;
+                        }
                         let mut err = None;
                         for slot in &self.slots {
                             if let Err(e) = backend.remove_slot(&repo, slot).await {
@@ -1101,6 +1109,12 @@ impl Actor {
                             }
                             match &slot.state {
                                 SlotState::Idle => return Err(PoolError::Changed),
+                                SlotState::Leased { .. }
+                                    if slot.anchor.as_ref().is_some_and(|a| a.bound_session)
+                                        || base_ref.is_some() =>
+                                {
+                                    return Err(PoolError::Busy);
+                                }
                                 SlotState::Dirty { .. } if base_ref.is_some() => {
                                     return Err(PoolError::Changed);
                                 }
@@ -1126,15 +1140,14 @@ impl Actor {
                             }
                         }
                         if let Some((new_ref, _new_rev)) = new_base {
+                            if !matches!(slot.state, SlotState::ReadyToLand { .. }) {
+                                return Err(PoolError::Changed);
+                            }
                             if let Some(anchor) = slot.anchor.as_mut() {
                                 anchor.base_ref = new_ref.clone();
                             }
-                            match &mut slot.state {
-                                SlotState::Leased { base_ref, .. }
-                                | SlotState::ReadyToLand { base_ref, .. } => {
-                                    *base_ref = new_ref;
-                                }
-                                _ => return Err(PoolError::Changed),
+                            if let SlotState::ReadyToLand { base_ref, .. } = &mut slot.state {
+                                *base_ref = new_ref;
                             }
                             if slot.anchor.is_some() {
                                 let obs = backend.inspect(&repo, &slot).await?;
@@ -1168,6 +1181,9 @@ impl Actor {
                         }
                         if slot.quarantined() || slot.pending.is_some() {
                             return Err(PoolError::RecoveryRequired);
+                        }
+                        if repo.config.external_git.is_some() && slot.anchor.is_some() {
+                            return Err(PoolError::Unsupported);
                         }
                         root.verify()?;
                         backend.remove_slot(&repo, &slot).await?;

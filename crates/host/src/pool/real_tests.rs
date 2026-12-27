@@ -4642,6 +4642,25 @@ async fn resilient_boot_skips_missing_repo_and_prunes_idle_orphans_while_preserv
     // Healthy repo acquires cleanly.
     let g = grant(&pool).await.unwrap();
     let _ = release(&pool, &g).await.unwrap();
+
+    // Live re-enroll of the unlanded orphan repo recovers its preserved ReadyToLand slot from local.db!
+    let reenrolled = pool
+        .upsert_repo_detailed(dirty_orphan_canon.clone(), Some(2), None, None, None, None)
+        .await
+        .unwrap();
+    let recovered = reenrolled
+        .repos
+        .iter()
+        .find(|x| x.repo == dirty_orphan_canon)
+        .expect("re-enrolled repo present");
+    assert!(
+        recovered
+            .slots
+            .iter()
+            .any(|s| matches!(s.state, SlotState::ReadyToLand { .. })),
+        "preserved ReadyToLand slot must be recovered on live re-enroll: {:?}",
+        recovered.slots
+    );
     pool.shutdown().await.unwrap();
 }
 
@@ -4739,7 +4758,20 @@ async fn live_repo_crud_slot_edit_diff_remove_and_sequential_parallel_land() {
         );
         assert!(!diff_full.truncated);
 
-        // 4. EditSlot updates task label at reviewed version and rejects stale version.
+        // 4. EditSlot updates task label at reviewed version, rejects stale version, and rejects
+        // base_ref changes while Leased without dropping the lease.
+        assert_eq!(
+            pool.edit_slot_detailed(
+                g1.slot_id.clone(),
+                v1_before,
+                None,
+                Some("other-ref".into()),
+            )
+            .await
+            .unwrap_err()
+            .code,
+            PoolError::Busy
+        );
         let edited = pool
             .edit_slot_detailed(
                 g1.slot_id.clone(),
@@ -4764,6 +4796,19 @@ async fn live_repo_crud_slot_edit_diff_remove_and_sequential_parallel_land() {
             .release_admin(g1.slot_id.clone(), WriterStatus::Quiescent)
             .await
             .unwrap();
+        let s1 = pool
+            .edit_slot_detailed(
+                g1.slot_id.clone(),
+                s1.version,
+                Some("ready task".into()),
+                Some("trunk".into()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            &s1.state,
+            SlotState::ReadyToLand { task, .. } if task == "ready task"
+        ));
         let s2 = pool
             .release_admin(g2.slot_id.clone(), WriterStatus::Quiescent)
             .await
