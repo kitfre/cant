@@ -382,50 +382,6 @@ fn max_body(budgets: ReplBudgets) -> Option<u32> {
     u32::try_from(budgets.max_snapshot_bytes.clamp(1, MAX_BODY_HARD)).ok()
 }
 
-/// Validate one side in a disposable cold worker. Never open a workspace,
-/// select a fallback on failure, or send a program on the execution channel.
-pub(crate) async fn verify_upgrade_candidate(
-    command: RunnerCommand,
-    language: Language,
-    budgets: ReplBudgets,
-    expected: Offer,
-    saved: Option<Verified>,
-    mounts: EncodedMounts,
-    validate: impl FnOnce(bool, Option<ResumeMeta>) -> Result<(), RestoreError>,
-) -> Result<(), OpenError> {
-    if !matches!(&command.executable, RunnerExecutable::Pinned(pin) if pin.digest() == expected.executable)
-    {
-        return Err(INVALID);
-    }
-    let (frontier, meta, body) = match saved {
-        Some(verified) => {
-            let (frontier, meta, body) = checked_parts(verified, expected)?;
-            (frontier, Some(meta), body)
-        }
-        None => (Frontier::default(), None, Vec::new()),
-    };
-    validate(true, meta)?;
-    let deadline = Instant::now() + OPEN_TIMEOUT;
-    timeout_at(deadline, async {
-        let Candidate {
-            mut child, link, ..
-        } = Candidate::probe(command, language, budgets, &mounts, deadline).await?;
-        if link.offer != expected {
-            return Err(INVALID);
-        }
-        let admission = tokio::task::spawn_blocking(move || {
-            link.admit(frontier, &body, mounts, max_body(budgets), deadline)
-                .map(|_| ())
-                .map_err(|_| INVALID)
-        })
-        .await;
-        child.process.terminate().await;
-        admission.map_err(|_| INVALID)?
-    })
-    .await
-    .unwrap_or(Err(INVALID))
-}
-
 impl RunnerExecutor {
     pub(crate) async fn open_checkpoint<T>(
         command: RunnerCommand,

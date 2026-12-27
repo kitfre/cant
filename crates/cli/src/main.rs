@@ -538,7 +538,10 @@ async fn run_top(cli: Cli) -> Result<std::process::ExitCode, String> {
         let env_listen = std::env::var("CANT_HTTP_LISTEN")
             .ok()
             .filter(|s| !s.trim().is_empty());
-        if args.listen.is_none() && env_listen.is_none() && cfg.http_parse_error {
+        if args.listen.is_none()
+            && env_listen.is_none()
+            && cfg.has_parse_error(cant_host::config::ConfigSection::Http)
+        {
             return Err(
                 "Invalid `http` configuration in config.json (http.listen must be a loopback host:port like 127.0.0.1:7420)"
                     .into(),
@@ -2045,7 +2048,8 @@ mod tests {
             .validate(&cfg, None, None)
             .unwrap();
         cfg.persistence.enabled = true;
-        cfg.persistence_parse_error = true;
+        cfg.parse_errors
+            .insert(cant_host::config::ConfigSection::Persistence);
         assert!(validate(&cfg).is_err());
     }
 

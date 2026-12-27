@@ -555,14 +555,6 @@ impl Registry {
     // Store actor only, after commit and BEFORE ack/next command. Never take workspace locks
     // or notify while holding the registry mutex. Also fences a queued Empty -> first insert.
     fn revoke(&self, matches: impl Fn(&Scope) -> bool) {
-        self.revoke_matching(|entry| matches(&entry.scope));
-    }
-    pub(super) fn revoke_janet(&self, scope: &Scope) {
-        self.revoke_matching(|entry| {
-            entry.language == super::JANET_LANGUAGE && entry.scope == *scope
-        });
-    }
-    fn revoke_matching(&self, matches: impl Fn(&Epoch) -> bool) {
         let live: Vec<_> = self
             .scopes
             .lock()
@@ -571,7 +563,7 @@ impl Registry {
             .filter_map(Weak::upgrade)
             .collect();
         for entry in live {
-            if matches(&entry) {
+            if matches(&entry.scope) {
                 entry.revoked.cancel();
             }
         }
@@ -620,7 +612,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cant_protocol::runner::janet::Offer;
+    use cant_protocol::runner::checkpoint::Offer;
 
     #[test]
     fn producer_stamp_is_canonical_unique_and_bounded() {

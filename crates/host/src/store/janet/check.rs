@@ -22,9 +22,8 @@ impl StateStore {
         for guest in GuestId::ALL {
             let needed: bool = db
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM repl_checkpoints WHERE phase='clean'
-                 AND (language=?1 OR (?1='janet' AND language IN (?2,?3))))",
-                    params![guest.as_str(), BEFORE, AFTER],
+                    "SELECT EXISTS(SELECT 1 FROM repl_checkpoints WHERE phase='clean' AND language=?1)",
+                    params![guest.as_str()],
                     |r| r.get(0),
                 )
                 .map_err(|_| "Cannot read checkpoint inventory")?;
@@ -77,7 +76,7 @@ fn verify_rows(
     candidates: &[(GuestId, Vec<Offer>)],
 ) -> Result<serde_json::Value> {
     let tx = db.transaction()?;
-    let mut stmt = tx.prepare(&format!(
+    let mut stmt = tx.prepare(
         "SELECT CASE WHEN octet_length(language)<=64 THEN language END,
                 CASE WHEN octet_length(sid)<=65536 THEN sid END,
                 CASE WHEN octet_length(cwd)<=65536 THEN cwd END,
@@ -85,23 +84,13 @@ fn verify_rows(
                 octet_length(owner)>512 OR octet_length(home)>512 OR octet_length(slot)>512,
                 phase='clean' OR (blob_id IS NULL AND raw_bytes=0 AND compressed_bytes=0
                     AND octet_length(header)=0 AND octet_length(reservations)=0),
-                (phase='evicted') = (evicted_reason IS NOT NULL), {SWITCH_PROTECTED}
+                (phase='evicted') = (evicted_reason IS NOT NULL)
          FROM repl_checkpoints rc NOT INDEXED",
-    ))?;
+    )?;
     let mut rows = stmt.query([])?;
     let checkpoints = dir.join("checkpoints");
     let seal = Seal::try_open_existing(dir);
     let (mut verified, mut in_flight, mut unavailable, mut evicted) = (0u64, 0u64, 0u64, 0u64);
-    // Only retain worker positions, never images, across rows. A later release
-    // may prepend new workers but must preserve the ordering of both sides.
-    #[derive(Default)]
-    struct Workers {
-        active: Option<usize>,
-        before: Option<usize>,
-        after: Option<usize>,
-        fenced: bool,
-    }
-    let mut pairs = std::collections::HashMap::<String, Workers>::new();
     while let Some(row) = rows.next()? {
         let seal = seal.as_ref().ok_or(Fault::Private)?;
         if row.get::<_, Option<bool>>(7)?.unwrap_or(false)
@@ -111,9 +100,7 @@ fn verify_rows(
             return Err(Fault::Invalid);
         }
         let key = row.get::<_, String>(0)?;
-        let guest = logical_language(&key)
-            .parse::<GuestId>()
-            .map_err(|_| Fault::Invalid)?;
+        let guest = key.parse::<GuestId>().map_err(|_| Fault::Invalid)?;
         let scope = Scope {
             sid: row.get(1)?,
             cwd: row.get(2)?,
@@ -128,21 +115,6 @@ fn verify_rows(
             },
         };
         let saved = read_meta(&tx, seal, &key, &scope)?;
-        let pair = if row.get::<_, bool>(10)? {
-            if !switch::managed_home(&tx, &scope)?
-                || matches!(saved, LoadMeta::Evicted(..))
-                || (key != JANET_LANGUAGE && !matches!(saved, LoadMeta::Clean(_)))
-            {
-                return Err(Fault::Invalid);
-            }
-            let pair = pairs.entry(scope.sid.clone()).or_default();
-            if matches!(saved, LoadMeta::Lost(_)) {
-                pair.fenced = true;
-            }
-            Some(pair)
-        } else {
-            None
-        };
         match saved {
             LoadMeta::Clean(clean) => {
                 let bucket = sidecar::blob_bucket(&clean.blob_id).ok_or(Fault::Invalid)?;
@@ -157,24 +129,13 @@ fn verify_rows(
                     .iter()
                     .find(|(g, _)| *g == guest)
                     .ok_or(Fault::Invalid)?;
-                let Verified(_, meta, _, offer) =
+                let Verified(_, meta, _, _) =
                     clean.verify(&checkpoints, seal, guest.as_str(), &scope, offers)?;
                 if meta.generation == u64::MAX
                     || (guest == GuestId::Janet && meta.usage.is_some())
                     || !catalog.accepts_checkpoint_reservations(&meta.reservations)
                 {
                     return Err(Fault::Invalid);
-                }
-                if let Some(pair) = pair {
-                    let position = offers
-                        .iter()
-                        .position(|o| *o == offer)
-                        .ok_or(Fault::Invalid)?;
-                    match key.as_str() {
-                        BEFORE => pair.before = Some(position),
-                        AFTER => pair.after = Some(position),
-                        _ => pair.active = Some(position),
-                    }
                 }
                 verified += 1;
             }
@@ -183,13 +144,6 @@ fn verify_rows(
             LoadMeta::Lost(Reason::InFlight) => in_flight += 1,
             LoadMeta::Lost(Reason::Unavailable) => unavailable += 1,
             LoadMeta::Lost(Reason::Invalid) | LoadMeta::Empty => return Err(Fault::Invalid),
-        }
-    }
-    for pair in pairs.values() {
-        match (pair.before, pair.after) {
-            (Some(old), None) if old > pair.active.unwrap_or(0) => (),
-            (None, Some(new)) if pair.fenced || pair.active.is_some_and(|old| old > new) => (),
-            _ => return Err(Fault::Invalid),
         }
     }
     Ok(serde_json::json!({

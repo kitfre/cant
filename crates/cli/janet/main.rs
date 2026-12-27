@@ -1,6 +1,8 @@
 //! Persistent Janet worker. Only this process owns a native VM. One outstanding
 //! synchronous call; a transport failure discards the VM rather than replaying.
 mod bindings;
+#[path = "../checkpoint_io.rs"]
+mod checkpoint_io;
 mod compute;
 mod image;
 mod modules;

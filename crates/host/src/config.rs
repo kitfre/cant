@@ -3,7 +3,7 @@
 use cant_protocol::pool::PoolError;
 pub use cant_protocol::pool::SccacheMode;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// A guest identity, independent of the worker driver.
@@ -19,8 +19,6 @@ pub enum GuestId {
 impl GuestId {
     pub const ALL: [Self; 3] = [Self::Janet, Self::Monty, Self::PsychoScript];
     const EXPECTED: &'static str = "expected 'janet', 'monty' or 'psychoscript'";
-    const STEEL_REMOVED: &'static str =
-        "Steel guest has been removed; use 'janet' or 'monty' instead";
 
     pub const fn as_str(self) -> &'static str {
         self.language().id
@@ -42,9 +40,6 @@ impl std::str::FromStr for GuestId {
     type Err = &'static str;
 
     fn from_str(id: &str) -> Result<Self, Self::Err> {
-        if id == "steel" {
-            return Err(Self::STEEL_REMOVED);
-        }
         Self::ALL
             .into_iter()
             .find(|g| g.as_str() == id)
@@ -60,6 +55,30 @@ impl<'de> Deserialize<'de> for GuestId {
     }
 }
 
+/// Configuration sections that failed to parse or validate in `config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConfigSection {
+    Language,
+    Pool,
+    Llm,
+    Sessions,
+    Context,
+    Persistence,
+    Http,
+}
+
+impl ConfigSection {
+    pub const ALL: [Self; 7] = [
+        Self::Language,
+        Self::Pool,
+        Self::Llm,
+        Self::Sessions,
+        Self::Context,
+        Self::Persistence,
+        Self::Http,
+    ];
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CantConfig {
@@ -69,10 +88,6 @@ pub struct CantConfig {
     /// Also pin PsychoScript for room REPLs and managed sessions on a Janet host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mixed_guests: bool,
-    #[serde(skip)]
-    pub language_parse_error: bool,
-    #[serde(skip)]
-    pub language_steel_removed: bool,
     /// Capability namespaces disabled by default (e.g., `["web"]`).
     #[serde(default)]
     pub disabled_namespaces: Vec<String>,
@@ -104,28 +119,10 @@ pub struct CantConfig {
     /// Optional loopback-only HTTP/WebSocket listener (`http.listen`).
     #[serde(default, skip_serializing_if = "HttpConfig::is_empty")]
     pub http: HttpConfig,
-    /// Non-pool consumers still get their historical best-effort settings. Never
-    /// authorize a pool (or write defaults back) after a failed parse.
+    /// Sections that failed to parse or validate. Refuses dependent operations
+    /// and prevents `save_to` from overwriting a malformed config.
     #[serde(skip)]
-    pub pool_parse_error: bool,
-    /// Set when `config.json` could not be read or its `llm` subsection failed to parse/validate.
-    /// Refuses `llm/*` calls and prevents `save_to` from overwriting a malformed config.
-    #[serde(skip)]
-    pub llm_parse_error: bool,
-    /// Set when `config.json` could not be read or its `sessions` subsection failed to parse/validate.
-    /// Disables automatic session failover safely and prevents `save_to` from overwriting a malformed config.
-    #[serde(skip)]
-    pub sessions_parse_error: bool,
-    /// Set when `config.json` could not be read or its `context` subsection failed to parse/validate.
-    /// Disables automatic rotation safely and prevents `save_to` from overwriting a malformed config.
-    #[serde(skip)]
-    pub context_parse_error: bool,
-    /// Set when `config.json` could not be read or its `persistence` subsection failed to parse/validate.
-    #[serde(skip)]
-    pub persistence_parse_error: bool,
-    /// Set when `config.json` has an invalid `http` section (e.g. non-loopback listen address).
-    #[serde(skip)]
-    pub http_parse_error: bool,
+    pub parse_errors: BTreeSet<ConfigSection>,
     #[serde(skip)]
     pub loaded_from: Option<PathBuf>,
 }
@@ -1031,6 +1028,7 @@ impl CantConfig {
         let Some(fields) = value.as_object_mut() else {
             return Self::invalid();
         };
+        let mut errors = BTreeSet::new();
         // Recheck the original bytes: Value alone would collapse duplicate guest selectors.
         #[derive(Deserialize)]
         struct Selector {
@@ -1039,12 +1037,10 @@ impl CantConfig {
             #[serde(default, rename = "mixedGuests")]
             _mixed_guests: bool,
         }
-        let language_bad = serde_json::from_str::<Selector>(text).is_err();
-        let language_steel = language_bad
-            && fields.get("language").and_then(serde_json::Value::as_str) == Some("steel");
-        if language_bad {
+        if serde_json::from_str::<Selector>(text).is_err() {
             fields.remove("language");
             fields.remove("mixedGuests");
+            errors.insert(ConfigSection::Language);
         }
         let pool_bad = fields
             .get("pool")
@@ -1052,81 +1048,82 @@ impl CantConfig {
             || fields
                 .get("poolDir")
                 .is_some_and(|v| serde_json::from_value::<Option<PathBuf>>(v.clone()).is_err());
-        let llm_bad = fields.get("llm").is_some_and(|v| {
-            serde_json::from_value::<LlmConfig>(v.clone())
-                .map_err(|_| ())
-                .and_then(|c| c.validate().map_err(|_| ()))
-                .is_err()
-        });
-        let sessions_bad = fields.get("sessions").is_some_and(|v| {
-            serde_json::from_value::<SessionsConfig>(v.clone())
-                .map_err(|_| ())
-                .and_then(|s| s.validate().map_err(|_| ()))
-                .is_err()
-        });
-        let context_bad = fields.get("context").is_some_and(|v| {
-            serde_json::from_value::<ContextConfig>(v.clone())
-                .map_err(|_| ())
-                .and_then(|c| c.validate().map_err(|_| ()))
-                .is_err()
-        });
-        let persistence_bad = fields.get("persistence").is_some_and(|v| {
-            serde_json::from_value::<PersistenceConfig>(v.clone())
-                .map_err(|_| ())
-                .and_then(|p| p.validate().map_err(|_| ()))
-                .is_err()
-        });
-        let http_bad = fields.get("http").is_some_and(|v| {
-            serde_json::from_value::<HttpConfig>(v.clone())
-                .map_err(|_| ())
-                .and_then(|h| h.validate().map_err(|_| ()))
-                .is_err()
-        });
         if pool_bad {
             fields.remove("pool");
             fields.remove("poolDir");
+            errors.insert(ConfigSection::Pool);
         }
-        if llm_bad {
-            fields.remove("llm");
+        fn check_section<T, E>(
+            fields: &mut serde_json::Map<String, serde_json::Value>,
+            key: &str,
+            section: ConfigSection,
+            validate: impl FnOnce(&T) -> Result<(), E>,
+            errors: &mut BTreeSet<ConfigSection>,
+        ) where
+            T: for<'de> Deserialize<'de>,
+        {
+            if fields.get(key).is_some_and(|v| {
+                serde_json::from_value::<T>(v.clone())
+                    .ok()
+                    .and_then(|c| validate(&c).ok())
+                    .is_none()
+            }) {
+                fields.remove(key);
+                errors.insert(section);
+            }
         }
-        if sessions_bad {
-            fields.remove("sessions");
-        }
-        if context_bad {
-            fields.remove("context");
-        }
-        if persistence_bad {
-            fields.remove("persistence");
-        }
-        if http_bad {
-            fields.remove("http");
-        }
-        let any_known_bad = pool_bad
-            || llm_bad
-            || sessions_bad
-            || context_bad
-            || persistence_bad
-            || http_bad
-            || language_bad;
-        if !any_known_bad {
-            fields.remove("pool");
-            fields.remove("poolDir");
-            fields.remove("llm");
-            fields.remove("sessions");
-            fields.remove("context");
-            fields.remove("persistence");
-            fields.remove("http");
+        check_section::<LlmConfig, _>(
+            fields,
+            "llm",
+            ConfigSection::Llm,
+            LlmConfig::validate,
+            &mut errors,
+        );
+        check_section::<SessionsConfig, _>(
+            fields,
+            "sessions",
+            ConfigSection::Sessions,
+            SessionsConfig::validate,
+            &mut errors,
+        );
+        check_section::<ContextConfig, _>(
+            fields,
+            "context",
+            ConfigSection::Context,
+            ContextConfig::validate,
+            &mut errors,
+        );
+        check_section::<PersistenceConfig, _>(
+            fields,
+            "persistence",
+            ConfigSection::Persistence,
+            PersistenceConfig::validate,
+            &mut errors,
+        );
+        check_section::<HttpConfig, _>(
+            fields,
+            "http",
+            ConfigSection::Http,
+            HttpConfig::validate,
+            &mut errors,
+        );
+        if errors.is_empty() {
+            for key in [
+                "pool",
+                "poolDir",
+                "llm",
+                "sessions",
+                "context",
+                "persistence",
+                "http",
+            ] {
+                fields.remove(key);
+            }
+            errors.extend(ConfigSection::ALL);
         }
         match serde_json::from_value::<Self>(value) {
             Ok(mut config) => {
-                config.pool_parse_error = pool_bad || !any_known_bad;
-                config.llm_parse_error = llm_bad || !any_known_bad;
-                config.sessions_parse_error = sessions_bad || !any_known_bad;
-                config.context_parse_error = context_bad || !any_known_bad;
-                config.persistence_parse_error = persistence_bad || !any_known_bad;
-                config.http_parse_error = http_bad || !any_known_bad;
-                config.language_parse_error = language_bad || !any_known_bad;
-                config.language_steel_removed = language_steel;
+                config.parse_errors = errors;
                 config
             }
             Err(_) => Self::invalid(),
@@ -1135,35 +1132,21 @@ impl CantConfig {
 
     fn invalid() -> Self {
         Self {
-            language_parse_error: true,
-            pool_parse_error: true,
-            llm_parse_error: true,
-            sessions_parse_error: true,
-            context_parse_error: true,
-            persistence_parse_error: true,
-            http_parse_error: true,
+            parse_errors: ConfigSection::ALL.into_iter().collect(),
             ..Self::default()
         }
     }
 
     pub fn has_parse_errors(&self) -> bool {
-        self.pool_parse_error
-            || self.llm_parse_error
-            || self.sessions_parse_error
-            || self.context_parse_error
-            || self.persistence_parse_error
-            || self.http_parse_error
-            || self.language_parse_error
+        !self.parse_errors.is_empty()
+    }
+
+    pub fn has_parse_error(&self, section: ConfigSection) -> bool {
+        self.parse_errors.contains(&section)
     }
 
     pub fn validated_language(&self) -> Result<GuestId, String> {
-        if self.language_steel_removed {
-            return Err(
-                "Steel guest has been removed; update 'language' in Cant config to 'janet' or 'monty'."
-                    .into(),
-            );
-        }
-        if self.language_parse_error {
+        if self.has_parse_error(ConfigSection::Language) {
             return Err(format!(
                 "Cant config is unreadable or invalid; for 'language' {}, 'mixedGuests' must be a boolean.",
                 GuestId::EXPECTED
@@ -1189,7 +1172,7 @@ impl CantConfig {
     }
 
     pub fn validated_llm(&self) -> Result<&LlmConfig, String> {
-        if self.llm_parse_error {
+        if self.has_parse_error(ConfigSection::Llm) {
             return Err("Cant config is unreadable or has an invalid 'llm' section.".into());
         }
         self.llm.validate()?;
@@ -1197,7 +1180,7 @@ impl CantConfig {
     }
 
     pub fn validated_sessions(&self) -> Result<&SessionsConfig, String> {
-        if self.sessions_parse_error {
+        if self.has_parse_error(ConfigSection::Sessions) {
             return Err("Cant config is unreadable or has an invalid 'sessions' section.".into());
         }
         self.sessions.validate()?;
@@ -1212,7 +1195,7 @@ impl CantConfig {
 
     /// Effective auto-rotation threshold for a driver, safely disabled if `context` config failed to parse.
     pub fn effective_rotate_percent(&self, driver: &str) -> Option<u8> {
-        if self.context_parse_error {
+        if self.has_parse_error(ConfigSection::Context) {
             return None;
         }
         self.context.effective_rotate_percent(driver)
@@ -1220,7 +1203,7 @@ impl CantConfig {
 
     /// Global auto-rotation threshold, safely disabled if `context` config failed to parse.
     pub fn global_auto_rotate_percent(&self) -> Option<u8> {
-        if self.context_parse_error {
+        if self.has_parse_error(ConfigSection::Context) {
             return None;
         }
         self.context
@@ -1237,7 +1220,7 @@ impl CantConfig {
 
     /// Validate without creating the pool or acquiring its runtime lock.
     pub fn validated_pool_root(&self) -> Result<PathBuf, PoolError> {
-        if self.pool_parse_error {
+        if self.has_parse_error(ConfigSection::Pool) {
             return Err(PoolError::InvalidConfig);
         }
         self.pool.validate()?;
@@ -1380,7 +1363,8 @@ impl CantConfig {
                 // edit. Its legacy switch cannot preflight a second runner.
                 let existing = Self::from_json_str(&text);
                 if existing.mixed_guests
-                    || (existing.language_parse_error && map.contains_key("mixedGuests"))
+                    || (existing.has_parse_error(ConfigSection::Language)
+                        && map.contains_key("mixedGuests"))
                 {
                     return Err("Cannot switch the primary with 'mixedGuests' enabled or invalid; check the config and restart Cant.".into());
                 }
@@ -1517,17 +1501,6 @@ mod tests {
             assert!(cfg.save_to(&path).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         }
-        std::fs::write(&path, r#"{"language":"steel"}"#).unwrap();
-        let err = load().validated_language().unwrap_err();
-        assert!(
-            err.contains("Steel") && err.contains("janet") && err.contains("monty"),
-            "{err}"
-        );
-        let parse_err = "steel".parse::<GuestId>().unwrap_err();
-        assert!(
-            parse_err.contains("Steel") && parse_err.contains("janet"),
-            "{parse_err}"
-        );
         std::fs::write(&path, r#"{"language":"psychoscript"}"#).unwrap();
         let cfg = load();
         assert_eq!(cfg.validated_language().unwrap(), GuestId::PsychoScript);
@@ -1785,9 +1758,9 @@ mod tests {
             let cfg = CantConfig::load_from(&path);
             assert_eq!(cfg.disabled_namespaces, vec!["llm"]);
             assert_eq!(cfg.worker_driver.as_deref(), Some("pi"));
-            assert!(!cfg.pool_parse_error);
+            assert!(!cfg.has_parse_error(ConfigSection::Pool));
             assert!(cfg.pool_settings().is_ok());
-            assert!(cfg.llm_parse_error);
+            assert!(cfg.has_parse_error(ConfigSection::Llm));
             assert!(cfg.validated_llm().is_err());
             assert!(cfg.save_to(&path).is_err());
         }
@@ -1795,8 +1768,8 @@ mod tests {
         // Malformed JSON or broken symlink fails both pool and llm safely.
         std::fs::write(&path, "{").unwrap();
         let corrupt = CantConfig::load_from(&path);
-        assert!(corrupt.pool_parse_error);
-        assert!(corrupt.llm_parse_error);
+        assert!(corrupt.has_parse_error(ConfigSection::Pool));
+        assert!(corrupt.has_parse_error(ConfigSection::Llm));
         assert!(corrupt.validated_llm().is_err());
         assert!(corrupt.save_to(&path).is_err());
 
@@ -1807,8 +1780,8 @@ mod tests {
         )
         .unwrap();
         let bad_pool = CantConfig::load_from(&path);
-        assert!(bad_pool.pool_parse_error);
-        assert!(!bad_pool.llm_parse_error);
+        assert!(bad_pool.has_parse_error(ConfigSection::Pool));
+        assert!(!bad_pool.has_parse_error(ConfigSection::Llm));
         assert_eq!(
             bad_pool.validated_llm().unwrap().default_model.as_deref(),
             Some("gemini-helium-medium")
@@ -1837,7 +1810,7 @@ mod tests {
         )
         .unwrap();
         let cfg = CantConfig::load_from(&path);
-        assert!(!cfg.context_parse_error);
+        assert!(!cfg.has_parse_error(ConfigSection::Context));
         assert_eq!(cfg.effective_rotate_percent("agy"), Some(85));
         assert_eq!(cfg.effective_rotate_percent("AGY"), Some(85));
         assert_eq!(cfg.effective_rotate_percent("pi"), None);
@@ -1853,7 +1826,7 @@ mod tests {
         )
         .unwrap();
         let disabled_global = CantConfig::load_from(&path);
-        assert!(!disabled_global.context_parse_error);
+        assert!(!disabled_global.has_parse_error(ConfigSection::Context));
         assert_eq!(disabled_global.effective_rotate_percent("pi"), None);
         assert_eq!(disabled_global.effective_rotate_percent("agy"), Some(70));
 
@@ -1882,14 +1855,17 @@ mod tests {
             std::fs::write(&path, &bad).unwrap();
             let parsed = CantConfig::load_from(&path);
             assert!(
-                parsed.context_parse_error,
-                "expected context_parse_error for {bad}"
+                parsed.has_parse_error(ConfigSection::Context),
+                "expected context parse error for {bad}"
             );
             assert!(
-                !parsed.pool_parse_error,
+                !parsed.has_parse_error(ConfigSection::Pool),
                 "pool should remain valid for {bad}"
             );
-            assert!(!parsed.llm_parse_error, "llm should remain valid for {bad}");
+            assert!(
+                !parsed.has_parse_error(ConfigSection::Llm),
+                "llm should remain valid for {bad}"
+            );
             assert_eq!(parsed.disabled_namespaces, vec!["net"]);
             assert_eq!(
                 parsed.validated_llm().unwrap().default_model.as_deref(),
@@ -1898,7 +1874,6 @@ mod tests {
             assert!(parsed.pool_settings().is_ok());
             assert_eq!(parsed.effective_rotate_percent("agy"), None);
             assert_eq!(parsed.global_auto_rotate_percent(), None);
-            assert!(parsed.context_parse_error);
             assert!(parsed.save_to(&path).is_err());
         }
     }
@@ -2076,7 +2051,7 @@ mod tests {
             std::time::Duration::from_millis(MAX_REPL_IDLE_CHECKPOINT_DELAY_MS)
         );
 
-        // Out-of-range snapshot, idle delay, or live memory values flag persistence_parse_error.
+        // Out-of-range snapshot, idle delay, or live memory values flag ConfigSection::Persistence.
         for bad in [
             r#"{"persistence":{"replMaxSnapshotMb":0}}"#,
             r#"{"persistence":{"replMaxSnapshotMb":257}}"#,
@@ -2085,7 +2060,7 @@ mod tests {
             r#"{"persistence":{"replLiveMemoryMb":1025}}"#,
         ] {
             let parsed = CantConfig::from_json_str(bad);
-            assert!(parsed.persistence_parse_error, "{bad}");
+            assert!(parsed.has_parse_error(ConfigSection::Persistence), "{bad}");
             assert!(parsed.has_parse_errors(), "{bad}");
         }
     }
@@ -2141,7 +2116,7 @@ mod tests {
         assert_eq!(round_tripped.llm, full.llm);
         assert_eq!(round_tripped.sessions, full.sessions);
 
-        // 3. Invalid llm fallback configs set llm_parse_error, block save, and preserve sessions.
+        // 3. Invalid llm fallback configs set ConfigSection::Llm, block save, and preserve sessions.
         for bad_llm in [
             r#"{"llm":{"fallbackModel":"gemini-helium-medium"},"sessions":{"fallback":{"driver":"pi","model":"demo/backup"}}}"#,
             r#"{"llm":{"fallbackDriver":"agy","fallbackModel":"   "},"sessions":{"fallback":{"driver":"pi","model":"demo/backup"}}}"#,
@@ -2153,19 +2128,19 @@ mod tests {
             std::fs::write(&path, bad_llm).unwrap();
             let cfg = CantConfig::load_from(&path);
             assert!(
-                cfg.llm_parse_error,
-                "expected llm_parse_error for {bad_llm}"
+                cfg.has_parse_error(ConfigSection::Llm),
+                "expected llm parse error for {bad_llm}"
             );
             assert!(cfg.validated_llm().is_err(), "{bad_llm}");
             assert!(
-                !cfg.sessions_parse_error,
+                !cfg.has_parse_error(ConfigSection::Sessions),
                 "sessions should remain valid for {bad_llm}"
             );
             assert!(cfg.validated_session_fallback().is_some(), "{bad_llm}");
             assert!(cfg.save_to(&path).is_err(), "{bad_llm}");
         }
 
-        // 4. Invalid sessions.fallback configs set sessions_parse_error, block save, and preserve llm.
+        // 4. Invalid sessions.fallback configs set ConfigSection::Sessions, block save, and preserve llm.
         for bad_sessions in [
             r#"{"llm":{"fallbackDriver":"pi"},"sessions":{"fallback":{"driver":"unknown","model":"demo/m"}}}"#,
             r#"{"llm":{"fallbackDriver":"pi"},"sessions":{"fallback":{"driver":"pi","model":"   "}}}"#,
@@ -2177,13 +2152,13 @@ mod tests {
             std::fs::write(&path, bad_sessions).unwrap();
             let cfg = CantConfig::load_from(&path);
             assert!(
-                cfg.sessions_parse_error,
-                "expected sessions_parse_error for {bad_sessions}"
+                cfg.has_parse_error(ConfigSection::Sessions),
+                "expected sessions parse error for {bad_sessions}"
             );
             assert!(cfg.validated_sessions().is_err(), "{bad_sessions}");
             assert_eq!(cfg.validated_session_fallback(), None, "{bad_sessions}");
             assert!(
-                !cfg.llm_parse_error,
+                !cfg.has_parse_error(ConfigSection::Llm),
                 "llm should remain valid for {bad_sessions}"
             );
             assert!(cfg.validated_llm().is_ok(), "{bad_sessions}");

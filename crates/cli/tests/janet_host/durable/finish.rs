@@ -98,7 +98,7 @@ async fn failed_save(completion: Completion) {
     let lost = assert_lost(&mut reopened).await;
     assert!(lost
         .text
-        .contains("Previous Janet execution did not commit a checkpoint"));
+        .contains("Previous execution did not commit a checkpoint"));
     assert!(reopened.calls.is_empty());
     reopened.close().await;
     temp.close().unwrap();

@@ -7513,7 +7513,8 @@ done
             sid: &str,
             launch: &ReplLaunchId,
         ) -> Result<crate::store::janet::ScopeGuard, crate::store::janet::Fault> {
-            mgr.janet_scope(
+            mgr.checkpoint_scope(
+                "janet",
                 sid,
                 self.fixture.dir.path().to_str().unwrap(),
                 None,
@@ -10755,7 +10756,7 @@ exec sleep 10"#;
     #[tokio::test]
     async fn janet_pi_detach_rejects_queued_forget_even_if_same_handle_reattaches() {
         use crate::store::janet::{Load, Outcome, ResumeMeta, Save};
-        use cant_protocol::runner::janet::{Frontier, Offer};
+        use cant_protocol::runner::checkpoint::{Frontier, Offer};
         use std::os::unix::fs::PermissionsExt;
         let w = World::new(false, false);
         fs::set_permissions(w.fixture.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -10920,7 +10921,8 @@ exec sleep 10"#;
         assert!(mgr.snapshot_pins(CHIEF).is_empty());
 
         let visitor = mgr
-            .janet_scope(
+            .checkpoint_scope(
+                "janet",
                 "visitor",
                 "/workspace/demo",
                 None,
@@ -10951,7 +10953,9 @@ exec sleep 10"#;
         let mgr = w.boot();
         mgr.store.as_ref().unwrap().enable_janet().unwrap();
         let cwd = w.fixture.dir.path().to_str().unwrap();
-        let capture = |id, alias, obs| mgr.janet_scope(id, cwd, alias, &Default::default(), obs);
+        let capture = |id, alias, obs| {
+            mgr.checkpoint_scope("janet", id, cwd, alias, &Default::default(), obs)
+        };
         for sid in [
             CHIEF,
             CHILD,
@@ -10974,7 +10978,8 @@ exec sleep 10"#;
         assert!(capture("codex-demo", Some(CHIEF), &managed).is_err());
         assert!(capture("visitor", None, &managed).is_err());
         assert!(mgr
-            .janet_scope(
+            .checkpoint_scope(
+                "janet",
                 CHIEF,
                 "/workspace/other",
                 None,
@@ -10997,7 +11002,7 @@ exec sleep 10"#;
             context::{FrameKind, NewContextFrame},
             janet::{Load, Save},
         };
-        use cant_protocol::runner::janet::Offer;
+        use cant_protocol::runner::checkpoint::Offer;
         use std::os::unix::fs::PermissionsExt;
         let offer = Offer {
             version: 1,
@@ -11027,7 +11032,8 @@ exec sleep 10"#;
                 }
             };
             let routed = |id, route: &cant_protocol::daemon::ReplRoomRoute| {
-                mgr.janet_scope(
+                mgr.checkpoint_scope(
+                    "janet",
                     id,
                     cwd,
                     None,
@@ -11059,7 +11065,8 @@ exec sleep 10"#;
             };
             let late = store.begin(&child, &c, 1).await.unwrap();
             let unrelated = mgr
-                .janet_scope(
+                .checkpoint_scope(
+                    "janet",
                     "unrelated",
                     cwd,
                     None,

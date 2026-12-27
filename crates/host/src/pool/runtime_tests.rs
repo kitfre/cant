@@ -707,7 +707,9 @@ async fn jj_pooled_socket_start_and_bound_landing() {
 #[tokio::test]
 async fn invalid_config_disables_pool_not_ordinary_sessions() {
     let mut f = Fixture::new();
-    f.config.pool_parse_error = true;
+    f.config
+        .parse_errors
+        .insert(crate::config::ConfigSection::Pool);
     let (mgr, ctx) = manager(&f);
     mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
     assert!(matches!(

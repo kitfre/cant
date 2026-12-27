@@ -721,8 +721,7 @@ async fn incompatible_runner_checkpoint_guides_agent_to_op_reset_and_recovers() 
         assert!(lost.is_error, "{}", lost.text);
         assert_eq!(lost.status, "lost", "{}", lost.text);
         assert!(
-            lost.text
-                .contains("Invalid or incompatible Janet checkpoint"),
+            lost.text.contains("Invalid or incompatible checkpoint"),
             "{}",
             lost.text
         );

@@ -10,12 +10,12 @@ use crate::{
 };
 use cant_protocol::{
     daemon::{RoomBindingKind, SessionStatus},
-    runner::janet::Offer,
+    runner::checkpoint::Offer,
 };
 use std::os::unix::fs::PermissionsExt;
 
 const OFFER: Offer = Offer {
-    version: cant_protocol::runner::janet::VERSION,
+    version: cant_protocol::runner::checkpoint::VERSION,
     executable: [1; 32],
     stamp: [2; 32],
 };

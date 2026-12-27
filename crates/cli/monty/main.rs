@@ -1,6 +1,8 @@
 //! Private NDJSON worker. Only this binary installs Monty's process allocator.
 mod bindings;
 mod bridge;
+#[path = "../checkpoint_io.rs"]
+mod checkpoint_io;
 mod image;
 mod metadata;
 mod modules;

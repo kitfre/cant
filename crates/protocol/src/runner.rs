@@ -8,7 +8,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub mod checkpoint;
-pub mod janet;
 
 pub const RUNNER_PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_MAX_PROTOCOL_BYTES: usize = 2 * 1024 * 1024;

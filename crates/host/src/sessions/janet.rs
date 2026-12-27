@@ -26,6 +26,7 @@ pub(super) struct Published {
 }
 
 impl Published {
+    #[cfg(test)]
     pub(super) fn active_id(&self) -> Option<&ReplLaunchId> {
         (!self.stop.is_cancelled()).then_some(&self.id)
     }
@@ -306,18 +307,6 @@ impl SessionManager {
             ));
         }
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn janet_scope(
-        &self,
-        sid: &str,
-        cwd: &str,
-        alias: Option<&str>,
-        writer: &Writer,
-        observation: &JanetObservation,
-    ) -> Result<ScopeGuard, Fault> {
-        self.checkpoint_scope("janet", sid, cwd, alias, writer, observation)
     }
 
     pub(crate) fn checkpoint_scope(

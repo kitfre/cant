@@ -4,7 +4,7 @@ use crate::{
     capability::CapabilityCatalog,
     language::{GuestLanguage, Language, MountNames, MAX_MOUNT_GLOBALS},
 };
-use cant_protocol::runner::janet::{MountId, MAX_MOUNTS};
+use cant_protocol::runner::checkpoint::{MountId, MAX_MOUNTS};
 use cant_protocol::runner::{MountedPrelude, PreludeCheck, MAX_PRELUDE_SOURCE_BYTES};
 use sha2::{Digest, Sha256};
 use std::{
@@ -84,21 +84,6 @@ impl Registry {
             return Err(format!("No prelude registry for {}.", language.name));
         }
         self.snapshot()
-    }
-
-    // Publication persists before updating `active`. Fence the writer too,
-    // so a workspace switch cannot commit between those two steps.
-    pub(crate) fn fence_mounts(
-        &self,
-        rows: &[MountedPrelude],
-    ) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
-        let guard = self
-            .writer
-            .try_lock()
-            .map_err(|_| "Mount update in progress")?;
-        self.matches(rows)
-            .then_some(guard)
-            .ok_or_else(|| "Mounted preludes changed; review again".into())
     }
 
     pub(crate) fn matches_for(&self, language: Language, rows: &[MountedPrelude]) -> bool {

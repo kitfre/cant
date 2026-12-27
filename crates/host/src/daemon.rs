@@ -676,7 +676,7 @@ fn valid_repl_selector(line: &str, target: ReplTarget<'_>) -> bool {
         .is_ok_and(|fields| fields.selected != matches!(target, ReplTarget::Plain))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) async fn handle_client(
     stream: UnixStream,
     manager: Arc<ReplManager>,
@@ -792,12 +792,11 @@ pub(crate) async fn dispatch_rpc<'a>(
         _ => ReplTarget::Plain,
     };
     let pooled_start = matches!(&req, DaemonRequest::SessionStartPooled { .. });
-    // Keep restart/upgrade/drain acknowledgements alive until the response flushes.
+    // Keep restart/drain acknowledgements alive until the response flushes.
     let mut repl_response = None;
     let mut ack = matches!(
         &req,
         DaemonRequest::RequestDaemonRestart { .. }
-            | DaemonRequest::SessionReplUpgradeApply { .. }
             | DaemonRequest::SetGuestLanguage { restart: true, .. }
     )
     .then(|| manager.sessions().response_guard());
@@ -1239,37 +1238,6 @@ pub(crate) async fn dispatch_rpc<'a>(
             Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
             Err(message) => DaemonResponse::Error { message },
         },
-        // Trusted local control socket only. Never expose as a REPL/MCP capability.
-        DaemonRequest::SessionReplUpgradePreview {
-            channel_id,
-            session_id,
-        } => {
-            let plan = manager.upgrade_preview(&channel_id, &session_id).await;
-            DaemonResponse::SessionReplUpgradePlan {
-                channel_id,
-                session_id,
-                plan,
-            }
-        }
-        DaemonRequest::SessionReplUpgradeApply {
-            channel_id,
-            session_id,
-            action,
-            revision,
-        } => {
-            match manager
-                .upgrade_apply(&channel_id, &session_id, action, &revision)
-                .await
-            {
-                Ok(summary) => DaemonResponse::SessionReplUpgraded {
-                    channel_id,
-                    session_id,
-                    action,
-                    summary,
-                },
-                Err(message) => DaemonResponse::Error { message },
-            }
-        }
         DaemonRequest::ChannelBouncePreview { channel_id } => {
             match manager.sessions().bounce_preview(&channel_id) {
                 Ok((revision, agents)) => DaemonResponse::ChannelBouncePlan {
@@ -5484,7 +5452,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.contains("Steel"));
+        assert!(err.contains("janet") && err.contains("monty") && err.contains("psychoscript"));
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
 
         // 2. Conflicting CANT_LANGUAGE rejected without touching config.json.

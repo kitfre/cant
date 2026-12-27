@@ -834,28 +834,6 @@ pub enum CwdSwitchMode {
     DeferredAfterTurn,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReplUpgradeAction {
-    Upgrade,
-    Restore,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ReplUpgradePlan {
-    Unavailable {
-        reason: String,
-    },
-    Ready {
-        /// Opaque identifier for the exact plan shown to the user.
-        revision: String,
-        action: ReplUpgradeAction,
-        summary: String,
-        warnings: Vec<String>,
-    },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
@@ -1772,17 +1750,6 @@ pub enum DaemonRequest {
     SessionReset {
         session_id: String,
     },
-    SessionReplUpgradePreview {
-        channel_id: String,
-        session_id: String,
-    },
-    /// Apply the confirmed plan. On error, preview again rather than retrying.
-    SessionReplUpgradeApply {
-        channel_id: String,
-        session_id: String,
-        action: ReplUpgradeAction,
-        revision: String,
-    },
     ModelsList {
         #[serde(default)]
         refresh: bool,
@@ -2465,17 +2432,6 @@ pub enum DaemonResponse {
     SessionReset {
         session: SessionSummary,
     },
-    SessionReplUpgradePlan {
-        channel_id: String,
-        session_id: String,
-        plan: ReplUpgradePlan,
-    },
-    SessionReplUpgraded {
-        channel_id: String,
-        session_id: String,
-        action: ReplUpgradeAction,
-        summary: String,
-    },
     ModelsList {
         models: Vec<CatalogModel>,
     },
@@ -2964,38 +2920,6 @@ mod tests {
                 "session_id":"agent","call_id":"repl-1","revision":1,"view":view
             }]})
         );
-    }
-
-    #[test]
-    fn session_repl_upgrade_wire_requires_explicit_confirmation() {
-        use super::{DaemonRequest, DaemonResponse};
-        use serde_json::json;
-
-        let preview = json!({"type":"session_repl_upgrade_preview", "channel_id":"ch-1", "session_id":"demo"});
-        let apply = json!({"type":"session_repl_upgrade_apply", "channel_id":"ch-1", "session_id":"demo",
-            "action":"upgrade", "revision":"opaque"});
-        for request in [preview, apply.clone()] {
-            let parsed: DaemonRequest = serde_json::from_value(request.clone()).unwrap();
-            assert_eq!(serde_json::to_value(parsed).unwrap(), request);
-        }
-        for field in ["action", "revision"] {
-            let mut incomplete = apply.clone();
-            incomplete.as_object_mut().unwrap().remove(field);
-            assert!(serde_json::from_value::<DaemonRequest>(incomplete).is_err());
-        }
-
-        for response in [
-            json!({"type":"session_repl_upgrade_plan", "channel_id":"ch-1", "session_id":"demo",
-                "plan":{"kind":"unavailable", "reason":"busy"}}),
-            json!({"type":"session_repl_upgrade_plan", "channel_id":"ch-1", "session_id":"demo",
-                "plan":{"kind":"ready", "revision":"opaque", "action":"upgrade",
-                    "summary":"Switch workers", "warnings":["Definitions will be parked"]}}),
-            json!({"type":"session_repl_upgraded", "channel_id":"ch-1", "session_id":"demo",
-                "action":"restore", "summary":"Restored workspace"}),
-        ] {
-            let parsed: DaemonResponse = serde_json::from_value(response.clone()).unwrap();
-            assert_eq!(serde_json::to_value(parsed).unwrap(), response);
-        }
     }
 
     #[test]

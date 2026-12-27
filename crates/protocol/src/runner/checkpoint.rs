@@ -13,8 +13,6 @@ use std::{
 
 pub const VERSION: u32 = 2;
 pub const FD_ARG: &str = "--checkpoint-fd=";
-/// Accepted by `cant-janet-runner` alongside `--checkpoint-fd=` for CLI compatibility.
-pub const LEGACY_JANET_FD_ARG: &str = "--janet-image-fd=";
 /// Includes the big-endian u16 length prefix.
 pub const MAX_HEADER: usize = 4096;
 /// Default per-workspace raw snapshot cap (64 MiB).

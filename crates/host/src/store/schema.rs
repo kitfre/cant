@@ -971,7 +971,7 @@ fn migrate_v25_repl_checkpoints(
     conn: &mut Connection,
     data_dir: Option<&Path>,
 ) -> Result<(), DbOpenError> {
-    use cant_protocol::runner::janet::MAX_BODY;
+    use cant_protocol::runner::checkpoint::MAX_BODY;
     use rusqlite::types::Value;
 
     let migration = |e| classify_migration_error("v25 repl_checkpoints", e);

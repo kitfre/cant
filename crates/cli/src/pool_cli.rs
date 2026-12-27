@@ -304,7 +304,7 @@ async fn execute(
                 confirm,
             }
         }
-        _ if cfg.pool_parse_error => {
+        _ if cfg.has_parse_error(cant_host::config::ConfigSection::Pool) => {
             let path = cfg.loaded_from.unwrap_or_default();
             return Err(format!(
                 "Cannot read or parse {}. Check the JSON and pool fields; no changes written.",

@@ -260,7 +260,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guest_selection_and_steel_migration_error() {
+    fn guest_selection_and_invalid_guest_error() {
         assert_eq!(
             GuestId::ALL.map(GuestId::as_str),
             cant_protocol::daemon::SUPPORTED_GUEST_LANGUAGES
@@ -270,7 +270,7 @@ mod tests {
         }
         let err = parse("steel").unwrap_err();
         assert!(
-            err.contains("Steel") && err.contains("janet") && err.contains("monty"),
+            err.contains("janet") && err.contains("monty") && err.contains("psychoscript"),
             "{err}"
         );
 
@@ -290,10 +290,10 @@ mod tests {
         assert!(active(GuestId::Monty, GuestId::Janet).is_err());
         assert!(active(GuestId::Janet, GuestId::Monty).is_err());
 
-        let partial = CantConfig {
-            context_parse_error: true,
-            ..Default::default()
-        };
+        let mut partial = CantConfig::default();
+        partial
+            .parse_errors
+            .insert(cant_host::config::ConfigSection::Context);
         assert!(partial.require_full_config(GuestId::Janet).is_err());
         assert!(configured(&CantConfig {
             language: GuestId::Janet,

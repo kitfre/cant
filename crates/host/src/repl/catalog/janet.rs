@@ -3,7 +3,7 @@
 use super::*;
 use crate::executor::janet::RestoreError::{self, Invalid, Mismatch};
 use crate::store::janet::MAX_RESERVATIONS;
-use cant_protocol::runner::{janet::MountId, MountedPrelude};
+use cant_protocol::runner::{checkpoint::MountId, MountedPrelude};
 use serde::{Deserialize, Serialize};
 
 const VERSION: u8 = 2;
@@ -107,6 +107,7 @@ impl CapabilityCatalog {
 }
 
 impl GenerationContracts {
+    #[cfg(test)]
     pub(in crate::repl) fn uses_current_builtins(&self) -> bool {
         self.builtins == Builtins::Current
     }

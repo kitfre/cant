@@ -1,22 +1,23 @@
 //! Private, one-shot admission from the trusted direct launcher only. The
 //! image socket is never a Janet port or part of the execution protocol.
-use crate::{bindings::Registry, mounts::Frozen};
+use crate::{
+    bindings::Registry,
+    checkpoint_io::{
+        executable_sha256, inherited_socket, invalid, receive_raw_start, RawStart, SessionChannel,
+    },
+    mounts::Frozen,
+};
 use cant_host::sessions::encode_janet_mounts;
 use cant_janet_vm::{
     Mode, SaveIssue, Snapshot, SnapshotLimits, Vm, MAX_IMAGE_BYTES, MAX_IMAGE_BYTES_HARD,
 };
 use cant_protocol::runner::checkpoint::{
-    Accepted, Admission, Frontier, Issue, Offer, Outcome, Report, Start, Transfer, FD_ARG,
-    LEGACY_JANET_FD_ARG, MAX_BODY, MAX_BODY_HARD, MAX_MOUNTS, VERSION,
+    Accepted, Issue, Offer, Outcome, Transfer, MAX_BODY, MAX_BODY_HARD, VERSION,
 };
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
-    io::{self, Read, Write},
-    os::{
-        fd::{FromRawFd, RawFd},
-        unix::net::UnixStream,
-    },
+    io,
+    os::unix::net::UnixStream,
     time::{Duration, Instant},
 };
 
@@ -25,142 +26,12 @@ const _: () = assert!(MAX_BODY_HARD == MAX_IMAGE_BYTES_HARD);
 
 pub struct Inherited(UnixStream);
 
-fn invalid() -> io::Error {
-    io::ErrorKind::InvalidData.into()
-}
-
-fn fd_identity(fd: RawFd) -> io::Result<(u64, u64)> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
-    // SAFETY: fstat validates fd in the kernel and initializes st on success.
-    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let st = unsafe { st.assume_init() };
-    #[allow(clippy::unnecessary_cast)]
-    Ok((st.st_dev as u64, st.st_ino as u64))
-}
-
-fn check_peer(fd: RawFd) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let mut peer = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut len = size_of_val(&peer) as libc::socklen_t;
-        // SAFETY: getsockopt validates fd and writes at most len bytes into peer.
-        unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&raw mut peer).cast(),
-                &mut len,
-            ) == 0
-                && len as usize == size_of_val(&peer)
-                && peer.uid == libc::getuid()
-                && peer.pid > 0
-                && peer.pid == libc::getppid()
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut euid: libc::uid_t = 0;
-        let mut egid: libc::gid_t = 0;
-        let mut peer_pid: libc::pid_t = 0;
-        let mut len = size_of_val(&peer_pid) as libc::socklen_t;
-        // SAFETY: getpeereid/getsockopt validate fd and write to valid local outputs.
-        unsafe {
-            libc::getpeereid(fd, &mut euid, &mut egid) == 0
-                && euid == libc::geteuid()
-                && libc::getsockopt(
-                    fd,
-                    libc::SOL_LOCAL,
-                    libc::LOCAL_PEERPID,
-                    (&raw mut peer_pid).cast(),
-                    &mut len,
-                ) == 0
-                && len as usize == size_of_val(&peer_pid)
-                && peer_pid > 0
-                && peer_pid == libc::getppid()
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let mut euid: libc::uid_t = 0;
-        let mut egid: libc::gid_t = 0;
-        // SAFETY: getpeereid validates fd and writes to valid local outputs.
-        unsafe { libc::getpeereid(fd, &mut euid, &mut egid) == 0 && euid == libc::geteuid() }
-    }
-}
-
-/// Check *before* duplicating stdio, so a missing descriptor cannot select
-/// one of the new protocol pipes. Peer credentials identify the socketpair's
-/// creator, not a defence against an intentionally malicious same-uid launcher.
 pub fn inherited() -> io::Result<Option<Inherited>> {
-    let mut args = std::env::args_os().skip(1);
-    let Some(selector) = args.next() else {
-        return Ok(None);
-    };
-    let fd: RawFd = selector
-        .to_str()
-        .and_then(|s| {
-            s.strip_prefix(FD_ARG)
-                .or_else(|| s.strip_prefix(LEGACY_JANET_FD_ARG))
-        })
-        .and_then(|s| s.parse().ok())
-        .filter(|&n| n >= 3)
-        .ok_or_else(invalid)?;
-    if args.next().is_some() {
-        return Err(invalid());
-    }
-    let mut kind: libc::c_int = 0;
-    let mut kind_len = size_of_val(&kind) as libc::socklen_t;
-    // SAFETY: fcntl/getsockopt validate the integer in the kernel. Both
-    // outputs and their lengths refer to correctly sized, writable objects.
-    unsafe {
-        if libc::fcntl(fd, libc::F_GETFD) != 0
-            || libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0
-            || libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_TYPE,
-                (&raw mut kind).cast(),
-                &mut kind_len,
-            ) < 0
-            || kind_len as usize != size_of_val(&kind)
-            || kind != libc::SOCK_STREAM
-            || !check_peer(fd)
-        {
-            return Err(invalid());
-        }
-    }
-    // A duplicate of a standard port is not a separate image channel.
-    let selected = fd_identity(fd)?;
-    for stdio in 0..3 {
-        if selected == fd_identity(stdio)? {
-            return Err(invalid());
-        }
-    }
-    // SAFETY: this is the launcher's inherited, previously non-CLOEXEC
-    // stream, verified above, not a standard port. At this point startup is
-    // single threaded and no protocol files have been opened. Take it once.
-    let socket = unsafe { UnixStream::from_raw_fd(fd) };
-    if !socket.local_addr()?.is_unnamed() || !socket.peer_addr()?.is_unnamed() {
-        return Err(invalid());
-    }
-    Ok(Some(Inherited(socket)))
+    Ok(inherited_socket()?.map(Inherited))
 }
 
 fn offer() -> io::Result<Offer> {
-    let mut hash = Sha256::new();
-    #[cfg(target_os = "linux")]
-    let mut exe = File::open("/proc/self/exe")?;
-    #[cfg(not(target_os = "linux"))]
-    let mut exe = File::open(std::env::current_exe()?)?;
-    io::copy(&mut exe, &mut hash)?;
-    let executable = hash.finalize().into();
+    let executable = executable_sha256()?;
     let (abi, config) = Vm::image_abi();
     let stamp = Sha256::new()
         .chain_update(b"cant-janet-image-v1\0")
@@ -176,53 +47,24 @@ fn offer() -> io::Result<Offer> {
     })
 }
 
-pub struct Channel {
-    socket: UnixStream,
-    launch: u64,
-    attempt: u64,
-    run: u64,
-    deferred: bool,
-    max_body: usize,
-}
+pub struct Channel(SessionChannel);
 
 fn receive_start(
     wire: &mut Transfer<'_>,
     identity: Offer,
 ) -> io::Result<(Accepted, Frozen, Vec<u8>, usize)> {
-    let admission: Admission = wire.receive()?;
-    let launch = admission.launch;
-    let mounts_len = admission.mounts_len as usize;
-    let max_body = match admission.max_body {
-        Some(n) if (1..=MAX_BODY_HARD).contains(&(n as usize)) => n as usize,
-        None => MAX_BODY,
-        Some(_) => return Err(invalid()),
-    };
-    if launch == 0 || admission.offer != identity || !(2..=MAX_MOUNTS).contains(&mounts_len) {
-        return Err(invalid());
-    }
-    let (frontier, length) = match admission.start {
-        Start::Fresh => (Frontier::default(), 0),
-        Start::Restore { frontier, length }
-            if (1..=MAX_BODY_HARD).contains(&(length as usize))
-                && frontier.attempt > 0
-                && frontier.serial <= i32::MAX as u32 =>
-        {
-            (frontier, length as usize)
-        }
-        _ => return Err(invalid()),
-    };
-    let mut preamble = vec![0; mounts_len];
-    wire.read_exact(&mut preamble)?;
-    let mut body = vec![0; length];
-    wire.read_exact(&mut body)?;
-    // Require the parent to close its write half BEFORE native entry.
-    if wire.read(&mut [0])? != 0 {
-        return Err(invalid());
-    }
+    let RawStart {
+        launch,
+        frontier,
+        mounts: expected_mounts,
+        preamble,
+        body,
+        max_body,
+    } = receive_raw_start(wire, identity)?;
     let records = serde_json::from_slice(&preamble).map_err(|_| invalid())?;
     let frozen = Frozen::new(records).map_err(|_| invalid())?;
     let (mounts, canonical) = encode_janet_mounts(frozen.records()).map_err(|_| invalid())?;
-    if canonical != preamble || mounts != admission.mounts {
+    if canonical != preamble || mounts != expected_mounts {
         return Err(invalid());
     }
     Ok((
@@ -269,14 +111,12 @@ impl Inherited {
         *submission = frontier.submission;
         wire.send(&accepted)?;
         Ok((
-            Channel {
-                socket: self.0,
+            Channel(SessionChannel::new(
+                self.0,
                 launch,
-                attempt: frontier.attempt,
-                run: 0,
-                deferred: false,
+                frontier.attempt,
                 max_body,
-            },
+            )),
             frozen,
         ))
     }
@@ -284,60 +124,42 @@ impl Inherited {
 
 impl Channel {
     pub fn note_readonly(&mut self, run_id: &str) -> io::Result<()> {
-        self.run = self.run.checked_add(1).ok_or_else(invalid)?;
-        if run_id != format!("r{}", self.run) {
-            return Err(invalid());
-        }
-        Ok(())
+        self.0.note_readonly(run_id)
     }
 
     pub fn begin(&mut self, run_id: &str) -> io::Result<()> {
-        self.run = self.run.checked_add(1).ok_or_else(invalid)?;
-        if !self.deferred {
-            self.attempt = self.attempt.checked_add(1).ok_or_else(invalid)?;
-        }
-        if run_id != format!("r{}", self.run) {
-            return Err(invalid());
-        }
-        Ok(())
+        self.0.begin(run_id)
     }
 
     pub fn mark_deferred(&mut self) {
-        self.deferred = true;
+        self.0.mark_deferred();
     }
 
     pub fn begin_checkpoint(&mut self, run_id: &str) -> io::Result<()> {
-        if !self.deferred {
-            return Err(invalid());
-        }
-        self.run = self.run.checked_add(1).ok_or_else(invalid)?;
-        if run_id != format!("r{}", self.run) {
-            return Err(invalid());
-        }
-        Ok(())
+        self.0.begin_checkpoint(run_id)
     }
 
     fn save_limits(&self) -> SnapshotLimits {
-        let max_heap_bytes = self
-            .max_body
+        let max_body = self.0.max_body();
+        let max_heap_bytes = max_body
             .saturating_mul(2)
-            .clamp(self.max_body, MAX_IMAGE_BYTES_HARD * 2);
+            .clamp(max_body, MAX_IMAGE_BYTES_HARD * 2);
         SnapshotLimits {
-            max_image_bytes: self.max_body,
+            max_image_bytes: max_body,
             max_heap_bytes,
             ..SnapshotLimits::default()
         }
     }
 
     pub fn save(&mut self, vm: &mut Vm, serial: u32, submission: u64) -> io::Result<()> {
-        let mut wire = Transfer::new(&self.socket, Instant::now() + Duration::from_secs(15));
+        let deadline = Instant::now() + Duration::from_secs(15);
         let limits = self.save_limits();
         let (outcome, body, approx_bytes) =
             match vm.snapshot_with_limits(limits).map_err(|_| invalid())? {
                 Snapshot::Saved {
                     bytes,
                     approx_bytes,
-                } if (1..=self.max_body).contains(&bytes.len()) => (
+                } if (1..=self.0.max_body()).contains(&bytes.len()) => (
                     Outcome::Image {
                         length: bytes.len() as u32,
                     },
@@ -391,20 +213,8 @@ impl Channel {
                     approx_bytes,
                 ),
             };
-        wire.send(&Report {
-            launch: self.launch,
-            run_id: format!("r{}", self.run),
-            frontier: Frontier {
-                attempt: self.attempt,
-                submission,
-                serial,
-            },
-            outcome,
-            approx_bytes,
-        })?;
-        wire.write_all(&body)?;
-        self.deferred = false;
-        Ok(())
+        self.0
+            .send_report(deadline, serial, submission, outcome, approx_bytes, &body)
     }
 }
 
@@ -413,10 +223,10 @@ impl Channel {
 mod tests {
     use super::*;
     use cant_protocol::runner::{
-        janet::{MountId, MAX_HEADER},
+        checkpoint::{Admission, Frontier, MountId, Start, MAX_HEADER, MAX_MOUNTS},
         MountedPrelude, PreludeExport,
     };
-    use std::net::Shutdown;
+    use std::{io::Write, net::Shutdown};
 
     const ID: Offer = Offer {
         version: VERSION,

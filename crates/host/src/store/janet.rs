@@ -5,14 +5,12 @@ mod check;
 mod identity;
 pub(crate) mod modules;
 pub(super) mod sidecar;
-mod switch;
 #[cfg(test)]
 mod tests;
 
 use super::{BlobStore, PersistenceConfig, StateStore, StoreCmd, StoreOp};
 use crate::config::GuestId;
 use crate::now_ms;
-use cant_protocol::daemon::ReplUpgradeAction;
 #[cfg(test)]
 use cant_protocol::runner::checkpoint::MAX_BODY;
 use cant_protocol::runner::{
@@ -30,24 +28,8 @@ pub(crate) const MAX_RESERVATIONS: usize = 512 * 1024;
 const MAX_HEADER: usize = 512;
 const MAX_BLOB_ID: usize = 64;
 const MAX_EVICTED_REASON: usize = 512;
+#[cfg(test)]
 pub(super) const JANET_LANGUAGE: &str = "janet";
-// Private SQL locators only. Never guest IDs, scope identities or seal inputs.
-const BEFORE: &str = "janet:before";
-const AFTER: &str = "janet:after";
-
-pub(super) fn logical_language(key: &str) -> &str {
-    match key {
-        BEFORE | AFTER => JANET_LANGUAGE,
-        _ => key,
-    }
-}
-
-// Both halves stay charged against the normal quota but neither may be
-// auto-evicted while a switch is reversible. All callers alias the row as rc.
-pub(super) const SWITCH_PROTECTED: &str = "(rc.language IN ('janet:before','janet:after') OR
-    (rc.language='janet' AND EXISTS (SELECT 1 FROM repl_checkpoints p
-        WHERE p.language IN ('janet:before','janet:after')
-          AND p.sid=rc.sid AND p.cwd=rc.cwd AND p.home IS rc.home)))";
 
 /// Active grace window (5 min) protecting recently used unowned/standalone
 /// checkpoints from immediate commit-time LRU eviction.
@@ -56,13 +38,13 @@ pub(super) const ACTIVE_UNOWNED_GRACE_MS: u64 = 5 * 60 * 1000;
 type Result<T> = std::result::Result<T, Fault>;
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Fault {
-    #[error("Janet checkpoints require a private persistent store and host key")]
+    #[error("Checkpoints require a private persistent store and host key")]
     Private,
-    #[error("Janet checkpoint store unavailable")]
+    #[error("Checkpoint store unavailable")]
     Store,
-    #[error("Janet workspace scope or revision changed")]
+    #[error("Workspace scope or revision changed")]
     Stale,
-    #[error("Invalid or incompatible Janet checkpoint")]
+    #[error("Invalid or incompatible checkpoint")]
     Invalid,
 }
 impl From<rusqlite::Error> for Fault {
@@ -78,11 +60,11 @@ impl From<std::io::Error> for Fault {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Reason {
-    #[error("Previous Janet execution did not commit a checkpoint")]
+    #[error("Previous execution did not commit a checkpoint")]
     InFlight,
-    #[error("Last Janet state was not durable")]
+    #[error("Last workspace state was not durable")]
     Unavailable,
-    #[error("Invalid or incompatible Janet checkpoint")]
+    #[error("Invalid or incompatible checkpoint")]
     Invalid,
 }
 
@@ -109,16 +91,6 @@ impl Verified {
         (self.0, self.1, self.2)
     }
 }
-
-pub(crate) struct SwitchProof {
-    pub active: Option<(Offer, Verified)>,
-    pub parked: Option<(Offer, Verified)>,
-    pub action: ReplUpgradeAction,
-    pub stamp: [u8; 32],
-    pub commit: SwitchCommit,
-}
-
-pub(crate) use switch::SwitchCommit;
 
 pub(crate) enum Load {
     Empty(Cursor),
@@ -314,7 +286,7 @@ fn collect_evictable_candidates(
     now: u64,
 ) -> Result<Vec<EvictionCandidate>> {
     let grace_cutoff = now.saturating_sub(ACTIVE_UNOWNED_GRACE_MS) as i64;
-    let mut stmt = tx.prepare(&format!(
+    let mut stmt = tx.prepare(
         "SELECT rc.rowid, rc.language, rc.sid, rc.cwd, rc.owner, rc.home, rc.slot, rc.lease,
                 rc.epoch, rc.revision, rc.blob_id, rc.compressed_bytes, rc.last_used_at_ms,
                 s.status,
@@ -332,9 +304,9 @@ fn collect_evictable_candidates(
          LEFT JOIN sessions s ON s.id = rc.owner
          LEFT JOIN channels ch_home ON ch_home.id = rc.home
          LEFT JOIN channels ch_sess ON ch_sess.id = s.channel_id
-         WHERE rc.phase = 'clean' AND NOT {SWITCH_PROTECTED}
+         WHERE rc.phase = 'clean'
          ORDER BY rc.last_used_at_ms ASC, rc.rowid ASC",
-    ))?;
+    )?;
     struct CandidateRow {
         rowid: i64,
         language: String,
@@ -1332,16 +1304,8 @@ impl StateStore {
                 let s = guard.scope();
                 super::delete_checkpoints(
                     tx,
-                    "(language=?1 OR (?1='janet' AND language IN (?5,?6)))
-                     AND sid=?2 AND cwd=?3 AND home IS ?4",
-                    params![
-                        guard.language(),
-                        s.sid,
-                        s.cwd,
-                        s.partition.channel(),
-                        BEFORE,
-                        AFTER
-                    ],
+                    "language=?1 AND sid=?2 AND cwd=?3 AND home IS ?4",
+                    params![guard.language(), s.sid, s.cwd, s.partition.channel()],
                 )
                 .map_err(|_| Fault::Store)
             });

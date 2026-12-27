@@ -3,7 +3,7 @@
 use super::{answer, execute, numbered, workflow, WORKER};
 use cant_host::sessions::{encode_janet_mounts, validate_mounts};
 use cant_lang_janet::JANET;
-use cant_protocol::runner::{janet::*, MountedPrelude, DEFAULT_MAX_PROTOCOL_BYTES};
+use cant_protocol::runner::{checkpoint::*, MountedPrelude, DEFAULT_MAX_PROTOCOL_BYTES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
