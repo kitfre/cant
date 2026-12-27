@@ -21,6 +21,7 @@ pub(crate) enum JanetObservation {
 // this proof but never create or renew one, even for the same native handle.
 pub(super) struct Published {
     id: ReplLaunchId,
+    cwd: String,
     stop: CancellationToken,
 }
 
@@ -29,13 +30,18 @@ impl Published {
         (!self.stop.is_cancelled()).then_some(&self.id)
     }
 
+    pub(super) fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
     pub(super) fn stop_token(&self) -> CancellationToken {
         self.stop.clone()
     }
 
-    pub(super) fn new(id: ReplLaunchId, writer: &CancellationToken) -> Self {
+    pub(super) fn new(id: ReplLaunchId, cwd: String, writer: &CancellationToken) -> Self {
         Self {
             id,
+            cwd,
             stop: writer.child_token(),
         }
     }
@@ -93,19 +99,14 @@ pub(super) fn resolve_guest(
 }
 
 impl SessionEntry {
-    fn janet_launch(
-        &self,
-        sid: &str,
-        id: &ReplLaunchId,
-        language: Language,
-    ) -> Option<&CancellationToken> {
+    fn janet_launch(&self, sid: &str, id: &ReplLaunchId, language: Language) -> Option<&Published> {
         let launch = self.runtime.janet_launch.as_ref()?;
         (self.summary.id == sid
             && language.check_managed_driver(&self.summary.driver).is_ok()
             && &launch.id == id
             && self.runtime.active()
             && !launch.stop.is_cancelled())
-        .then_some(&launch.stop)
+        .then_some(launch)
     }
 }
 
@@ -121,8 +122,8 @@ impl SessionManager {
         worker_driver: &str,
         id: &ReplLaunchId,
     ) -> Result<Language, String> {
-        self.with_launch(sid, id, |session, language, _| {
-            (session.cwd == cwd
+        self.with_launch(sid, id, |session, language, launch| {
+            (launch.cwd() == cwd
                 && language
                     .integration()
                     .managed
@@ -160,8 +161,8 @@ impl SessionManager {
         id: &ReplLaunchId,
         f: impl FnOnce(&CancellationToken) -> T,
     ) -> Result<T, String> {
-        self.with_launch(sid, id, |session, _, stop| {
-            (session.driver == "pi").then(|| f(stop))
+        self.with_launch(sid, id, |session, _, launch| {
+            (session.driver == "pi").then(|| f(&launch.stop))
         })
     }
 
@@ -175,9 +176,9 @@ impl SessionManager {
         target: AdapterScope,
         f: impl FnOnce(&CancellationToken) -> T,
     ) -> Result<T, String> {
-        self.with_launch(sid, id, |session, language, stop| {
+        self.with_launch(sid, id, |session, language, launch| {
             (language.id == guest.id && (target == AdapterScope::Global || session.driver == "pi"))
-                .then(|| f(stop))
+                .then(|| f(&launch.stop))
         })
     }
 
@@ -188,10 +189,10 @@ impl SessionManager {
         cwd: &str,
         id: &ReplLaunchId,
     ) -> Result<(), String> {
-        self.with_launch(sid, id, |session, language, _| {
+        self.with_launch(sid, id, |session, language, launch| {
             (language.integration().managed == Managed::Primary
                 && session.driver == "agy"
-                && session.cwd == cwd)
+                && launch.cwd() == cwd)
                 .then_some(())
         })
     }
@@ -200,7 +201,7 @@ impl SessionManager {
         &self,
         sid: &str,
         id: &ReplLaunchId,
-        f: impl FnOnce(&SessionSummary, Language, &CancellationToken) -> Option<T>,
+        f: impl FnOnce(&SessionSummary, Language, &Published) -> Option<T>,
     ) -> Result<T, String> {
         let stale = "Stale managed REPL launch";
         if !self.janet_launches_enabled() || indirect(sid) {
@@ -210,8 +211,8 @@ impl SessionManager {
         let inner = self.inner.lock().unwrap();
         let entry = inner.sessions.get(sid).ok_or(stale)?;
         let language = self.managed_language(entry.repl_guest)?;
-        let stop = entry.janet_launch(sid, id, language).ok_or(stale)?;
-        f(&entry.summary, language, stop).ok_or_else(|| stale.into())
+        let launch = entry.janet_launch(sid, id, language).ok_or(stale)?;
+        f(&entry.summary, language, launch).ok_or_else(|| stale.into())
     }
 
     #[cfg(test)]
@@ -355,15 +356,11 @@ impl SessionManager {
                 let guest = self
                     .managed_language(entry.repl_guest)
                     .map_err(|_| Fault::Stale)?;
-                if entry.summary.cwd != cwd || guest.id != language {
+                let launch = entry.janet_launch(sid, id, guest).ok_or(Fault::Stale)?;
+                if launch.cwd() != cwd || guest.id != language {
                     return Err(Fault::Stale);
                 }
-                let runtime = Some(
-                    entry
-                        .janet_launch(sid, id, guest)
-                        .ok_or(Fault::Stale)?
-                        .clone(),
-                );
+                let runtime = Some(launch.stop_token());
                 match &entry.summary.channel_id {
                     Some(id) => (
                         Partition::Channel(id.clone()),

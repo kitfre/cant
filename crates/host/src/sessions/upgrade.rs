@@ -173,7 +173,11 @@ mod tests {
             let entry = inner.sessions.get_mut(SID).unwrap();
             entry.summary.status = SessionStatus::Idle;
             let inbox = entry.runtime.attach(None);
-            entry.runtime.janet_launch = Some(janet::Published::new(launch.clone(), &inbox.stop));
+            entry.runtime.janet_launch = Some(janet::Published::new(
+                launch.clone(),
+                entry.summary.cwd.clone(),
+                &inbox.stop,
+            ));
             inbox
         };
         let apply = |target: &UpgradeTarget| mgr.with_upgrade_fence(&room, SID, target, || Ok(()));
@@ -200,7 +204,11 @@ mod tests {
             let mut inner = mgr.inner.lock().unwrap();
             let entry = inner.sessions.get_mut(SID).unwrap();
             let replacement = ReplLaunchId(Uuid::new_v4().to_string());
-            entry.runtime.janet_launch = Some(janet::Published::new(replacement, &inbox.stop));
+            entry.runtime.janet_launch = Some(janet::Published::new(
+                replacement,
+                entry.summary.cwd.clone(),
+                &inbox.stop,
+            ));
         }
         let fresh = mgr.upgrade_target(&room, SID).unwrap();
         assert!(apply(&next).is_err());

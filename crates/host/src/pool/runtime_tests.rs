@@ -2472,3 +2472,126 @@ async fn workspaces_reset_and_target_ref_land_repl_surface() {
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn set_cwd_rejects_bound_pooled_slot_and_standalone_workspace_lease() {
+    let (f, r) = init("git");
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_canon = std::fs::canonicalize(other_dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let (mgr, mut ctx) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+
+    let room = mgr
+        .comms()
+        .open_channel(
+            "cli-demo",
+            &r,
+            crate::comms::OpenChannelOpts {
+                name: Some("pool-cwd".into()),
+                workspaces: vec![cant_protocol::daemon::ChannelWorkspace {
+                    path: r.to_string_lossy().into_owned(),
+                    label: None,
+                    added_by: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+
+    let steward = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("steward".into()),
+            role: cant_protocol::daemon::AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+
+    // 1. Bound pooled worker must be rejected by set_cwd.
+    let bound = sessions
+        .start_pooled(
+            StartSessionOpts {
+                driver: "pi".into(),
+                cwd: r.to_string_lossy().into_owned(),
+                channel: Some(room.clone()),
+                handle: Some("bound-worker".into()),
+                parent_session_id: Some(steward.id.clone()),
+                ..Default::default()
+            },
+            WorkspaceOptions {
+                task: Some("bound cwd test".into()),
+                base_ref: None,
+            },
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &bound.id, SessionStatus::Idle).await;
+    let bound_err = sessions
+        .set_cwd(&bound.id, &other_canon)
+        .await
+        .expect_err("bound pooled session must reject set_cwd");
+    assert!(
+        bound_err.contains("pooled workspace slot"),
+        "unexpected error: {bound_err}"
+    );
+
+    // 2. Unpooled session holding a standalone workspaces/acquire lease must be rejected,
+    //    and once the lease is released, set_cwd succeeds cleanly.
+    let plain = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room),
+            handle: Some("lease-holder".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &plain.id, SessionStatus::Idle).await;
+
+    ctx.session_id = plain.id.clone();
+    ctx.cwd = r.clone();
+    let grant = call(
+        &ctx,
+        "workspaces_acquire",
+        json!({ "repo": r, "task": "standalone cwd guard" }),
+    )
+    .await;
+    let slot_id = grant["slotId"].as_str().unwrap().to_string();
+    let lease_id = grant["leaseId"].as_str().unwrap().to_string();
+
+    let lease_err = sessions
+        .set_cwd(&plain.id, &other_canon)
+        .await
+        .expect_err("session with standalone acquired lease must reject set_cwd");
+    assert!(
+        lease_err.contains("pooled workspace slot"),
+        "unexpected error: {lease_err}"
+    );
+
+    call(
+        &ctx,
+        "workspaces_release",
+        json!({ "slotId": slot_id, "leaseId": lease_id }),
+    )
+    .await;
+
+    let (migrated, mode) = sessions.set_cwd(&plain.id, &other_canon).await.unwrap();
+    assert_eq!(mode, cant_protocol::daemon::CwdSwitchMode::DeferredOnWake);
+    assert_eq!(migrated.cwd, other_canon);
+    assert_eq!(migrated.status, SessionStatus::Hibernated);
+
+    mgr.shutdown().await;
+}

@@ -1482,6 +1482,12 @@ pub(crate) async fn dispatch_rpc<'a>(
                 Err(message) => DaemonResponse::Error { message },
             }
         }
+        DaemonRequest::SessionSetCwd { session_id, cwd } => {
+            match manager.sessions().set_cwd(&session_id, &cwd).await {
+                Ok((session, mode)) => DaemonResponse::SessionCwdSet { session, mode },
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
         DaemonRequest::SessionReset { session_id } => {
             let sessions = Arc::clone(manager.sessions());
             match tokio::task::spawn_blocking(move || sessions.reset_session(&session_id)).await {
@@ -5223,6 +5229,21 @@ pub(crate) mod tests {
             DaemonEvent::SessionUpdated { ref session }
                 if session.id == "sess_dead"
                     && session.model.as_deref() == Some("fixture-switched")
+        ));
+
+        let target_cwd = tempfile::tempdir().unwrap();
+        // Stopped sessions must reject SessionSetCwd cleanly.
+        let stopped_cwd_resp = rpc(
+            &manager,
+            &DaemonRequest::SessionSetCwd {
+                session_id: "sess_dead".into(),
+                cwd: target_cwd.path().to_string_lossy().into_owned(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            stopped_cwd_resp,
+            DaemonResponse::Error { ref message } if message.contains("stopped")
         ));
 
         let resp = rpc(

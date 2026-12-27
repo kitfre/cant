@@ -828,6 +828,14 @@ pub enum ModelSwitchMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum CwdSwitchMode {
+    Unchanged,
+    DeferredOnWake,
+    DeferredAfterTurn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReplUpgradeAction {
     Upgrade,
     Restore,
@@ -1757,6 +1765,10 @@ pub enum DaemonRequest {
         #[serde(default)]
         force: bool,
     },
+    SessionSetCwd {
+        session_id: String,
+        cwd: String,
+    },
     SessionReset {
         session_id: String,
     },
@@ -2445,6 +2457,10 @@ pub enum DaemonResponse {
     SessionModelSet {
         session: SessionSummary,
         mode: ModelSwitchMode,
+    },
+    SessionCwdSet {
+        session: SessionSummary,
+        mode: CwdSwitchMode,
     },
     SessionReset {
         session: SessionSummary,

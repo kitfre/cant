@@ -302,6 +302,13 @@ pub enum StoreOp {
         active_checkpoint_id: String,
         updated_at: u64,
     },
+    SetSessionCwd {
+        session_id: String,
+        cwd: String,
+        active_checkpoint_id: String,
+        deferred: bool,
+        updated_at: u64,
+    },
     SetPendingRotation {
         session_id: String,
         checkpoint_id: Option<String>,
@@ -2249,6 +2256,59 @@ fn apply_op_collecting(
                 )
                 .map_err(|e| format!("rotate session {session_id}: {e}"))?;
             require_one(n, "rotate session")?;
+        }
+        StoreOp::SetSessionCwd {
+            session_id,
+            cwd,
+            active_checkpoint_id,
+            deferred,
+            updated_at,
+        } => {
+            let cp_owned: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM context_checkpoints WHERE id = ?1 AND session_id = ?2",
+                    params![active_checkpoint_id, session_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("verify cwd checkpoint {active_checkpoint_id}: {e}"))?;
+            if cp_owned.is_none() {
+                return Err(format!(
+                    "Unknown or unowned checkpoint '{active_checkpoint_id}' for session '{session_id}'."
+                ));
+            }
+            let n = if *deferred {
+                conn.execute(
+                    "UPDATE sessions
+                     SET cwd = ?2,
+                         driver_handle_json = NULL,
+                         active_checkpoint_id = ?3,
+                         checkpoint_seed_pending = 1,
+                         pending_rotation_cp_id = ?3,
+                         updated_at = ?4
+                     WHERE id = ?1 AND status != 'stopped'",
+                    params![session_id, cwd, active_checkpoint_id, *updated_at as i64],
+                )
+            } else {
+                conn.execute(
+                    "UPDATE sessions
+                     SET cwd = ?2,
+                         status = 'hibernated',
+                         driver_handle_json = NULL,
+                         context_usage_json = NULL,
+                         resume_mode = NULL,
+                         last_error = NULL,
+                         interrupted_turn_seq = NULL,
+                         active_checkpoint_id = ?3,
+                         checkpoint_seed_pending = 1,
+                         pending_rotation_cp_id = NULL,
+                         updated_at = ?4
+                     WHERE id = ?1 AND status != 'stopped'",
+                    params![session_id, cwd, active_checkpoint_id, *updated_at as i64],
+                )
+            }
+            .map_err(|e| format!("set session cwd {session_id}: {e}"))?;
+            require_one(n, "set session cwd")?;
         }
         StoreOp::SetPendingRotation {
             session_id,

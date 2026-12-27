@@ -236,6 +236,30 @@ impl Capability for SessionsSetModel {
     }
 }
 
+struct SessionsSetCwd {
+    meta: CapabilityMeta,
+}
+#[async_trait]
+impl Capability for SessionsSetCwd {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let session_id = req_str(&args, "sessionId", "sessions/set-cwd")?;
+        authorize(ctx, session_id)?;
+        let cwd = req_str(&args, "cwd", "sessions/set-cwd")?;
+        let (session, mode) = ctx
+            .sessions
+            .set_cwd(session_id, cwd)
+            .await
+            .map_err(|e| CapabilityError::exec("SessionError", e))?;
+        Ok(json!({
+            "session": session,
+            "mode": mode,
+        }))
+    }
+}
+
 struct SessionsRemove {
     meta: CapabilityMeta,
 }
@@ -680,6 +704,32 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             arguments: Arguments::positional(&["sessionId", "model"]),
+        },
+    }));
+
+    catalog.register(Arc::new(SessionsSetCwd {
+        meta: CapabilityMeta {
+            tool_name: "__cant_sessions_set_cwd".into(),
+            api_path: vec!["sessions".into(), "setCwd".into()],
+            description: "Change an interactive session's working directory, materializing a checkpoint and detaching immediately or at end-of-turn when running.".into(),
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["sessionId", "cwd"],
+                "properties": {
+                    "sessionId": { "type": "string", "description": "Session ID whose working directory to change." },
+                    "cwd": { "type": "string", "description": "Existing absolute directory path." }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["session", "mode"],
+                "properties": {
+                    "session": session_summary_schema(),
+                    "mode": { "type": "string", "enum": ["unchanged", "deferred_on_wake", "deferred_after_turn"] }
+                }
+            }),
+            arguments: Arguments::positional(&["sessionId", "cwd"]),
         },
     }));
 

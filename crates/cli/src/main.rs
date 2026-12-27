@@ -239,6 +239,11 @@ enum Commands {
         #[arg(long)]
         all: bool,
     },
+    /// Inspect and manage interactive sessions
+    Sessions {
+        #[command(subcommand)]
+        action: Option<SessionsCommand>,
+    },
     /// Inspect and manage agent communication channels
     Channels {
         /// Optional session ID (required to inspect direct threads)
@@ -351,6 +356,19 @@ enum JobsCommand {
     },
     /// Cancel a running job by ID
     Cancel { id: String },
+}
+
+#[derive(Subcommand)]
+enum SessionsCommand {
+    /// List interactive sessions (default)
+    List,
+    /// Change an interactive session's working directory
+    SetCwd {
+        /// Session ID to migrate
+        session_id: String,
+        /// Target existing directory path
+        cwd: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -769,6 +787,84 @@ async fn run(cli: Cli) -> Result<(), String> {
                 Err(e) => Err(e),
             }
         }
+        Commands::Sessions { action } => match action.unwrap_or(SessionsCommand::List) {
+            SessionsCommand::List => {
+                match send_endpoint_request(&endpoint, &DaemonRequest::ListSessions, None).await {
+                    Ok(DaemonResponse::Sessions { sessions, .. }) => {
+                        if sessions.is_empty() {
+                            println!("No sessions.");
+                        } else {
+                            for s in sessions {
+                                let handle = s.handle.as_deref().unwrap_or("-");
+                                let ch = s.channel_id.as_deref().unwrap_or("-");
+                                println!(
+                                    "{:<18} {:<11} {:<8} {:<14} {:<8} {}",
+                                    s.id,
+                                    format!("{:?}", s.status).to_lowercase(),
+                                    s.driver,
+                                    handle,
+                                    ch,
+                                    s.cwd
+                                );
+                            }
+                        }
+                        Ok(())
+                    }
+                    Ok(DaemonResponse::Error { message }) => Err(message),
+                    Ok(_) => Err("Unexpected daemon response.".into()),
+                    Err(e) => Err(e),
+                }
+            }
+            SessionsCommand::SetCwd { session_id, cwd } => {
+                let resolved = if cwd.is_absolute() {
+                    cwd
+                } else {
+                    if is_remote_url {
+                        return Err(
+                            "Target cwd must be an absolute path when targeting a remote --url."
+                                .into(),
+                        );
+                    }
+                    std::env::current_dir()
+                        .map_err(|e| format!("Cannot read current directory: {e}"))?
+                        .join(cwd)
+                };
+                let cwd_str = resolved
+                    .to_str()
+                    .ok_or_else(|| "Target cwd must be valid UTF-8.".to_owned())?
+                    .to_owned();
+                match send_endpoint_request(
+                    &endpoint,
+                    &DaemonRequest::SessionSetCwd {
+                        session_id,
+                        cwd: cwd_str,
+                    },
+                    None,
+                )
+                .await
+                {
+                    Ok(DaemonResponse::SessionCwdSet { session, mode }) => {
+                        let mode_str = match mode {
+                            cant_protocol::daemon::CwdSwitchMode::Unchanged => "unchanged",
+                            cant_protocol::daemon::CwdSwitchMode::DeferredOnWake => {
+                                "deferred_on_wake"
+                            }
+                            cant_protocol::daemon::CwdSwitchMode::DeferredAfterTurn => {
+                                "deferred_after_turn"
+                            }
+                        };
+                        println!(
+                            "Updated {} cwd to {} ({mode_str}).",
+                            session.id, session.cwd
+                        );
+                        Ok(())
+                    }
+                    Ok(DaemonResponse::Error { message }) => Err(message),
+                    Ok(_) => Err("Unexpected daemon response.".into()),
+                    Err(e) => Err(e),
+                }
+            }
+        },
         Commands::Channels { session, action } => {
             match action.unwrap_or(ChannelsCommand::List { all: false }) {
                 ChannelsCommand::List { all } => {

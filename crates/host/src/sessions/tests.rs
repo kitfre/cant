@@ -1,3 +1,5 @@
+mod set_cwd;
+
 use super::*;
 use crate::capability::{CallContext, CapabilityCatalog, FileCoverageLedger};
 use crate::comms::{env::CasExpectation, FailReason, OpenChannelOpts};
@@ -1820,9 +1822,9 @@ async fn private_room_only_admin_can_invite_and_steward_slot_is_exclusive() {
     let sessions = cap("list").call(&ctx, json!({})).await.unwrap();
     assert_eq!(sessions["sessions"], json!([]));
     assert_eq!(sessions["pendingPermissions"], json!([]));
-    for op in ["prompt", "rename", "setModel", "stop", "remove"] {
+    for op in ["prompt", "rename", "setModel", "setCwd", "stop", "remove"] {
         let args = json!({
-            "sessionId": invited.id, "handle": "outsider", "prompt": "check", "model": "other"
+            "sessionId": invited.id, "handle": "outsider", "prompt": "check", "model": "other", "cwd": "/tmp"
         });
         let res = cap(op).call(&ctx, args).await;
         assert!(res.is_err(), "{op}");
@@ -7536,7 +7538,11 @@ done
             })
             .unwrap(),
         ));
-        entry.runtime.janet_launch = Some(janet::Published::new(id.clone(), &inbox.stop));
+        entry.runtime.janet_launch = Some(janet::Published::new(
+            id.clone(),
+            entry.summary.cwd.clone(),
+            &inbox.stop,
+        ));
         (inbox, id)
     }
 
@@ -7726,7 +7732,11 @@ done
             let mut inner = mgr.inner.lock().unwrap();
             let entry = inner.sessions.get_mut(CHIEF).unwrap();
             mgr.check_janet_entry(entry, None).unwrap();
-            entry.runtime.janet_launch = Some(janet::Published::new(launch.clone(), &writer.stop));
+            entry.runtime.janet_launch = Some(janet::Published::new(
+                launch.clone(),
+                entry.summary.cwd.clone(),
+                &writer.stop,
+            ));
         }
         assert!(matches!(rpc(&repl, &request).await, DaemonResponse::Ok));
         assert!(repl.list_workspaces().await.is_empty());

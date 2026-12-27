@@ -58,9 +58,9 @@ use crate::pool::runtime::{redact, PoolRuntime, SettlementRx, STOP_SETTLE_TIMEOU
 use crate::store::{CompactionCeilingKey, CompactionCeilingRow, SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
     AgentRole, Backend, BackendChange, BackendPin, BackendSettings, CatalogModel, ChannelMessage,
-    ChannelSummary, CompactionCeilingSource, ContextUsage, ContextUsageSource, DaemonEvent,
-    HarnessKind, ModelOption, ModelSwitchMode, PermissionRequest, ReplToolResponse, ResumeMode,
-    SessionActivityRecord, SessionStatus, SessionSummary, SessionTurn, TurnMetrics,
+    ChannelSummary, CompactionCeilingSource, ContextUsage, ContextUsageSource, CwdSwitchMode,
+    DaemonEvent, HarnessKind, ModelOption, ModelSwitchMode, PermissionRequest, ReplToolResponse,
+    ResumeMode, SessionActivityRecord, SessionStatus, SessionSummary, SessionTurn, TurnMetrics,
 };
 use cant_protocol::display::Display;
 use serde_json::Value;
@@ -247,6 +247,23 @@ enum SessionCommand {
     Rotate {
         checkpoint_id: String,
     },
+    SetCwd {
+        cwd: String,
+        reply: oneshot::Sender<SetCwdResult>,
+    },
+}
+
+type SetCwdResult = Result<(SessionSummary, CwdSwitchMode), String>;
+
+struct KeptLiveSetCwd {
+    proc: InteractiveBackend,
+    push_guard: Option<PushGuard>,
+    result: SetCwdResult,
+}
+
+enum LiveSetCwdOutcome {
+    Detached(Box<SetCwdResult>),
+    Kept(Box<KeptLiveSetCwd>),
 }
 
 enum RestartReason {
@@ -259,7 +276,8 @@ enum RestartReason {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingRotation {
-    pub checkpoint_id: String,
+    pub checkpoint_id: Option<String>,
+    pub cwd_change: bool,
 }
 
 struct PendingPermission {
@@ -1407,15 +1425,19 @@ impl SessionManager {
             row.summary = updated.clone();
             row
         });
+        let keep_cwd_rotation = entry
+            .pending_rotation
+            .as_ref()
+            .is_some_and(|p| p.cwd_change);
         let commit = |notice: Option<StoreOp>| {
             if let Some(store) = &self.store {
-                let mut ops = vec![
-                    StoreOp::UpsertSession(Box::new(row.clone().unwrap())),
-                    StoreOp::SetPendingRotation {
+                let mut ops = vec![StoreOp::UpsertSession(Box::new(row.clone().unwrap()))];
+                if !keep_cwd_rotation {
+                    ops.push(StoreOp::SetPendingRotation {
                         session_id: session_id.into(),
                         checkpoint_id: None,
-                    },
-                ];
+                    });
+                }
                 ops.extend(notice);
                 store.commit(StoreOp::Atomic(ops))?;
             }
@@ -1430,7 +1452,9 @@ impl SessionManager {
         }
         let entry = inner.sessions.get_mut(session_id).unwrap();
         entry.runtime.auto_paused = true;
-        entry.pending_rotation = None;
+        if !keep_cwd_rotation {
+            entry.pending_rotation = None;
+        }
         entry.summary = updated;
         if let Some(metrics) = completed_metrics {
             entry.summary.last_turn_metrics = Some(metrics.clone());
@@ -1495,6 +1519,7 @@ impl SessionManager {
                 entry.checkpoint_seed_pending,
             );
             entry.summary.status = SessionStatus::Hibernated;
+            entry.pending_rotation = None;
             entry.change_model(switched_driver, target_model.clone());
             if restore_checkpoint_seed {
                 entry.checkpoint_seed_pending = true;
@@ -1505,6 +1530,12 @@ impl SessionManager {
                 entry.imported_through.is_some(),
             );
             entry.persist(mgr.store.as_deref());
+            if let Some(ref store) = mgr.store {
+                store.send(StoreOp::SetPendingRotation {
+                    session_id: session_id.to_owned(),
+                    checkpoint_id: None,
+                });
+            }
             (prev_state, live.overflow)
         };
         let mut all_queued = Reservations::new();
@@ -1797,6 +1828,30 @@ impl SessionManager {
             .sessions
             .get_mut(session_id)
             .and_then(|e| e.pending_rotation.take())
+    }
+
+    fn take_pending_cwd_rotation(&self, session_id: &str) -> Option<PendingRotation> {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(session_id)
+            .and_then(|e| {
+                e.pending_rotation
+                    .as_ref()
+                    .is_some_and(|p| p.cwd_change)
+                    .then(|| e.pending_rotation.take())
+                    .flatten()
+            })
+    }
+
+    fn cwd_diverged(&self, session_id: &str, launch_cwd: &Path) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(session_id)
+            .is_some_and(|e| Path::new(&e.summary.cwd) != launch_cwd)
     }
 
     #[cfg(test)]
@@ -2205,7 +2260,13 @@ impl SessionManager {
                     checkpoint_id: Some(checkpoint_id.clone()),
                 })?;
             }
-            entry.pending_rotation = Some(PendingRotation { checkpoint_id });
+            entry.pending_rotation = Some(PendingRotation {
+                checkpoint_id: Some(checkpoint_id),
+                cwd_change: entry
+                    .pending_rotation
+                    .as_ref()
+                    .is_some_and(|p| p.cwd_change),
+            });
             return Ok(true);
         }
         // If live and idle, reserve durably first and then enqueue a Rotate command onto the inbox.
@@ -2272,7 +2333,7 @@ impl SessionManager {
         mgr: &Arc<Self>,
         session_id: &str,
         runtime_gen: u64,
-        cp_id: String,
+        cp_id: Option<String>,
         is_manual: bool,
         proc: InteractiveBackend,
         push_guard: Option<PushGuard>,
@@ -2285,7 +2346,7 @@ impl SessionManager {
         // `proc.shutdown()`. This prevents any concurrent `UpsertSession` (e.g. `rename_session`)
         // during delayed shutdown from persisting stale pre-rotation state, and guarantees an
         // idle-boundary manual Rotate is never discarded in favor of an auto-checkpoint.
-        {
+        let pending_cwds = {
             let mut gate = mgr.gate();
             if !mgr.continuing(&mut gate) {
                 return Ok(());
@@ -2318,25 +2379,27 @@ impl SessionManager {
             let mut target_cp_id = cp_id;
             if !is_manual {
                 if let Some(pending) = entry.pending_rotation.as_ref() {
-                    target_cp_id = pending.checkpoint_id.clone();
+                    if pending.checkpoint_id.is_some() {
+                        target_cp_id = pending.checkpoint_id.clone();
+                    }
                 }
                 for admitted in &drained_cmd {
                     if let SessionCommand::Rotate { checkpoint_id } = &admitted.command {
-                        target_cp_id = checkpoint_id.clone();
+                        target_cp_id = Some(checkpoint_id.clone());
                     }
                 }
                 if let Some(live) = entry.runtime.live.as_ref() {
                     for admitted in &live.overflow {
                         if let SessionCommand::Rotate { checkpoint_id } = &admitted.command {
-                            target_cp_id = checkpoint_id.clone();
+                            target_cp_id = Some(checkpoint_id.clone());
                         }
                     }
                 }
             }
-            if let Some(ref store) = mgr.store {
+            if let (Some(store), Some(cp_id)) = (mgr.store.as_ref(), target_cp_id.as_ref()) {
                 if let Err(err) = store.commit(StoreOp::RotateSession {
                     session_id: session_id.to_owned(),
-                    active_checkpoint_id: target_cp_id.clone(),
+                    active_checkpoint_id: cp_id.clone(),
                     updated_at: now_ms(),
                 }) {
                     if !drained_cmd.is_empty() {
@@ -2357,28 +2420,35 @@ impl SessionManager {
             entry.summary.resume_mode = None;
             entry.resume_mode = None;
             entry.sample_origin = None;
-            entry.summary.active_checkpoint_id = Some(target_cp_id.clone());
             let mut cp_digest_rev = None;
-            if let Some(ref store) = mgr.store {
-                if let Ok(Some(cp)) = store.get_context_checkpoint(&target_cp_id) {
-                    if cp.session_id == session_id {
-                        cp_digest_rev = cp.digest_rev;
-                        entry.summary.last_checkpoint_stats = Some(cp.telemetry());
+            if let Some(ref cp_id) = target_cp_id {
+                entry.summary.active_checkpoint_id = Some(cp_id.clone());
+                if let Some(ref store) = mgr.store {
+                    if let Ok(Some(cp)) = store.get_context_checkpoint(cp_id) {
+                        if cp.session_id == session_id {
+                            cp_digest_rev = cp.digest_rev;
+                            entry.summary.last_checkpoint_stats = Some(cp.telemetry());
+                        }
                     }
                 }
+                entry.checkpoint_seed_pending = true;
             }
             let room = entry.summary.channel_id.clone();
-            entry.checkpoint_seed_pending = true;
             entry.pending_rotation = None;
             let mut saved = Reservations::new();
+            let mut pending_cwds = Vec::new();
             for admitted in drained_cmd {
-                if !matches!(admitted.command, SessionCommand::Rotate { .. }) {
-                    saved.push_back(admitted);
+                match admitted.command {
+                    SessionCommand::Rotate { .. } => {}
+                    SessionCommand::SetCwd { cwd, reply } => pending_cwds.push((cwd, reply)),
+                    _ => saved.push_back(admitted),
                 }
             }
             for admitted in live.overflow {
-                if !matches!(admitted.command, SessionCommand::Rotate { .. }) {
-                    saved.push_back(admitted);
+                match admitted.command {
+                    SessionCommand::Rotate { .. } => {}
+                    SessionCommand::SetCwd { cwd, reply } => pending_cwds.push((cwd, reply)),
+                    _ => saved.push_back(admitted),
                 }
             }
             entry.runtime.rotating_handoff = (!saved.is_empty()).then_some(saved);
@@ -2387,9 +2457,14 @@ impl SessionManager {
                 mgr.comms
                     .reconcile_watches_on_rotation(session_id, room_id, cp_digest_rev);
             }
-        }
+            pending_cwds
+        };
         let _ = proc.shutdown().await;
         drop(push_guard);
+        for (queued_cwd, queued_reply) in pending_cwds {
+            let res = mgr.set_cwd(session_id, &queued_cwd).await;
+            let _ = queued_reply.send(res);
+        }
         let mut gate = mgr.gate();
         if !mgr.continuing(&mut gate) {
             return Ok(());
@@ -4041,6 +4116,7 @@ impl SessionManager {
             entry.summary.cwd = summary.cwd;
             entry.summary.status = SessionStatus::Starting;
             entry.summary.last_error = None;
+            entry.pending_rotation = None;
             let adopted_handoff = entry.runtime.rotating_handoff.take();
             let inbox = entry
                 .runtime
@@ -4444,7 +4520,11 @@ impl SessionManager {
                         if handle_json.is_some() {
                             entry.set_driver_handle(handle_json.clone());
                             if let Some(id) = spawn_env.launch {
-                                entry.runtime.janet_launch = Some(janet::Published::new(id, &stop));
+                                entry.runtime.janet_launch = Some(janet::Published::new(
+                                    id,
+                                    cwd_path.to_string_lossy().into_owned(),
+                                    &stop,
+                                ));
                             }
                         }
                         if let Some(m) = init_outcome.model {
@@ -4681,7 +4761,7 @@ impl SessionManager {
                     let context = if let Some(seed) = pending_failover_seed.take() {
                         consumed_checkpoint_seed = Some(seed.clone());
                         Some(seed)
-                    } else if !recovery {
+                    } else if !recovery && !mgr.cwd_diverged(&session_id, &cwd_path) {
                         match mgr.consume_pending_checkpoint_seed(&session_id) {
                             Ok(Some(seed)) => {
                                 seed_delivered_this_handle = true;
@@ -5068,7 +5148,9 @@ impl SessionManager {
                                                 before: stamp.before,
                                             }),
                                         };
-                                        if target_driver == current_driver {
+                                        if target_driver == current_driver
+                                            && !mgr.cwd_diverged(&session_id, &cwd_path)
+                                        {
                                             if let InteractiveBackend::Agy(agy) = &mut proc {
                                                 match agy.set_model(&target_model, &stop).await {
                                                     Ok(outcome) => {
@@ -5162,6 +5244,35 @@ impl SessionManager {
                                                             Some(stamp),
                                                             Some(metrics),
                                                         );
+                                                        if let Some(pending) = mgr
+                                                            .take_pending_cwd_rotation(&session_id)
+                                                        {
+                                                            match Self::perform_deferred_rotation(
+                                                                mgr,
+                                                                &session_id,
+                                                                runtime_gen,
+                                                                pending.checkpoint_id,
+                                                                true,
+                                                                proc,
+                                                                push_guard,
+                                                                &stop,
+                                                                ticket,
+                                                                &mut cmd_rx,
+                                                            )
+                                                            .await
+                                                            {
+                                                                Ok(()) => return,
+                                                                Err(err_box) => {
+                                                                    let (kept_proc, kept_push, err) =
+                                                                        *err_box;
+                                                                    eprintln!(
+                                                                        "cant cwd rotation failed after quota failover reject for {session_id}: {err}"
+                                                                    );
+                                                                    proc = kept_proc;
+                                                                    push_guard = kept_push;
+                                                                }
+                                                            }
+                                                        }
                                                         continue;
                                                     }
                                                     Err(SetModelError::Transport(err)) => {
@@ -5291,6 +5402,33 @@ impl SessionManager {
                             }
                             turns_on_handle = turns_on_handle.saturating_add(1);
                             if !renew && mgr.coordination_paused(&session_id) {
+                                if let Some(pending) = mgr.take_pending_cwd_rotation(&session_id) {
+                                    match Self::perform_deferred_rotation(
+                                        mgr,
+                                        &session_id,
+                                        runtime_gen,
+                                        pending.checkpoint_id,
+                                        true,
+                                        proc,
+                                        push_guard,
+                                        &stop,
+                                        ticket,
+                                        &mut cmd_rx,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => return,
+                                        Err(err_box) => {
+                                            let (kept_proc, kept_push, err) = *err_box;
+                                            eprintln!(
+                                                "cant cwd rotation failed after quota pause for {session_id}: {err}"
+                                            );
+                                            proc = kept_proc;
+                                            push_guard = kept_push;
+                                            continue;
+                                        }
+                                    }
+                                }
                                 continue;
                             }
                             let manual_cp = mgr.take_pending_rotation(&session_id);
@@ -5341,7 +5479,7 @@ impl SessionManager {
                                                 )
                                                 .await
                                             {
-                                                Ok(Some(cp)) => Some(cp.id),
+                                                Ok(Some(cp)) => Some(Some(cp.id)),
                                                 Ok(None) => None,
                                                 Err(e) => {
                                                     eprintln!(
@@ -5462,7 +5600,7 @@ impl SessionManager {
                         mgr,
                         &session_id,
                         runtime_gen,
-                        checkpoint_id,
+                        Some(checkpoint_id),
                         true,
                         proc,
                         push_guard,
@@ -5478,6 +5616,37 @@ impl SessionManager {
                             eprintln!("cant idle rotation failed for {session_id}: {err}");
                             proc = kept_proc;
                             push_guard = kept_push;
+                        }
+                    }
+                }
+                SessionCommand::SetCwd { cwd, reply } => {
+                    ticket.set(DrainPhase::Running, None);
+                    match Self::perform_live_set_cwd(
+                        mgr,
+                        &session_id,
+                        runtime_gen,
+                        cwd,
+                        proc,
+                        push_guard,
+                        &stop,
+                        ticket,
+                        &mut cmd_rx,
+                    )
+                    .await
+                    {
+                        LiveSetCwdOutcome::Detached(result) => {
+                            let _ = reply.send(*result);
+                            return;
+                        }
+                        LiveSetCwdOutcome::Kept(kept) => {
+                            let KeptLiveSetCwd {
+                                proc: kept_proc,
+                                push_guard: kept_push,
+                                result,
+                            } = *kept;
+                            proc = kept_proc;
+                            push_guard = kept_push;
+                            let _ = reply.send(result);
                         }
                     }
                 }
@@ -6074,6 +6243,637 @@ impl SessionManager {
         }
     }
 
+    fn validate_set_cwd_path(&self, raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Session working directory (cwd) cannot be empty.".into());
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute() {
+            return Err(format!(
+                "Session working directory must be an absolute path: '{trimmed}'"
+            ));
+        }
+        let meta = std::fs::metadata(path).map_err(|e| {
+            format!("Working directory '{trimmed}' does not exist or is inaccessible: {e}")
+        })?;
+        if !meta.is_dir() {
+            return Err(format!(
+                "Working directory path is not a directory: '{trimmed}'"
+            ));
+        }
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|e| format!("Cannot canonicalize working directory '{trimmed}': {e}"))?;
+        let canonical_str = canonical
+            .to_str()
+            .ok_or_else(|| format!("Working directory path must be valid UTF-8: '{trimmed}'"))?
+            .to_owned();
+        if canonical_str.len() > 4096 {
+            return Err("Working directory path exceeds 4096 bytes.".into());
+        }
+        self.pool.reject_bare(&canonical)?;
+        Ok(canonical_str)
+    }
+
+    fn check_set_cwd_entry(&self, entry: &SessionEntry, new_cwd: &str) -> Result<(), String> {
+        if entry.summary.status == SessionStatus::Stopped {
+            return Err("Cannot change cwd of a stopped session.".into());
+        }
+        if entry.summary.status == SessionStatus::Starting {
+            return Err(
+                "Cannot change cwd while session is starting; wait for initialization to finish."
+                    .into(),
+            );
+        }
+        if entry.imported_through.is_some() {
+            return Err(
+                "Cannot change cwd of an imported native session; imported sessions require their native handle."
+                    .into(),
+            );
+        }
+        if self.pool.has_workspace_lease(&entry.summary.id) {
+            return Err(
+                "Cannot change cwd while session holds an active or bound pooled workspace slot."
+                    .into(),
+            );
+        }
+        let language = self.managed_language(entry.repl_guest)?;
+        let mut preview = entry.summary.clone();
+        preview.cwd = new_cwd.to_owned();
+        self.check_janet_summary(language, &preview, None)?;
+        Ok(())
+    }
+
+    async fn materialize_cwd_checkpoint(
+        &self,
+        session_id: &str,
+        channel_id: Option<&str>,
+        parent_cp_id: Option<String>,
+    ) -> Result<Option<crate::store::context::ContextCheckpoint>, String> {
+        let Some(ref store) = self.store else {
+            return Ok(None);
+        };
+        let cfg = self.context_config_policy();
+        let pins = self.snapshot_pins(session_id);
+        let (digest_rev, digest_snapshot) = channel_id
+            .map(|ch| self.comms.room_digest_info(ch))
+            .unwrap_or((None, None));
+        let created_at_ms = now_ms();
+        let build_req = |max_seed_tokens: usize| crate::store::context::CreateCheckpointRequest {
+            session_id: session_id.to_owned(),
+            channel_id: channel_id.map(ToOwned::to_owned),
+            parent_cp_id: parent_cp_id.clone(),
+            since_cp_id: parent_cp_id.clone(),
+            brief: String::new(),
+            pins: pins.clone(),
+            digest_rev,
+            digest_snapshot: digest_snapshot.clone(),
+            brief_source: None,
+            recent_full_frames: cfg.context.recent_full_frames,
+            max_seed_tokens,
+            trigger: crate::store::context::CheckpointTrigger::Manual,
+            created_at_ms,
+        };
+        let store_clone = Arc::clone(store);
+        let default_budget = cfg.context.max_seed_tokens;
+        let max_budget = crate::store::context::MAX_SEED_BYTES / 4;
+        let req = build_req(default_budget);
+        let first = tokio::task::spawn_blocking(move || store_clone.create_context_checkpoint(req))
+            .await
+            .map_err(|e| format!("cwd checkpoint worker join error: {e}"))?;
+        match first {
+            Ok(cp) => Ok(Some(cp)),
+            Err(err) if err.contains("Context budget exceeded") && default_budget < max_budget => {
+                let store_clone = Arc::clone(store);
+                let retry_req = build_req(max_budget);
+                let cp = tokio::task::spawn_blocking(move || {
+                    store_clone.create_context_checkpoint(retry_req)
+                })
+                .await
+                .map_err(|e| format!("cwd checkpoint worker join error: {e}"))??;
+                Ok(Some(cp))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn perform_live_set_cwd(
+        mgr: &Arc<Self>,
+        session_id: &str,
+        runtime_gen: u64,
+        new_cwd: String,
+        proc: InteractiveBackend,
+        push_guard: Option<PushGuard>,
+        stop: &CancellationToken,
+        ticket: Ticket,
+        cmd_rx: &mut mpsc::Receiver<Admitted>,
+    ) -> LiveSetCwdOutcome {
+        let (channel_id, parent_cp_id) = {
+            let inner = mgr.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get(session_id) else {
+                return LiveSetCwdOutcome::Kept(Box::new(KeptLiveSetCwd {
+                    proc,
+                    push_guard,
+                    result: Err(format!("Unknown session '{session_id}'.")),
+                }));
+            };
+            if entry.runtime.generation != runtime_gen
+                || stop.is_cancelled()
+                || entry.summary.status == SessionStatus::Stopped
+                || entry.runtime.live.is_none()
+            {
+                return LiveSetCwdOutcome::Kept(Box::new(KeptLiveSetCwd {
+                    proc,
+                    push_guard,
+                    result: Err("Session no longer active".into()),
+                }));
+            }
+            if let Err(err) = mgr.check_set_cwd_entry(entry, &new_cwd) {
+                return LiveSetCwdOutcome::Kept(Box::new(KeptLiveSetCwd {
+                    proc,
+                    push_guard,
+                    result: Err(err),
+                }));
+            }
+            if entry.summary.cwd == new_cwd {
+                let summary = mgr.visible_summary(entry);
+                return LiveSetCwdOutcome::Kept(Box::new(KeptLiveSetCwd {
+                    proc,
+                    push_guard,
+                    result: Ok((summary, CwdSwitchMode::Unchanged)),
+                }));
+            }
+            let parent_cp = entry
+                .pending_rotation
+                .as_ref()
+                .and_then(|p| p.checkpoint_id.clone())
+                .or_else(|| entry.summary.active_checkpoint_id.clone());
+            (entry.summary.channel_id.clone(), parent_cp)
+        };
+
+        // Materialize a fresh checkpoint at this exact idle boundary so any prompt
+        // that raced ahead in `cmd_rx` is captured rather than dropped or rewound.
+        let cp = match mgr
+            .materialize_cwd_checkpoint(session_id, channel_id.as_deref(), parent_cp_id)
+            .await
+        {
+            Ok(cp) => cp,
+            Err(err) => {
+                return LiveSetCwdOutcome::Kept(Box::new(KeptLiveSetCwd {
+                    proc,
+                    push_guard,
+                    result: Err(err),
+                }));
+            }
+        };
+        let cp_id = cp.as_ref().map(|c| c.id.clone());
+
+        let (room, cp_digest_rev, peer_cwd, detached_summary, pending_cwds) = {
+            let mut gate = mgr.gate();
+            if !mgr.continuing(&mut gate) {
+                return LiveSetCwdOutcome::Kept(Box::new(KeptLiveSetCwd {
+                    proc,
+                    push_guard,
+                    result: Err("Daemon stopping".into()),
+                }));
+            }
+            let mut inner = mgr.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return LiveSetCwdOutcome::Kept(Box::new(KeptLiveSetCwd {
+                    proc,
+                    push_guard,
+                    result: Err(format!("Unknown session '{session_id}'.")),
+                }));
+            };
+            if entry.runtime.generation != runtime_gen
+                || stop.is_cancelled()
+                || entry.summary.status == SessionStatus::Stopped
+                || entry.runtime.live.is_none()
+            {
+                return LiveSetCwdOutcome::Kept(Box::new(KeptLiveSetCwd {
+                    proc,
+                    push_guard,
+                    result: Err("Session no longer active".into()),
+                }));
+            }
+            if let Err(err) = mgr.check_set_cwd_entry(entry, &new_cwd) {
+                return LiveSetCwdOutcome::Kept(Box::new(KeptLiveSetCwd {
+                    proc,
+                    push_guard,
+                    result: Err(err),
+                }));
+            }
+            if entry.summary.cwd == new_cwd {
+                let summary = mgr.visible_summary(entry);
+                return LiveSetCwdOutcome::Kept(Box::new(KeptLiveSetCwd {
+                    proc,
+                    push_guard,
+                    result: Ok((summary, CwdSwitchMode::Unchanged)),
+                }));
+            }
+            let mut drained_cmd = Vec::new();
+            while let Ok(admitted) = cmd_rx.try_recv() {
+                drained_cmd.push(admitted);
+            }
+            if let (Some(store), Some(cp_id)) = (mgr.store.as_ref(), cp_id.as_ref()) {
+                if let Err(err) = store.commit(StoreOp::SetSessionCwd {
+                    session_id: session_id.to_owned(),
+                    cwd: new_cwd.clone(),
+                    active_checkpoint_id: cp_id.clone(),
+                    deferred: false,
+                    updated_at: now_ms(),
+                }) {
+                    if !drained_cmd.is_empty() {
+                        if let Some(live) = entry.runtime.live.as_mut() {
+                            for admitted in drained_cmd.into_iter().rev() {
+                                live.overflow.push_front(admitted);
+                            }
+                            live.overflow_ready.notify_one();
+                        }
+                    }
+                    return LiveSetCwdOutcome::Kept(Box::new(KeptLiveSetCwd {
+                        proc,
+                        push_guard,
+                        result: Err(err),
+                    }));
+                }
+            }
+            let live = entry.runtime.take_live().unwrap();
+            entry.summary.cwd = new_cwd.clone();
+            entry.summary.status = SessionStatus::Hibernated;
+            entry.set_driver_handle(None);
+            entry.summary.context_usage = None;
+            entry.summary.resume_mode = None;
+            entry.resume_mode = None;
+            entry.sample_origin = None;
+            entry.summary.last_error = None;
+            entry.summary.interrupted_turn_seq = None;
+            entry.runtime.turn = TurnState::Idle;
+            entry.runtime.auto_paused = false;
+            let mut cp_digest_rev = None;
+            if let Some(ref cp) = cp {
+                entry.summary.active_checkpoint_id = Some(cp.id.clone());
+                cp_digest_rev = cp.digest_rev;
+                entry.summary.last_checkpoint_stats = Some(cp.telemetry());
+                entry.checkpoint_seed_pending = true;
+            }
+            entry.pending_rotation = None;
+            let mut saved = Reservations::new();
+            let mut pending_cwds = Vec::new();
+            for admitted in drained_cmd {
+                match admitted.command {
+                    SessionCommand::Rotate { .. } => {}
+                    SessionCommand::SetCwd { cwd, reply } => pending_cwds.push((cwd, reply)),
+                    _ => saved.push_back(admitted),
+                }
+            }
+            for admitted in live.overflow {
+                match admitted.command {
+                    SessionCommand::Rotate { .. } => {}
+                    SessionCommand::SetCwd { cwd, reply } => pending_cwds.push((cwd, reply)),
+                    _ => saved.push_back(admitted),
+                }
+            }
+            entry.runtime.rotating_handoff = (!saved.is_empty()).then_some(saved);
+            (
+                entry.summary.channel_id.clone(),
+                cp_digest_rev,
+                PathBuf::from(&new_cwd),
+                mgr.visible_summary(entry),
+                pending_cwds,
+            )
+        };
+        mgr.comms.update_peer_cwd(session_id, &peer_cwd);
+        if let Some(room_id) = room.as_deref() {
+            mgr.comms
+                .reconcile_watches_on_rotation(session_id, room_id, cp_digest_rev);
+        }
+        let _ = proc.shutdown().await;
+        drop(push_guard);
+        for (queued_cwd, queued_reply) in pending_cwds {
+            let res = mgr.set_cwd(session_id, &queued_cwd).await;
+            let _ = queued_reply.send(res);
+        }
+        let mut gate = mgr.gate();
+        if !mgr.continuing(&mut gate) {
+            return LiveSetCwdOutcome::Detached(Box::new(Ok((
+                detached_summary,
+                CwdSwitchMode::DeferredOnWake,
+            ))));
+        }
+        let (latest_summary, saved_handoff) = {
+            let mut inner = mgr.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return LiveSetCwdOutcome::Detached(Box::new(Ok((
+                    detached_summary,
+                    CwdSwitchMode::DeferredOnWake,
+                ))));
+            };
+            if entry.runtime.generation != runtime_gen
+                || stop.is_cancelled()
+                || entry.summary.status == SessionStatus::Stopped
+                || entry.runtime.live.is_some()
+            {
+                return LiveSetCwdOutcome::Detached(Box::new(Ok((
+                    mgr.visible_summary(entry),
+                    CwdSwitchMode::DeferredOnWake,
+                ))));
+            }
+            (
+                mgr.visible_summary(entry),
+                entry.runtime.rotating_handoff.take(),
+            )
+        };
+        if let Some(overflow) = saved_handoff.filter(|q| !q.is_empty()) {
+            let handoff = Handoff {
+                init: ticket,
+                pending: Vec::new(),
+                overflow,
+                failover_origin: None,
+            };
+            let result = match mgr.resume_locked(session_id, WakeIntent::Internal, Some(handoff)) {
+                Ok(woke) => woke,
+                Err(_) => {
+                    mgr.publish_snapshot(latest_summary.clone());
+                    latest_summary
+                }
+            };
+            LiveSetCwdOutcome::Detached(Box::new(Ok((result, CwdSwitchMode::DeferredOnWake))))
+        } else {
+            mgr.publish_snapshot(latest_summary.clone());
+            drop(ticket);
+            drop(gate);
+            mgr.comms.coordination_ready.notify_one();
+            LiveSetCwdOutcome::Detached(Box::new(Ok((
+                latest_summary,
+                CwdSwitchMode::DeferredOnWake,
+            ))))
+        }
+    }
+
+    pub async fn set_cwd(
+        self: &Arc<Self>,
+        session_id: &str,
+        cwd: &str,
+    ) -> Result<(SessionSummary, CwdSwitchMode), String> {
+        drop(self.admit()?);
+        let raw_cwd = cwd.to_owned();
+        let mgr_for_path = Arc::clone(self);
+        let new_cwd =
+            tokio::task::spawn_blocking(move || mgr_for_path.validate_set_cwd_path(&raw_cwd))
+                .await
+                .map_err(|e| format!("cwd validation join error: {e}"))??;
+
+        enum InitialState {
+            Unchanged(Box<SessionSummary>),
+            LiveIdle(mpsc::Sender<Admitted>),
+            ReuseCheckpoint(String),
+            NeedsCheckpoint {
+                channel_id: Option<String>,
+                parent_cp_id: Option<String>,
+            },
+        }
+
+        let initial = {
+            let inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            self.check_set_cwd_entry(entry, &new_cwd)?;
+            if entry.summary.cwd == new_cwd {
+                InitialState::Unchanged(Box::new(self.visible_summary(entry)))
+            } else if entry.runtime.live.is_some()
+                && matches!(entry.runtime.turn, TurnState::Idle)
+                && !matches!(
+                    entry.summary.status,
+                    SessionStatus::Running | SessionStatus::WaitingPermission
+                )
+            {
+                InitialState::LiveIdle(entry.runtime.commands().expect("live runtime commands"))
+            } else if entry.checkpoint_seed_pending {
+                if let Some(existing) = entry.summary.active_checkpoint_id.clone() {
+                    // Already rotated with an unconsumed checkpoint seed (e.g. back-to-back
+                    // set_cwd or post-rotation migration): reuse it rather than chaining an
+                    // empty child checkpoint whose `since_cp_id` hides prior frames.
+                    InitialState::ReuseCheckpoint(existing)
+                } else {
+                    InitialState::NeedsCheckpoint {
+                        channel_id: entry.summary.channel_id.clone(),
+                        parent_cp_id: None,
+                    }
+                }
+            } else {
+                let parent_cp = entry
+                    .pending_rotation
+                    .as_ref()
+                    .and_then(|p| p.checkpoint_id.clone())
+                    .or_else(|| entry.summary.active_checkpoint_id.clone());
+                InitialState::NeedsCheckpoint {
+                    channel_id: entry.summary.channel_id.clone(),
+                    parent_cp_id: parent_cp,
+                }
+            }
+        };
+
+        let cp = match initial {
+            InitialState::Unchanged(summary) => return Ok((*summary, CwdSwitchMode::Unchanged)),
+            InitialState::LiveIdle(cmd_tx) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                self.enqueue(
+                    session_id,
+                    cmd_tx,
+                    SessionCommand::SetCwd {
+                        cwd: new_cwd,
+                        reply: reply_tx,
+                    },
+                )
+                .await?;
+                return reply_rx.await.map_err(|_| {
+                    format!("Session '{session_id}' exited before confirming cwd change.")
+                })?;
+            }
+            InitialState::ReuseCheckpoint(existing_id) => self
+                .store
+                .as_ref()
+                .and_then(|store| store.get_context_checkpoint(&existing_id).ok().flatten()),
+            InitialState::NeedsCheckpoint {
+                channel_id,
+                parent_cp_id,
+            } => {
+                self.materialize_cwd_checkpoint(session_id, channel_id.as_deref(), parent_cp_id)
+                    .await?
+            }
+        };
+
+        enum Target {
+            Unchanged(Box<SessionSummary>),
+            Detached {
+                summary: Box<SessionSummary>,
+                room: Option<String>,
+                cp_digest_rev: Option<u64>,
+                reannounce: Option<(PathBuf, String, Option<String>)>,
+            },
+            Running {
+                summary: Box<SessionSummary>,
+            },
+            LiveIdle(mpsc::Sender<Admitted>),
+        }
+
+        let target = {
+            let _wake = self.admit()?;
+            let mut inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            self.check_set_cwd_entry(entry, &new_cwd)?;
+            if entry.summary.cwd == new_cwd {
+                Target::Unchanged(Box::new(self.visible_summary(entry)))
+            } else if entry.runtime.live.is_none() {
+                if let (Some(store), Some(cp)) = (self.store.as_ref(), cp.as_ref()) {
+                    store.commit(StoreOp::SetSessionCwd {
+                        session_id: session_id.to_owned(),
+                        cwd: new_cwd.clone(),
+                        active_checkpoint_id: cp.id.clone(),
+                        deferred: false,
+                        updated_at: now_ms(),
+                    })?;
+                }
+                let was_error = entry.summary.status == SessionStatus::Error;
+                entry.summary.cwd = new_cwd.clone();
+                entry.summary.status = SessionStatus::Hibernated;
+                entry.set_driver_handle(None);
+                entry.sample_origin = None;
+                entry.summary.context_usage = None;
+                entry.summary.resume_mode = None;
+                entry.resume_mode = None;
+                entry.summary.last_error = None;
+                entry.summary.interrupted_turn_seq = None;
+                entry.runtime.turn = TurnState::Idle;
+                entry.runtime.auto_paused = false;
+                let cp_digest_rev = cp.as_ref().and_then(|c| c.digest_rev);
+                if let Some(ref cp) = cp {
+                    entry.summary.active_checkpoint_id = Some(cp.id.clone());
+                    entry.summary.last_checkpoint_stats = Some(cp.telemetry());
+                    entry.checkpoint_seed_pending = true;
+                }
+                entry.pending_rotation = None;
+                let reannounce =
+                    entry
+                        .summary
+                        .channel_id
+                        .clone()
+                        .filter(|_| was_error)
+                        .map(|ch_id| {
+                            (
+                                PathBuf::from(&entry.summary.cwd),
+                                ch_id,
+                                entry.summary.handle.clone(),
+                            )
+                        });
+                Target::Detached {
+                    summary: Box::new(self.visible_summary(entry)),
+                    room: entry.summary.channel_id.clone(),
+                    cp_digest_rev,
+                    reannounce,
+                }
+            } else if !matches!(entry.runtime.turn, TurnState::Idle)
+                || matches!(
+                    entry.summary.status,
+                    SessionStatus::Running | SessionStatus::WaitingPermission
+                )
+            {
+                if let (Some(store), Some(cp)) = (self.store.as_ref(), cp.as_ref()) {
+                    store.commit(StoreOp::SetSessionCwd {
+                        session_id: session_id.to_owned(),
+                        cwd: new_cwd.clone(),
+                        active_checkpoint_id: cp.id.clone(),
+                        deferred: true,
+                        updated_at: now_ms(),
+                    })?;
+                }
+                entry.summary.cwd = new_cwd.clone();
+                // Keep `entry.runtime.janet_launch` alive with its original launch cwd until
+                // `perform_deferred_rotation` shuts down this process at the end of the turn.
+                entry.driver_handle_json = None;
+                let cp_id = cp.as_ref().map(|c| c.id.clone());
+                if let Some(ref cp) = cp {
+                    entry.summary.active_checkpoint_id = Some(cp.id.clone());
+                    entry.summary.last_checkpoint_stats = Some(cp.telemetry());
+                    entry.checkpoint_seed_pending = true;
+                }
+                entry.pending_rotation = Some(PendingRotation {
+                    checkpoint_id: cp_id,
+                    cwd_change: true,
+                });
+                Target::Running {
+                    summary: Box::new(self.visible_summary(entry)),
+                }
+            } else {
+                let tx = entry.runtime.commands().expect("live runtime commands");
+                Target::LiveIdle(tx)
+            }
+        };
+
+        match target {
+            Target::Unchanged(summary) => Ok((*summary, CwdSwitchMode::Unchanged)),
+            Target::Detached {
+                summary,
+                room,
+                cp_digest_rev,
+                reannounce,
+            } => {
+                self.comms.update_peer_cwd(session_id, Path::new(&new_cwd));
+                if let Some((cwd, ch_id, handle)) = reannounce {
+                    match handle {
+                        Some(h) => {
+                            let _ = self.comms.claim_handle(
+                                session_id,
+                                &cwd,
+                                &h,
+                                HandleScope::Room(&ch_id),
+                            );
+                        }
+                        None => {
+                            self.comms.peer_me(session_id, &cwd);
+                        }
+                    }
+                }
+                if let Some(room_id) = room.as_deref() {
+                    self.comms
+                        .reconcile_watches_on_rotation(session_id, room_id, cp_digest_rev);
+                }
+                let summary = *summary;
+                self.publish_snapshot(summary.clone());
+                self.comms.coordination_ready.notify_one();
+                Ok((summary, CwdSwitchMode::DeferredOnWake))
+            }
+            Target::Running { summary } => {
+                self.comms.update_peer_cwd(session_id, Path::new(&new_cwd));
+                let summary = *summary;
+                self.publish_snapshot(summary.clone());
+                Ok((summary, CwdSwitchMode::DeferredAfterTurn))
+            }
+            Target::LiveIdle(cmd_tx) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                self.enqueue(
+                    session_id,
+                    cmd_tx,
+                    SessionCommand::SetCwd {
+                        cwd: new_cwd,
+                        reply: reply_tx,
+                    },
+                )
+                .await?;
+                reply_rx.await.map_err(|_| {
+                    format!("Session '{session_id}' exited before confirming cwd change.")
+                })?
+            }
+        }
+    }
+
     fn stop_session_inner(&self, session_id: &str) -> Result<Vec<SettlementRx>, String> {
         // Do not let a concurrent wake republish this session after revocation.
         let _wake = self.gate();
@@ -6096,7 +6896,14 @@ impl SessionManager {
             };
             entry.runtime.turn = TurnState::Idle;
             entry.runtime.rotating_handoff = None;
+            entry.pending_rotation = None;
             entry.runtime.incarnation = Incarnation::default();
+            if let Some(ref store) = self.store {
+                store.send(StoreOp::SetPendingRotation {
+                    session_id: session_id.to_owned(),
+                    checkpoint_id: None,
+                });
+            }
             let pool_waiters = self.pool.close_session_waiters(session_id);
             let stop = entry.runtime.take_live().map(|live| live.stop);
             (stop, pool_waiters, resolved, updated)
@@ -6883,7 +7690,16 @@ impl SessionManager {
             }
             self.pool.close_session(session_id);
             entry.runtime.take_live();
+            entry.pending_rotation = None;
             let shutdown = self.shutting_down.load(Ordering::SeqCst);
+            if !shutdown {
+                if let Some(ref store) = self.store {
+                    store.send(StoreOp::SetPendingRotation {
+                        session_id: session_id.to_owned(),
+                        checkpoint_id: None,
+                    });
+                }
+            }
             // Clean shutdown leaves the durable in-flight claim for epoch reconciliation.
             let summary = if entry.summary.status == SessionStatus::Stopped
                 || (shutdown && matches!(end, RuntimeEnd::Stopped))

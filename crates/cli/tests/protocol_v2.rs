@@ -838,3 +838,216 @@ async fn ws_adapter_without_sync_receives_no_events_and_multiplexes_requests() {
     ));
     ws.close().await;
 }
+
+#[tokio::test]
+async fn sessions_set_cwd_cli_and_protocol_v2_roundtrip_persists_across_restart() {
+    use cant_protocol::daemon::CwdSwitchMode;
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let dir_a = root.path().join("repo-a");
+    let dir_b = root.path().join("repo-b");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let dir_a_canon = std::fs::canonicalize(&dir_a)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let dir_b_canon = std::fs::canonicalize(&dir_b)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Seed a detached persisted session in `data/cant.db` before booting the daemon.
+    {
+        let cfg = cant_host::config::PersistenceConfig {
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        };
+        let (store, _) = cant_host::store::StateStore::open(&cfg).unwrap();
+        store.send(cant_host::store::StoreOp::UpsertSession(Box::new(
+            cant_host::store::SessionRow {
+                summary: cant_protocol::daemon::SessionSummary {
+                    id: "sess_cli_cwd".into(),
+                    channel_id: None,
+                    parent_session_id: None,
+                    driver: "agy".into(),
+                    cwd: dir_a_canon.clone(),
+                    model: None,
+                    available_models: Vec::new(),
+                    handle: Some("steward".into()),
+                    role: cant_protocol::daemon::AgentRole::Steward,
+                    status: cant_protocol::daemon::SessionStatus::Hibernated,
+                    last_error: None,
+                    resume_mode: None,
+                    interrupted_turn_seq: None,
+                    last_turn_metrics: None,
+                    context_usage: None,
+                    active_checkpoint_id: None,
+                    auto_rotate_percent: None,
+                    last_checkpoint_stats: None,
+                },
+                daemon_epoch_id: Some("old-epoch".into()),
+                driver_handle_json: Some(r#"{"kind":"agy","session_id":"old-acp"}"#.into()),
+                in_flight_turn_seq: None,
+                interrupted_turn_seq: None,
+                resume_mode: None,
+                system_prompt: None,
+                next_turn_seq: 1,
+                created_at: 100,
+                updated_at: 100,
+                checkpoint_seed_pending: false,
+                repl_guest: Some(cant_host::config::GuestId::Janet),
+            },
+        )));
+        store.shutdown();
+    }
+
+    let spawn_on = |socket: &Path, tcp_addr: &str| {
+        Command::new(env!("CARGO_BIN_EXE_cant"))
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("WATCHDOG_USEC")
+            .env_remove("WATCHDOG_PID")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("CANT_DATA_DIR", &data)
+            .env("CANT_CONFIG", root.path().join("config.json"))
+            .args([
+                "daemon",
+                "--socket",
+                socket.to_str().unwrap(),
+                "--listen",
+                tcp_addr,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+
+    let socket1 = root.path().join("cant1.sock");
+    let port1 = free_loopback_port();
+    let tcp1 = format!("127.0.0.1:{port1}");
+    let url1 = format!("http://{tcp1}");
+    let mut child1 = spawn_on(&socket1, &tcp1);
+    let endpoint1 = DaemonEndpoint::parse_http(&url1).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if http_health(&endpoint1).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut ws = WsClient::connect(&endpoint1).await.unwrap();
+    ws.send_frame(&WsClientFrame::Sync {
+        epoch: None,
+        since: None,
+        session_id: None,
+        include_channels: false,
+        include_channel_updates: true,
+        include_workspace_pool: false,
+        include_output: false,
+    })
+    .await
+    .unwrap();
+    let _synced = ws.recv_frame().await.unwrap().unwrap();
+
+    // Run CLI `cant --url ... sessions set-cwd` against the live Protocol v2 daemon.
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_cant"))
+        .env("CANT_DATA_DIR", &data)
+        .args(["--url", &url1, "sessions", "set-cwd", "sess_cli_cwd"])
+        .arg(&dir_b)
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "cli set-cwd failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&cli_out.stdout);
+    assert!(
+        stdout.contains(&dir_b_canon) && stdout.contains("deferred_on_wake"),
+        "unexpected stdout: {stdout}"
+    );
+
+    // WS receives SessionUpdated with the canonicalized new cwd and checkpoint ID.
+    let mut saw_update = false;
+    for _ in 0..5 {
+        let frame = tokio::time::timeout(Duration::from_secs(2), ws.recv_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsServerFrame::Event {
+            event: DaemonEvent::SessionUpdated { session },
+            ..
+        } = frame
+        {
+            if session.id == "sess_cli_cwd" && session.cwd == dir_b_canon {
+                assert!(session.active_checkpoint_id.is_some());
+                saw_update = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_update, "expected SessionUpdated with new cwd on WS");
+
+    // Repeating with the same directory returns Unchanged over HTTP RPC.
+    let noop = http_rpc(
+        &endpoint1,
+        &DaemonRequest::SessionSetCwd {
+            session_id: "sess_cli_cwd".into(),
+            cwd: dir_b_canon.clone(),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        noop,
+        DaemonResponse::SessionCwdSet {
+            ref session,
+            mode: CwdSwitchMode::Unchanged,
+        } if session.cwd == dir_b_canon
+    ));
+
+    ws.close().await;
+    let _ = http_rpc(&endpoint1, &DaemonRequest::Shutdown, None).await;
+    let _ = child1.wait();
+
+    // Restart daemon on the same CANT_DATA_DIR and verify cwd persisted across restart.
+    let socket2 = root.path().join("cant2.sock");
+    let port2 = free_loopback_port();
+    let tcp2 = format!("127.0.0.1:{port2}");
+    let url2 = format!("http://{tcp2}");
+    let mut child2 = spawn_on(&socket2, &tcp2);
+    let endpoint2 = DaemonEndpoint::parse_http(&url2).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if http_health(&endpoint2).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let listed = http_rpc(&endpoint2, &DaemonRequest::ListSessions, None)
+        .await
+        .unwrap();
+    match listed {
+        DaemonResponse::Sessions { sessions, .. } => {
+            let s = sessions
+                .iter()
+                .find(|s| s.id == "sess_cli_cwd")
+                .expect("persisted session present after restart");
+            assert_eq!(s.cwd, dir_b_canon);
+            assert!(s.active_checkpoint_id.is_some());
+        }
+        other => panic!("unexpected ListSessions response: {other:?}"),
+    }
+
+    let _ = http_rpc(&endpoint2, &DaemonRequest::Shutdown, None).await;
+    let _ = child2.wait();
+}

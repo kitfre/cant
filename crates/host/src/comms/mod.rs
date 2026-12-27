@@ -1456,6 +1456,16 @@ impl CommsHub {
         inner.peers[session_id].summary(now, self.stale_after_ms)
     }
 
+    pub fn update_peer_cwd(&self, session_id: &str, cwd: &Path) {
+        if cwd.as_os_str().is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(peer) = inner.peers.get_mut(session_id) {
+            peer.cwd = cwd.to_path_buf();
+        }
+    }
+
     pub fn announce(
         &self,
         session_id: &str,

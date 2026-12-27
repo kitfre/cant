@@ -27,7 +27,7 @@ pub(super) const REVIEWED: &[(&str, &str)] = &[
     ("room", "set setFn get list documents document del history watch unwatch watches"),
     ("daemon", "restart"),
     ("client", "signal"),
-    ("sessions", "start list rename prompt resume stop setModel remove"),
+    ("sessions", "start list rename prompt resume stop setModel setCwd remove"),
     ("skills", "list read"),
 ];
 

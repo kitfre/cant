@@ -79,6 +79,7 @@ fn session(path: &str) -> bool {
             | "sessions.resume"
             | "sessions.rename|0"
             | "sessions.setModel.session"
+            | "sessions.setCwd.session"
     )
 }
 

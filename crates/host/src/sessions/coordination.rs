@@ -1001,6 +1001,10 @@ impl SessionManager {
             SessionStatus::Error
         };
         let context_usage = entry.summary.context_usage.clone();
+        let keep_cwd_rotation = entry
+            .pending_rotation
+            .as_ref()
+            .is_some_and(|p| p.cwd_change);
         let commit = |notice: Option<StoreOp>| {
             if let Some(store) = &self.store {
                 let mut ops = vec![StoreOp::ReleaseTurnClaim {
@@ -1020,7 +1024,7 @@ impl SessionManager {
                         audience: stamp.audience,
                     });
                 }
-                if quota {
+                if quota && !keep_cwd_rotation {
                     ops.push(StoreOp::SetPendingRotation {
                         session_id: id.into(),
                         checkpoint_id: None,
@@ -1061,7 +1065,9 @@ impl SessionManager {
         }
         if quota {
             entry.runtime.auto_paused = true;
-            entry.pending_rotation = None;
+            if !keep_cwd_rotation {
+                entry.pending_rotation = None;
+            }
         }
         if renew {
             entry.runtime.janet_launch = None;

@@ -683,6 +683,14 @@ impl PoolRuntime {
         self.state.lock().unwrap().bindings.contains_key(sid)
     }
 
+    pub(crate) fn has_workspace_lease(&self, sid: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.bindings.contains_key(sid)
+            || state.active.values().any(|lease| lease.sid == sid)
+            || state.closing.values().any(|(owner, _)| owner == sid)
+            || state.pending_rebinds.values().any(|p| p.sid == sid)
+    }
+
     /// Return the canonical source repository path for a session bound to a pooled slot.
     pub(crate) fn bound_repo(&self, sid: &str) -> Option<PathBuf> {
         let state = self.state.lock().unwrap();
