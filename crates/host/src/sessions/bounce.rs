@@ -247,7 +247,7 @@ impl SessionManager {
                         .runtime
                         .janet_launch
                         .as_ref()
-                        .map(janet::Published::stop_token),
+                        .map(durable::Published::stop_token),
                     skills: skills.clone(),
                 });
                 let (reply, rx) = oneshot::channel();

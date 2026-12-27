@@ -5,7 +5,7 @@ use crate::capability::{
     CapabilityError as Error, CapabilityMeta,
 };
 use crate::repl::modules::{extension, reserved_roots};
-use crate::store::janet::{
+use crate::store::checkpoints::{
     modules::{Draft, ModuleError, MAX_REVISION},
     ScopeGuard,
 };

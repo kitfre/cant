@@ -1,6 +1,6 @@
 //! A guest procedure retains its path and argument encoder for the whole
 //! generation. Reserve their meaning, never a socket or a capability object.
-mod janet;
+mod durable;
 use super::*;
 use crate::capability::is_path_disabled;
 use crate::language::MountNames;

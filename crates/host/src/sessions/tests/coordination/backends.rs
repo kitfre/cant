@@ -49,7 +49,7 @@ fn managed_js_requires_the_exact_published_driver_without_granting_auxiliary_acc
             let mut inner = mgr.inner.lock().unwrap();
             let entry = inner.sessions.get_mut(sid).unwrap();
             mgr.check_janet_entry(entry, None).unwrap();
-            entry.runtime.janet_launch = Some(janet::Published::new(
+            entry.runtime.janet_launch = Some(durable::Published::new(
                 launch.clone(),
                 entry.summary.cwd.clone(),
                 &writer.stop,

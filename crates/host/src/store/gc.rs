@@ -1,7 +1,7 @@
 //! Bounded retention, TTL expiration, budget eviction, orphan sweeping, and SQLite maintenance.
 
 use super::blobs::{dir_size_bytes, BlobStore};
-use super::janet::{self, sidecar, EvictionCandidate, Registry};
+use super::checkpoints::{self, sidecar, EvictionCandidate, Registry};
 use crate::config::PersistenceConfig;
 pub use cant_protocol::daemon::{
     DriverSessionStorageStats, ReplCheckpointEntry, ReplCheckpointStats,
@@ -571,7 +571,7 @@ pub(super) fn delete_channel_and_fts(
     channel_id: &str,
 ) -> Result<Vec<String>, String> {
     // Revoke before the session and channel rows (and their FK cascades) disappear.
-    super::janet::revoke_admissions(
+    super::checkpoints::revoke_admissions(
         conn,
         "home = ?1 OR owner IN (SELECT id FROM sessions WHERE channel_id = ?1)",
         params![channel_id],
@@ -1406,7 +1406,7 @@ fn run_gc_inner(
         let lazy_seal = if janet.and_then(|r| r.seal()).is_none() {
             db_path
                 .and_then(Path::parent)
-                .and_then(janet::Seal::try_open_existing)
+                .and_then(checkpoints::Seal::try_open_existing)
         } else {
             None
         };
@@ -1487,7 +1487,7 @@ fn run_gc_inner(
                 }
                 if !dry_run {
                     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-                    let old_blob = janet::mark_hibernated_evicted(&tx, seal, &cand, &reason)?;
+                    let old_blob = checkpoints::mark_hibernated_evicted(&tx, seal, &cand, &reason)?;
                     tx.commit().map_err(|e| e.to_string())?;
                     if let (Some(dir), Some(bid)) = (checkpoints_dir, old_blob) {
                         let _ = sidecar::delete_sidecar(dir, &bid);

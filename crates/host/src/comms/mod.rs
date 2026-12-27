@@ -823,7 +823,7 @@ impl CommsHub {
         viewer: &str,
         channel_id: &str,
         observed: &ReplRouteEpoch,
-    ) -> Result<ReplRouteRead<'_>, crate::store::janet::Fault> {
+    ) -> Result<ReplRouteRead<'_>, crate::store::checkpoints::Fault> {
         self.read_repl_channel(viewer, channel_id, |ch| {
             ch.repl_route.as_ref().is_some_and(|r| &r.epoch == observed)
         })
@@ -834,7 +834,7 @@ impl CommsHub {
         viewer: &str,
         owner: &str,
         channel_id: &str,
-    ) -> Result<ReplRouteRead<'_>, crate::store::janet::Fault> {
+    ) -> Result<ReplRouteRead<'_>, crate::store::checkpoints::Fault> {
         self.read_repl_channel(viewer, channel_id, |ch| ch.members.contains(owner))
     }
 
@@ -843,12 +843,12 @@ impl CommsHub {
         viewer: &str,
         channel_id: &str,
         matches: impl FnOnce(&ChannelRecord) -> bool,
-    ) -> Result<ReplRouteRead<'_>, crate::store::janet::Fault> {
+    ) -> Result<ReplRouteRead<'_>, crate::store::checkpoints::Fault> {
         let inner = self.inner.lock().unwrap();
         if !inner.channels.get(channel_id).is_some_and(|ch| {
             !ch.closed && ch.archived_at.is_none() && ch.can_access(Some(viewer)) && matches(ch)
         }) {
-            return Err(crate::store::janet::Fault::Stale);
+            return Err(crate::store::checkpoints::Fault::Stale);
         }
         Ok(ReplRouteRead { inner })
     }
@@ -4198,7 +4198,7 @@ impl CommsHub {
 
     pub(crate) fn take_janet_suffix(
         &self,
-        guard: &crate::store::janet::ScopeGuard,
+        guard: &crate::store::checkpoints::ScopeGuard,
         jobs: &crate::jobs::JobManager,
     ) -> [Option<String>; 2] {
         // Reset commits (and revokes the epoch) under this same room lock.

@@ -95,8 +95,8 @@ impl GuestPin {
 }
 
 mod agy;
-mod janet;
-pub use janet::Direct;
+mod durable;
+pub use durable::Direct;
 mod legacy;
 mod managed;
 use legacy::Endpoint;
@@ -135,7 +135,7 @@ pub struct McpTarget(Route);
 #[derive(Debug, Clone)]
 enum Route {
     Legacy { pin: GuestPin, autostart: bool },
-    Janet(janet::Client),
+    Janet(durable::Client),
 }
 
 impl Default for McpTarget {
@@ -171,7 +171,7 @@ fn check_mcp_guest(guest: GuestId) -> Result<(), String> {
 impl McpTarget {
     pub fn managed_psychoscript(driver: &str, socket: &Path) -> Result<Self, String> {
         let target = managed::Target::from_env(driver, socket)?;
-        Ok(Self(Route::Janet(janet::Client::managed(target))))
+        Ok(Self(Route::Janet(durable::Client::managed(target))))
     }
 
     pub fn agy() -> Result<Self, String> {
@@ -181,7 +181,7 @@ impl McpTarget {
     pub fn agy_for(guest: GuestId) -> Result<Self, String> {
         reject_managed_hints()?;
         check_mcp_guest(guest)?;
-        Ok(Self(Route::Janet(janet::Client::agy(guest)?)))
+        Ok(Self(Route::Janet(durable::Client::agy(guest)?)))
     }
 
     pub fn select(
@@ -199,11 +199,11 @@ impl McpTarget {
             (GuestId::Janet, Some(GuestId::Monty), Some(_)) => {
                 Err("MCP --language monty conflicts with configured Janet.".into())
             }
-            (_, Some(guest), Some(sid)) => Ok(Self(Route::Janet(janet::Client::new(
+            (_, Some(guest), Some(sid)) => Ok(Self(Route::Janet(durable::Client::new(
                 guest,
                 Direct::new(sid)?,
             )?))),
-            (guest, None, Some(sid)) => Ok(Self(Route::Janet(janet::Client::new(
+            (guest, None, Some(sid)) => Ok(Self(Route::Janet(durable::Client::new(
                 guest,
                 Direct::new(sid)?,
             )?))),

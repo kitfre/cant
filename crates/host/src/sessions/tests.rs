@@ -7512,7 +7512,8 @@ done
             mgr: &SessionManager,
             sid: &str,
             launch: &ReplLaunchId,
-        ) -> Result<crate::store::janet::ScopeGuard, crate::store::janet::Fault> {
+        ) -> Result<crate::store::checkpoints::ScopeGuard, crate::store::checkpoints::Fault>
+        {
             mgr.checkpoint_scope(
                 "janet",
                 sid,
@@ -7539,7 +7540,7 @@ done
             })
             .unwrap(),
         ));
-        entry.runtime.janet_launch = Some(janet::Published::new(
+        entry.runtime.janet_launch = Some(durable::Published::new(
             id.clone(),
             entry.summary.cwd.clone(),
             &inbox.stop,
@@ -7733,7 +7734,7 @@ done
             let mut inner = mgr.inner.lock().unwrap();
             let entry = inner.sessions.get_mut(CHIEF).unwrap();
             mgr.check_janet_entry(entry, None).unwrap();
-            entry.runtime.janet_launch = Some(janet::Published::new(
+            entry.runtime.janet_launch = Some(durable::Published::new(
                 launch.clone(),
                 entry.summary.cwd.clone(),
                 &writer.stop,
@@ -10755,7 +10756,7 @@ exec sleep 10"#;
 
     #[tokio::test]
     async fn janet_pi_detach_rejects_queued_forget_even_if_same_handle_reattaches() {
-        use crate::store::janet::{Load, Outcome, ResumeMeta, Save};
+        use crate::store::checkpoints::{Load, Outcome, ResumeMeta, Save};
         use cant_protocol::runner::checkpoint::{Frontier, Offer};
         use std::os::unix::fs::PermissionsExt;
         let w = World::new(false, false);
@@ -10999,8 +11000,8 @@ exec sleep 10"#;
     #[tokio::test]
     async fn janet_reset_revokes_queued_live_and_cold_scopes_only_after_commit() {
         use crate::store::{
+            checkpoints::{Load, Save},
             context::{FrameKind, NewContextFrame},
-            janet::{Load, Save},
         };
         use cant_protocol::runner::checkpoint::Offer;
         use std::os::unix::fs::PermissionsExt;

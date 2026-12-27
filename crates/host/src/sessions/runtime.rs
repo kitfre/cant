@@ -198,7 +198,7 @@ impl SessionManager {
                         if handle_json.is_some() {
                             entry.set_driver_handle(handle_json.clone());
                             if let Some(id) = spawn_env.launch {
-                                entry.runtime.janet_launch = Some(janet::Published::new(
+                                entry.runtime.janet_launch = Some(durable::Published::new(
                                     id,
                                     cwd_path.to_string_lossy().into_owned(),
                                     &stop,

@@ -6,7 +6,7 @@ use crate::comms::{
 };
 use crate::{
     config::PersistenceConfig, jobs::driver::WorkerDriverRegistry, language::StubLang,
-    runner_process::RunnerCommand, store::janet::Load,
+    runner_process::RunnerCommand, store::checkpoints::Load,
 };
 use cant_protocol::{
     daemon::{RoomBindingKind, SessionStatus},
@@ -242,7 +242,7 @@ impl Idle {
 
 #[tokio::test]
 async fn managed_rotation_preserves_caller_without_sid_fallback_or_discovery() {
-    use crate::store::janet::{Partition, Scope};
+    use crate::store::checkpoints::{Partition, Scope};
     use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
 
     let f = Idle::new(false).await;
@@ -787,7 +787,7 @@ async fn attach_never_relaxes_the_callers_disabled_namespaces() {
 impl Idle {
     async fn empty_candidate(
         &self,
-    ) -> crate::executor::janet::Opened<(
+    ) -> crate::executor::checkpoint::Opened<(
         u64,
         Option<cant_protocol::runner::RunnerUsage>,
         GenerationContracts,
@@ -795,7 +795,7 @@ impl Idle {
         let Load::Empty(cursor) = self.mgr.store.load(&self.owner, OFFER).await.unwrap() else {
             panic!("expected no checkpoint")
         };
-        crate::executor::janet::Opened {
+        crate::executor::checkpoint::Opened {
             executor: RunnerExecutor::new(RunnerCommand {
                 executable: self._dir.path().join("absent").into(),
                 args: vec![],
@@ -1064,7 +1064,7 @@ async fn reservation_overflow_does_not_downgrade_or_publish_a_turn() {
         false,
         None,
         vec![ExternalCapabilitySpec {
-            tool_name: "x".repeat(crate::store::janet::MAX_RESERVATIONS),
+            tool_name: "x".repeat(crate::store::checkpoints::MAX_RESERVATIONS),
             api_path: vec!["demo".into(), "card".into()],
             description: String::new(),
             params_schema: json!({}),

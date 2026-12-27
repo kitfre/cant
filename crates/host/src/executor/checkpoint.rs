@@ -5,7 +5,7 @@ use crate::config::ReplBudgets;
 use crate::language::Language;
 use crate::runner_process::RunnerExecutable;
 use crate::store::{
-    janet::{Cursor, Load, Reason, ResumeMeta, ScopeGuard, Verified},
+    checkpoints::{Cursor, Load, Reason, ResumeMeta, ScopeGuard, Verified},
     StateStore,
 };
 use cant_protocol::runner::{checkpoint::*, MountedPrelude};

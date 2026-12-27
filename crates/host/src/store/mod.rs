@@ -8,10 +8,10 @@
 mod activity_tests;
 mod backend;
 pub mod blobs;
+pub(crate) mod checkpoints;
 pub mod context;
 mod documents;
 pub mod gc;
-pub(crate) mod janet;
 mod pool;
 mod restarts;
 pub mod schema;
@@ -344,7 +344,7 @@ enum StoreCmd {
         reset_status: SessionStatus,
         reply: Sender<Result<(), String>>,
     },
-    Janet(janet::Command),
+    Janet(checkpoints::Command),
     Document(documents::Command),
     Pool(pool::Command),
     Restarts(restarts::Command),
@@ -392,7 +392,7 @@ enum StoreCmd {
 }
 
 pub struct StateStore {
-    janet: std::sync::Arc<janet::Registry>,
+    janet: std::sync::Arc<checkpoints::Registry>,
     tx: Sender<StoreCmd>,
     worker: Mutex<Option<JoinHandle<()>>>,
     lock_guard: Mutex<Option<DbLockGuard>>,
@@ -480,7 +480,7 @@ impl StateStore {
         let persistence = cfg.clone();
         let max_blob_bytes = blobs.max_blob_bytes();
         let (tx, rx) = mpsc::channel::<StoreCmd>();
-        let registry = std::sync::Arc::new(janet::Registry::default());
+        let registry = std::sync::Arc::new(checkpoints::Registry::default());
         let janet = registry.clone();
         let handle = std::thread::Builder::new()
             .name("cant-store".into())
@@ -964,7 +964,7 @@ fn run_actor(
     driver_sessions_dir: Option<PathBuf>,
     cfg: PersistenceConfig,
     rx: Receiver<StoreCmd>,
-    janet: std::sync::Arc<janet::Registry>,
+    janet: std::sync::Arc<checkpoints::Registry>,
 ) {
     let checkpoints_dir = db_path
         .as_deref()
@@ -994,7 +994,10 @@ fn run_actor(
                 ) {
                     Err(e) => eprintln!("cant-store write error: {e}"),
                     Ok(revoked_blobs) => {
-                        janet::sidecar::delete_sidecars(checkpoints_dir.as_deref(), &revoked_blobs);
+                        checkpoints::sidecar::delete_sidecars(
+                            checkpoints_dir.as_deref(),
+                            &revoked_blobs,
+                        );
                         for op in &batch {
                             janet.committed(&conn, op);
                         }
@@ -1042,7 +1045,7 @@ fn handle_control(
     checkpoints_dir: Option<&Path>,
     driver_sessions_dir: Option<&Path>,
     cfg: &PersistenceConfig,
-    janet: &janet::Registry,
+    janet: &checkpoints::Registry,
 ) -> bool {
     match cmd {
         StoreCmd::Janet(command) => {
@@ -1059,7 +1062,7 @@ fn handle_control(
                 cfg.max_context_frames_per_session,
             ) {
                 Ok(revoked_blobs) => {
-                    janet::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
+                    checkpoints::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
                     janet.committed(conn, &op);
                     Ok(())
                 }
@@ -1149,7 +1152,7 @@ fn handle_control(
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
                 let revoked_blobs = gc::delete_channel_and_fts(&tx, &id)?;
                 tx.commit().map_err(|e| e.to_string())?;
-                janet::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
+                checkpoints::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
                 janet.revoke_home(&id);
                 Ok(())
             })();
@@ -1167,7 +1170,7 @@ fn handle_control(
                 let revoked_blobs =
                     gc::reset_session_tx(&tx, &session_id, status_to_str(status), updated_at)?;
                 tx.commit().map_err(|e| e.to_string())?;
-                janet::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
+                checkpoints::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
                 janet.revoke_owner(&session_id);
                 Ok(())
             })();
@@ -1201,7 +1204,7 @@ fn handle_control(
                     &mut revoked_blobs,
                 )?;
                 tx.commit().map_err(|e| e.to_string())?;
-                janet::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
+                checkpoints::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
                 janet.revoke_home(&id);
                 Ok(())
             })();
@@ -1419,7 +1422,7 @@ fn revoke_workspaces(
     where_clause: &'static str,
     args: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<String>, String> {
-    janet::revoke_admissions(conn, where_clause, args)?;
+    checkpoints::revoke_admissions(conn, where_clause, args)?;
     delete_checkpoints(conn, where_clause, args)
 }
 
@@ -4673,8 +4676,9 @@ mod tests {
                        home: Option<&str>,
                        ts: i64|
          -> (String, PathBuf) {
-            let bid = janet::sidecar::fresh_blob_id();
-            let comp = janet::sidecar::write_sidecar(&ckpt_dir, &bid, &vec![0x33u8; 8192]).unwrap();
+            let bid = checkpoints::sidecar::fresh_blob_id();
+            let comp =
+                checkpoints::sidecar::write_sidecar(&ckpt_dir, &bid, &vec![0x33u8; 8192]).unwrap();
             db.execute(
                 "INSERT INTO repl_checkpoints(
                     language,sid,cwd,owner,home,epoch,revision,phase,attempt,header,reservations,tag,
@@ -4683,7 +4687,7 @@ mod tests {
                 params![sid, owner, home, bid, comp as i64, ts],
             )
             .unwrap();
-            let p = janet::sidecar::blob_path(&ckpt_dir, &bid).unwrap();
+            let p = checkpoints::sidecar::blob_path(&ckpt_dir, &bid).unwrap();
             (bid, p)
         };
         let (_b1, ckpt_stop_open) = mk_ckpt(
@@ -4706,9 +4710,9 @@ mod tests {
         );
         let (_b4, ckpt_unowned_old) = mk_ckpt("standalone-old", None, None, old_5d);
 
-        let orphan_old_id = janet::sidecar::fresh_blob_id();
-        janet::sidecar::write_sidecar(&ckpt_dir, &orphan_old_id, b"orphan-old").unwrap();
-        let orphan_old_path = janet::sidecar::blob_path(&ckpt_dir, &orphan_old_id).unwrap();
+        let orphan_old_id = checkpoints::sidecar::fresh_blob_id();
+        checkpoints::sidecar::write_sidecar(&ckpt_dir, &orphan_old_id, b"orphan-old").unwrap();
+        let orphan_old_path = checkpoints::sidecar::blob_path(&ckpt_dir, &orphan_old_id).unwrap();
         std::fs::OpenOptions::new()
             .write(true)
             .open(&orphan_old_path)
@@ -4716,9 +4720,10 @@ mod tests {
             .set_modified(two_hours_ago)
             .unwrap();
 
-        let orphan_fresh_id = janet::sidecar::fresh_blob_id();
-        janet::sidecar::write_sidecar(&ckpt_dir, &orphan_fresh_id, b"orphan-fresh").unwrap();
-        let orphan_fresh_path = janet::sidecar::blob_path(&ckpt_dir, &orphan_fresh_id).unwrap();
+        let orphan_fresh_id = checkpoints::sidecar::fresh_blob_id();
+        checkpoints::sidecar::write_sidecar(&ckpt_dir, &orphan_fresh_id, b"orphan-fresh").unwrap();
+        let orphan_fresh_path =
+            checkpoints::sidecar::blob_path(&ckpt_dir, &orphan_fresh_id).unwrap();
 
         // Check upgraded `storage_stats()`.
         let stats = store.storage_stats().expect("storage_stats");

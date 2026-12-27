@@ -75,7 +75,7 @@ impl SessionManager {
         &self,
         session_id: &str,
         pins: &Arc<crate::capabilities::workspace::Pins>,
-        scope: Option<&crate::store::janet::ScopeGuard>,
+        scope: Option<&crate::store::checkpoints::ScopeGuard>,
     ) {
         // Ownerless durable pins belong only to the workspace, not a session.
         if scope.is_some_and(|s| s.scope().owner.as_deref() != Some(session_id)) {

@@ -26,11 +26,11 @@ use coordination::{
 };
 mod documents;
 mod drain;
-mod janet;
+mod durable;
 use cant_protocol::daemon::DrainPhase;
 use drain::{Drain, Phase, Ticket};
 pub(crate) use drain::{Ticket as DrainTicket, REPL_RESPONSE};
-pub(crate) use janet::JanetObservation;
+pub(crate) use durable::JanetObservation;
 pub mod driver;
 pub mod pi_rpc;
 mod preludes;
@@ -315,7 +315,7 @@ struct SessionRuntime {
     // Retain the generation even while detached: late exits must not close a newer writer.
     generation: u64,
     live: Option<LiveSession>,
-    janet_launch: Option<janet::Published>,
+    janet_launch: Option<durable::Published>,
     turn: TurnState,
     auto_paused: bool,
     /// Queued inputs parked while a rotated driver process shuts down; cleared on reset/stop
@@ -882,7 +882,7 @@ struct CompactionCeilingState {
 /// Only a legacy admission can look up a managed session by caller ID alone.
 pub(crate) enum ReplAdmission<'a> {
     Plain(&'a str),
-    Janet(&'a crate::store::janet::ScopeGuard),
+    Janet(&'a crate::store::checkpoints::ScopeGuard),
 }
 
 impl<'a> ReplAdmission<'a> {
@@ -914,7 +914,7 @@ pub(crate) struct ReplReceipt {
 
 struct PinRegistration {
     pins: std::sync::Weak<crate::capabilities::workspace::Pins>,
-    scope: Option<crate::store::janet::ScopeGuard>,
+    scope: Option<crate::store::checkpoints::ScopeGuard>,
 }
 
 impl PinRegistration {
@@ -1156,7 +1156,7 @@ impl SessionManager {
                             strict_imports.insert(sid.clone());
                         }
                         let auto_paused =
-                            janet::resolve_guest(language, additional_guest, ps.row.repl_guest)
+                            durable::resolve_guest(language, additional_guest, ps.row.repl_guest)
                                 .is_err()
                                 || hydrated_summary.last_error.as_deref().is_some_and(|error| {
                                     error.starts_with(coordination::QUOTA_PAUSE)
@@ -3549,7 +3549,7 @@ impl SessionManager {
                 .runtime
                 .janet_launch
                 .as_ref()
-                .map(janet::Published::stop_token),
+                .map(durable::Published::stop_token),
             session_id: session_id.into(),
             incarnation: entry.runtime.incarnation,
             generation: entry.runtime.generation,

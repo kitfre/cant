@@ -15,7 +15,7 @@ pub(super) enum Endpoint<'a> {
     },
     Guarded {
         path: &'a Path,
-        client: &'a janet::Client,
+        client: &'a durable::Client,
         disabled: &'a [String],
     },
 }
@@ -31,7 +31,7 @@ impl Endpoint<'_> {
             Self::Legacy { path, .. } => UnixStream::connect(path)
                 .await
                 .map_err(|_| "Cant daemon is not running.".into()),
-            Self::Guarded { path, .. } => janet::connect(path).await,
+            Self::Guarded { path, .. } => durable::connect(path).await,
         }
     }
 

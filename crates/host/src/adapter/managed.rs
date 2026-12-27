@@ -2,7 +2,7 @@
 //! neither the legacy session index nor the driver index owns this connection.
 use super::*;
 use crate::sessions::SessionManager;
-use crate::store::janet::ScopeGuard;
+use crate::store::checkpoints::ScopeGuard;
 
 pub(crate) struct ManagedAttach {
     pub adapter_id: String,

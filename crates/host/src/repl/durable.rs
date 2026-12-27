@@ -10,12 +10,12 @@ use super::*;
 use crate::{
     config::ReplBudgets,
     executor::{
-        janet::{Snapshot as CheckpointSnapshot, SnapshotOutcome},
+        checkpoint::{Snapshot as CheckpointSnapshot, SnapshotOutcome},
         ExecutionOutput, PreparedRun,
     },
     language::{CheckpointSpec, DurabilitySupport},
     sessions::JanetObservation,
-    store::janet::{Cursor, Flight, Outcome, ResumeMeta, Save, ScopeGuard},
+    store::checkpoints::{Cursor, Flight, Outcome, ResumeMeta, Save, ScopeGuard},
 };
 use cant_protocol::runner::{
     checkpoint::{Frontier, Issue, MountId},

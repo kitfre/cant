@@ -5,7 +5,7 @@ use super::{
 use crate::config::GuestId;
 use crate::language::{Language, Managed};
 use crate::pool::runtime::Writer;
-use crate::store::janet::{Fault, Partition, Scope, ScopeGuard};
+use crate::store::checkpoints::{Fault, Partition, Scope, ScopeGuard};
 use cant_protocol::daemon::{AdapterScope, ReplLaunchId, ReplRoomRoute};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;

@@ -236,7 +236,7 @@ mod tests {
             }
             assert!(target.scope(&mut args).is_some());
             assert_eq!(args, json!({"op":"history"}));
-            let client = janet::Client::managed(target);
+            let client = durable::Client::managed(target);
             let valid = |raw: &str| client.valid_envelope(raw, &serde_json::from_str(raw).unwrap());
             let raw = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"repl","_meta":{"progressToken":1},"arguments":{"op":"history"}}}"#;
             assert!(valid(raw));
@@ -260,7 +260,7 @@ mod tests {
     fn options(driver: &str, socket: &Path) -> McpOptions {
         let target = Target::select(driver, socket, |k| env(socket, k)).unwrap();
         McpOptions {
-            target: McpTarget(Route::Janet(janet::Client::managed(target))),
+            target: McpTarget(Route::Janet(durable::Client::managed(target))),
             worker_driver: driver.into(),
             enable_background_tool: driver == "agy",
             ..Default::default()

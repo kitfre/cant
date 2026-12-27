@@ -1,7 +1,7 @@
 //! An idle child stays owned by the workspace until final admission. A cold
 //! candidate, its restored locks and a proposed catalog are disposable until then.
 use super::*;
-use crate::executor::janet::{EncodedMounts, OpenError, Opened, RestoreError};
+use crate::executor::checkpoint::{EncodedMounts, OpenError, Opened, RestoreError};
 use crate::language::Language;
 use cant_protocol::runner::MountedPrelude;
 

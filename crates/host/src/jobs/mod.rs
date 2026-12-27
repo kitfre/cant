@@ -369,7 +369,7 @@ impl JobManager {
     pub(crate) fn drain_janet_inbox(
         &self,
         sid: &str,
-        guard: &crate::store::janet::ScopeGuard,
+        guard: &crate::store::checkpoints::ScopeGuard,
     ) -> Vec<CompletionNotice> {
         // The room lock is already held. Check *inside* the replacement inbox lock;
         // the caller retires the wake without dropping the room lock in between.

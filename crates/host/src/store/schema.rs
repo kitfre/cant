@@ -1042,12 +1042,11 @@ fn migrate_v25_repl_checkpoints(
                         )
                         .map_err(migration)?;
                     let id = format!("v2-{}", uuid::Uuid::new_v4().simple());
-                    let comp = super::janet::sidecar::write_sidecar(dir, &id, &body).map_err(
-                        |source| DbOpenError::Io {
+                    let comp = super::checkpoints::sidecar::write_sidecar(dir, &id, &body)
+                        .map_err(|source| DbOpenError::Io {
                             context: "migrate v24 checkpoint body to sidecar",
                             source,
-                        },
-                    )?;
+                        })?;
                     created_blobs.push(id.clone());
                     blob_id = Some(id);
                     raw_bytes = body.len() as i64;
@@ -1097,7 +1096,7 @@ fn migrate_v25_repl_checkpoints(
     })();
 
     if result.is_err() {
-        super::janet::sidecar::delete_sidecars(checkpoints_dir.as_deref(), &created_blobs);
+        super::checkpoints::sidecar::delete_sidecars(checkpoints_dir.as_deref(), &created_blobs);
     }
     result
 }
@@ -1485,7 +1484,7 @@ mod tests {
         assert_eq!(raw_bytes, 4096);
         assert!(comp_bytes > 0 && comp_bytes < raw_bytes);
         let ckpt_dir = dir.path().join("checkpoints");
-        let restored = crate::store::janet::sidecar::read_sidecar_bounded(
+        let restored = crate::store::checkpoints::sidecar::read_sidecar_bounded(
             &ckpt_dir,
             &blob_id,
             raw_bytes,

@@ -16,8 +16,8 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, timeout_at, Instant};
 
-pub(crate) mod janet;
-pub use janet::checkpoint_offers;
+pub(crate) mod checkpoint;
+pub use checkpoint::checkpoint_offers;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const GUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -60,7 +60,7 @@ pub enum ExecutorError {
 }
 
 struct RunningChild {
-    link: Option<janet::Link>,
+    link: Option<checkpoint::Link>,
     process: RunnerProcess,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -71,7 +71,7 @@ struct RunningChild {
 }
 
 pub(crate) struct Dispatch {
-    pub scope: Option<crate::store::janet::ScopeGuard>,
+    pub scope: Option<crate::store::checkpoints::ScopeGuard>,
     pub ctx: CallContext,
     // Includes withheld winners. Exact tool lookup must not silently fall
     // through to a different path, even one reserved for a builtin.
@@ -492,7 +492,7 @@ impl RunnerExecutor {
         let mut sequence = child
             .link
             .as_ref()
-            .map(|_| janet::Sequence::for_runner(&child.identity.id));
+            .map(|_| checkpoint::Sequence::for_runner(&child.identity.id));
         budget
             .write_frame(&mut child.stdin, &frame, &console)
             .await?;

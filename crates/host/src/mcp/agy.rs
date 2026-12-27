@@ -194,7 +194,7 @@ mod tests {
         let path = dir.path().join("rpc");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let target = Target::select(managed).unwrap();
-        let client = janet::Client::agy_for_test(target);
+        let client = durable::Client::agy_for_test(target);
         let endpoint = Endpoint::Guarded {
             path: &path,
             client: &client,

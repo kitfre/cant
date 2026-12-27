@@ -3,7 +3,7 @@
 mod catalog;
 mod completion;
 mod display;
-mod janet;
+mod durable;
 pub(crate) mod modules;
 use crate::adapter::AdapterHub;
 use crate::capability::{
@@ -32,9 +32,9 @@ use cant_protocol::runner::{
     MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
 };
 use catalog::{CallCatalog, GenerationContracts, WorkspaceCatalog};
-pub(crate) use janet::ManagedWorkspaces;
+pub(crate) use durable::ManagedWorkspaces;
 #[doc(hidden)]
-pub use janet::WorkspaceCheckpointStats;
+pub use durable::WorkspaceCheckpointStats;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -93,7 +93,7 @@ pub struct WorkspaceMeta {
     contracts: std::sync::Mutex<GenerationContracts>,
     pub(crate) ptys: crate::capabilities::pty::Terminals,
     // A durable scope need not be a managed launch (e.g. a room workspace).
-    authority: Option<(crate::store::janet::ScopeGuard, Option<ReplLaunchId>)>,
+    authority: Option<(crate::store::checkpoints::ScopeGuard, Option<ReplLaunchId>)>,
 }
 
 #[cfg(test)]
@@ -124,12 +124,12 @@ impl WorkspaceMeta {
 
     pub(crate) fn managed_caller(
         &self,
-    ) -> Option<(&ReplLaunchId, &crate::store::janet::ScopeGuard)> {
+    ) -> Option<(&ReplLaunchId, &crate::store::checkpoints::ScopeGuard)> {
         let (scope, launch) = self.authority.as_ref()?;
         Some((launch.as_ref()?, scope))
     }
 
-    pub(crate) fn module_scope(&self) -> Option<&crate::store::janet::ScopeGuard> {
+    pub(crate) fn module_scope(&self) -> Option<&crate::store::checkpoints::ScopeGuard> {
         self.authority.as_ref().map(|(scope, _)| scope)
     }
 
@@ -218,7 +218,7 @@ struct ReplWorkspace {
     outputs: Arc<crate::capabilities::output::OutputStore>,
     pins: Arc<crate::capabilities::workspace::Pins>,
     executor: Option<RunnerExecutor>,
-    durable: Option<janet::Durable>,
+    durable: Option<durable::Durable>,
     budgets: crate::config::ReplBudgets,
     last_activity: Instant,
     weak_self: std::sync::Weak<Mutex<ReplWorkspace>>,
@@ -322,9 +322,9 @@ impl ReplWorkspace {
             generation: self.generation,
             active,
             usage: self.usage,
-            durable_evaluations: durable.map_or(0, janet::Durable::completed_evaluations),
-            durability: durable.map(janet::Durable::durability_label),
-            approx_bytes: durable.and_then(janet::Durable::approx_bytes),
+            durable_evaluations: durable.map_or(0, durable::Durable::completed_evaluations),
+            durability: durable.map(durable::Durable::durability_label),
+            approx_bytes: durable.and_then(durable::Durable::approx_bytes),
         };
     }
 
@@ -394,7 +394,7 @@ impl ReplWorkspace {
         let suffix = self
             .durable
             .as_ref()
-            .map_or("", janet::Durable::header_suffix);
+            .map_or("", durable::Durable::header_suffix);
         if let Some(target_id) = id {
             if let Some(entry) = self.history.iter().find(|e| e.id == target_id) {
                 let (source, truncated) =
@@ -514,7 +514,7 @@ impl ReplWorkspace {
         // Keep the original admission epoch for every operation, even those
         // which never acquire a runner or dispatch ticket (notably History).
         if self.durable.as_ref().is_some_and(|d| d.scope.is_revoked()) {
-            return self.error_reply(None, "WorkspaceExpired", janet::STALE, None);
+            return self.error_reply(None, "WorkspaceExpired", durable::STALE, None);
         }
         match request {
             ReplRequest::Reset | ReplRequest::Close => {
@@ -967,7 +967,7 @@ impl ReplWorkspace {
                     biased;
                     _ = scope.revoked() => Err(ExecutorError::Runtime {
                         name: "WorkspaceExpired".into(),
-                        message: janet::STALE.into(),
+                        message: durable::STALE.into(),
                         console: vec![],
                     }),
                     result = executor.execute_prepared(run, dispatch) => result,
@@ -983,7 +983,7 @@ impl ReplWorkspace {
             self.meta.contracts.lock().unwrap().sealed = true;
         }
         self.executor = Some(executor);
-        if self.durable.as_ref().is_some_and(janet::Durable::lost) {
+        if self.durable.as_ref().is_some_and(durable::Durable::lost) {
             self.executor = None;
         }
         self.sync_meta();
@@ -1063,7 +1063,7 @@ impl ReplWorkspace {
         let suffix = self
             .durable
             .as_ref()
-            .map_or("", janet::Durable::header_suffix);
+            .map_or("", durable::Durable::header_suffix);
         let header = format!(
             "repl · {} · g{}{sub} · {status}{suffix}",
             self.workspace_id, self.generation
@@ -1325,7 +1325,7 @@ struct SlotKey {
     guest: &'static str,
     sid: String,
     cwd: String,
-    partition: crate::store::janet::Partition,
+    partition: crate::store::checkpoints::Partition,
 }
 impl SlotKey {
     fn matches(&self, key: &WorkspaceKey) -> bool {
@@ -1335,7 +1335,7 @@ impl SlotKey {
 
 type Slots = Mutex<HashMap<SlotKey, WorkspaceSlot>>;
 struct WorkspaceSlot {
-    watch: Option<janet::Watch>,
+    watch: Option<durable::Watch>,
     meta: Arc<WorkspaceMeta>,
     workspace: Arc<Mutex<ReplWorkspace>>,
 }
@@ -1771,7 +1771,7 @@ impl ReplManager {
             Path::new(&key.cwd),
         )?;
         let intent = if self.checkpoints {
-            janet::Intent::capture(&self.sessions, &request, language)?
+            durable::Intent::capture(&self.sessions, &request, language)?
         } else {
             None
         };
@@ -1788,7 +1788,7 @@ impl ReplManager {
             guest: language.id,
             sid: sid.clone(),
             cwd: key.cwd.clone(),
-            partition: scope.map_or(crate::store::janet::Partition::Unbound, |s| {
+            partition: scope.map_or(crate::store::checkpoints::Partition::Unbound, |s| {
                 s.partition().clone()
             }),
         };
@@ -1804,13 +1804,13 @@ impl ReplManager {
             let mut guard = self.workspaces.lock().await;
             if let Some(owner) = scope {
                 if owner.is_revoked() {
-                    return Err(janet::STALE.into());
+                    return Err(durable::STALE.into());
                 }
                 if let Some(old) = guard.get(&map_key).and_then(|s| s.watch.as_ref()) {
                     if old.scope.is_revoked() {
                         guard.remove(&map_key);
                     } else if !old.scope.same_epoch(owner) {
-                        return Err(janet::STALE.into());
+                        return Err(durable::STALE.into());
                     }
                 }
             }
@@ -1831,7 +1831,7 @@ impl ReplManager {
                             let mut ws = ReplWorkspace::new(key, self, provider.clone());
                             ws.weak_self = weak.clone();
                             watch = selection.as_ref().map(|selected| {
-                                janet::Watch::install(
+                                durable::Watch::install(
                                     selected,
                                     &mut ws,
                                     &self.workspaces,
@@ -1853,7 +1853,7 @@ impl ReplManager {
         };
         if let Some(previous) = selection.as_ref().and_then(|s| s.original.as_ref()) {
             if !Arc::ptr_eq(previous, &workspace) {
-                return Err(janet::STALE.into());
+                return Err(durable::STALE.into());
             }
         }
         let is_close = matches!(request, ReplRequest::Close);
@@ -1864,7 +1864,7 @@ impl ReplManager {
             _ => None,
         };
         let admitted = if let Some(selected) = &selection {
-            let pending = janet::Pending {
+            let pending = durable::Pending {
                 slots: &self.workspaces,
                 key: &map_key,
                 workspace: &workspace,
@@ -1895,7 +1895,7 @@ impl ReplManager {
             ws.worker_driver = driver;
         }
         if scope.is_some_and(|s| s.is_revoked()) {
-            return Err(janet::STALE.into());
+            return Err(durable::STALE.into());
         }
         let admission = ReplAdmission::Plain(&sid);
         let admission = scope.map_or(admission, ReplAdmission::Janet);
@@ -1924,7 +1924,7 @@ impl ReplManager {
         let mut resp = ws.run_scoped(request, turn, incoming_env).await;
         if let Some(owner) = scope {
             if owner.is_revoked() {
-                janet::retire(&self.workspaces, &map_key, owner).await;
+                durable::retire(&self.workspaces, &map_key, owner).await;
                 return Ok((resp, receipt));
             }
             if let (Some((route, projection)), Some(guest)) = (completions, language.guest()) {
@@ -2022,7 +2022,9 @@ impl ReplManager {
             .lock()
             .await
             .iter()
-            .find(|(k, _)| k.matches(key) && k.partition == crate::store::janet::Partition::Unbound)
+            .find(|(k, _)| {
+                k.matches(key) && k.partition == crate::store::checkpoints::Partition::Unbound
+            })
             .map(|(_, slot)| Arc::clone(&slot.workspace))
     }
 

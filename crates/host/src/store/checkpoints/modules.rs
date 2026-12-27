@@ -565,7 +565,7 @@ impl StateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::janet::tests::{partition, scope, Disk};
+    use crate::store::checkpoints::tests::{partition, scope, Disk};
     use crate::store::StoreOp;
     use std::{
         fs,

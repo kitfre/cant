@@ -588,7 +588,7 @@ mod direct {
             ),
         };
         let opts = McpOptions {
-            target: McpTarget(Route::Janet(janet::Client::agy_for_test(target))),
+            target: McpTarget(Route::Janet(durable::Client::agy_for_test(target))),
             worker_driver: "agy".into(),
             enable_background_tool: true,
             ..Default::default()

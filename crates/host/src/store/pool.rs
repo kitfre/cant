@@ -292,7 +292,7 @@ impl StateStore {
                 }
                 Ok((next, revoked_blobs))
             })?;
-            super::janet::sidecar::delete_sidecars(checkpoints_dir.as_deref(), &revoked_blobs);
+            super::checkpoints::sidecar::delete_sidecars(checkpoints_dir.as_deref(), &revoked_blobs);
             registry.revoke_slot(&saved.id.0);
             Ok(saved)
         }).await?;

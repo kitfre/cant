@@ -1349,7 +1349,7 @@ impl StateStore {
 #[test]
 fn janet_preflight_is_metadata_only_and_rejects_unsafe_paths() {
     if crate::daemon::launch_tests::run_isolated(
-        "store::janet::janet_preflight_is_metadata_only_and_rejects_unsafe_paths",
+        "store::checkpoints::janet_preflight_is_metadata_only_and_rejects_unsafe_paths",
     ) {
         return;
     }

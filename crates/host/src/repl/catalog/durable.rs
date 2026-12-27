@@ -1,8 +1,8 @@
 //! Non-authorizing generation locks. No callable, projection, route,
 //! incarnation, documentation or schema is part of the durable record.
 use super::*;
-use crate::executor::janet::RestoreError::{self, Invalid, Mismatch};
-use crate::store::janet::MAX_RESERVATIONS;
+use crate::executor::checkpoint::RestoreError::{self, Invalid, Mismatch};
+use crate::store::checkpoints::MAX_RESERVATIONS;
 use cant_protocol::runner::{checkpoint::MountId, MountedPrelude};
 use serde::{Deserialize, Serialize};
 
