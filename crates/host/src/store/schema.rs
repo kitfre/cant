@@ -968,7 +968,7 @@ fn run_migrations_with_dir(
         ensure_activity_display(conn)?;
         migrate_v31_session_events(conn)?;
     }
-    ensure_local_fts_seeded(conn)?;
+    ensure_local_fts_seeded(conn, data_dir)?;
     if data_dir.is_some() && version < CURRENT_SCHEMA_VERSION {
         let _ = conn.execute_batch(
             "PRAGMA main.wal_checkpoint(TRUNCATE);
@@ -1055,16 +1055,34 @@ fn local_is_attached(conn: &Connection) -> bool {
         .unwrap_or(false)
 }
 
+fn is_recoverable_local_corruption(err: &DbOpenError) -> bool {
+    match err {
+        DbOpenError::Corrupt { .. } => true,
+        DbOpenError::Sqlite { source, .. } => {
+            let msg = source.to_string();
+            msg.contains("fts5") || msg.contains("malformed") || msg.contains("corrupt")
+        }
+        _ => false,
+    }
+}
+
 fn attach_and_init_local(
     conn: &mut Connection,
     data_dir: Option<&Path>,
 ) -> Result<(), DbOpenError> {
-    if local_is_attached(conn) {
-        conn.execute_batch(LOCAL_SCHEMA_DDL)
-            .map_err(|e| classify_sqlite_error("init local schema", e))?;
-        return Ok(());
-    }
     let local_db = "local";
+    if local_is_attached(conn) {
+        match conn
+            .execute_batch(LOCAL_SCHEMA_DDL)
+            .map_err(|e| classify_sqlite_error("init local schema", e))
+        {
+            Ok(()) => return Ok(()),
+            Err(ref e) if data_dir.is_some() && is_recoverable_local_corruption(e) => {
+                let _ = conn.execute("DETACH DATABASE local", []);
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let Some(dir) = data_dir else {
         conn.execute("ATTACH DATABASE ':memory:' AS local", [])
             .map_err(|e| classify_sqlite_error("attach in-memory local.db", e))?;
@@ -1074,7 +1092,7 @@ fn attach_and_init_local(
     };
 
     let local_path = dir.join("local.db");
-    let attach = |c: &Connection| -> Result<(), DbOpenError> {
+    let init_local = |c: &Connection| -> Result<(), DbOpenError> {
         let path_str = local_path.to_str().ok_or_else(|| DbOpenError::Io {
             context: "local.db path must be valid UTF-8",
             source: std::io::Error::new(
@@ -1093,32 +1111,42 @@ fn attach_and_init_local(
                 detail: check,
             });
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&local_path, fs::Permissions::from_mode(0o600));
+        }
+        c.pragma_update(Some(local_db), "auto_vacuum", "INCREMENTAL")
+            .map_err(|e| classify_sqlite_error("pragma local.auto_vacuum", e))?;
+        c.pragma_update(Some(local_db), "journal_mode", "WAL")
+            .map_err(|e| classify_sqlite_error("pragma local.journal_mode", e))?;
+        c.pragma_update(Some(local_db), "synchronous", "NORMAL")
+            .map_err(|e| classify_sqlite_error("pragma local.synchronous", e))?;
+        c.execute_batch(LOCAL_SCHEMA_DDL)
+            .map_err(|e| classify_sqlite_error("init local schema", e))?;
         Ok(())
     };
 
-    if let Err(DbOpenError::Corrupt { .. }) = attach(conn) {
-        // local.db contains only host-local runtime state and rebuildable caches:
-        // discard corrupt local.db files and initialize a clean local database.
-        let _ = conn.execute("DETACH DATABASE local", []);
-        remove_local_db_files(&local_path);
-        attach(conn)?;
+    match init_local(conn) {
+        Ok(()) => Ok(()),
+        Err(ref e) if is_recoverable_local_corruption(e) => {
+            // local.db contains only host-local runtime state and rebuildable caches:
+            // discard corrupt local.db files and initialize a clean local database.
+            // Never bubble DbOpenError::Corrupt from local.db into cant.db quarantine.
+            let _ = conn.execute("DETACH DATABASE local", []);
+            remove_local_db_files(&local_path);
+            init_local(conn).map_err(|e| match e {
+                DbOpenError::Corrupt { context, detail } => {
+                    DbOpenError::Migration { context, detail }
+                }
+                other => other,
+            })
+        }
+        Err(e) => {
+            let _ = conn.execute("DETACH DATABASE local", []);
+            Err(e)
+        }
     }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&local_path, fs::Permissions::from_mode(0o600));
-    }
-
-    conn.pragma_update(Some(local_db), "auto_vacuum", "INCREMENTAL")
-        .map_err(|e| classify_sqlite_error("pragma local.auto_vacuum", e))?;
-    conn.pragma_update(Some(local_db), "journal_mode", "WAL")
-        .map_err(|e| classify_sqlite_error("pragma local.journal_mode", e))?;
-    conn.pragma_update(Some(local_db), "synchronous", "NORMAL")
-        .map_err(|e| classify_sqlite_error("pragma local.synchronous", e))?;
-    conn.execute_batch(LOCAL_SCHEMA_DDL)
-        .map_err(|e| classify_sqlite_error("init local schema", e))?;
-    Ok(())
 }
 
 fn main_table_exists(tx: &rusqlite::Transaction<'_>, name: &str) -> rusqlite::Result<bool> {
@@ -1319,7 +1347,7 @@ fn migrate_v31_session_events(conn: &mut Connection) -> Result<(), DbOpenError> 
     tx.commit().map_err(migration)
 }
 
-fn ensure_local_fts_seeded(conn: &mut Connection) -> Result<(), DbOpenError> {
+fn seed_local_fts(conn: &mut Connection) -> Result<(), DbOpenError> {
     let err = |e| classify_sqlite_error("seed local.search_fts", e);
     let seeded: Option<String> = conn
         .query_row(
@@ -1347,6 +1375,25 @@ fn ensure_local_fts_seeded(conn: &mut Connection) -> Result<(), DbOpenError> {
     )
     .map_err(err)?;
     tx.commit().map_err(err)
+}
+
+fn ensure_local_fts_seeded(
+    conn: &mut Connection,
+    data_dir: Option<&Path>,
+) -> Result<(), DbOpenError> {
+    match seed_local_fts(conn) {
+        Ok(()) => Ok(()),
+        Err(ref e) if data_dir.is_some() && is_recoverable_local_corruption(e) => {
+            // SQLite PRAGMA quick_check does not validate FTS5 shadow tables.
+            // Reset local.db once and retry before treating the error as cant.db corruption.
+            let dir = data_dir.expect("checked is_some");
+            let _ = conn.execute("DETACH DATABASE local", []);
+            remove_local_db_files(&dir.join("local.db"));
+            attach_and_init_local(conn, data_dir)?;
+            seed_local_fts(conn)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError> {
@@ -1627,6 +1674,9 @@ fn quarantine_corrupt_db(path: &Path) {
             let dst = path.with_file_name(format!("{base_name}.corrupt.{ts}{suffix}"));
             let _ = fs::rename(&src, &dst);
         }
+    }
+    if let Some(parent) = path.parent() {
+        remove_local_db_files(&parent.join("local.db"));
     }
 }
 
@@ -3314,5 +3364,76 @@ mod tests {
             )
             .unwrap();
         assert_eq!(turn3_rows, 1, "turn 3 must be stored in exactly one row");
+    }
+
+    #[test]
+    fn corrupt_local_db_and_fts_shadow_never_quarantine_healthy_cant_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PersistenceConfig {
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let (store, notice) = StateStore::open(&cfg).unwrap();
+        assert!(notice.is_none());
+        store.shutdown();
+        {
+            let db = Connection::open(dir.path().join("cant.db")).unwrap();
+            db.execute_batch(
+                "INSERT INTO channels(id, kind, name, created_at, updated_at)
+                     VALUES ('ch-local-guard', 'room', 'guard', 1, 1);
+                 INSERT INTO channel_messages(channel_id, seq, from_id, from_handle, body, timestamp_ms)
+                     VALUES ('ch-local-guard', 1, 'tester', 'tester', 'durable cantdb payload survives localdb corruption', 2);",
+            )
+            .unwrap();
+        }
+
+        let local_path = dir.path().join("local.db");
+        assert!(local_path.exists());
+
+        // Case 1: corrupt local.db header bytes directly.
+        fs::write(&local_path, b"not a valid sqlite database at all").unwrap();
+        let (store, notice) = StateStore::open(&cfg).unwrap();
+        assert!(
+            notice.is_none(),
+            "corrupt local.db must never quarantine healthy cant.db: {notice:?}"
+        );
+        let hits = store.search_messages("survives", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        store.shutdown();
+
+        // Case 2: corrupt FTS5 shadow table in local.db (passes quick_check, fails during FTS seed).
+        {
+            let ldb = Connection::open(&local_path).unwrap();
+            ldb.execute(
+                "INSERT OR REPLACE INTO local_meta(key, value) VALUES ('fts_seeded', '0')",
+                [],
+            )
+            .unwrap();
+            ldb.execute("DELETE FROM search_fts_config", []).unwrap();
+            ldb.execute(
+                "INSERT INTO search_fts_data(id, block) VALUES (999999, X'deadbeef')",
+                [],
+            )
+            .unwrap();
+        }
+        let (store, notice) = StateStore::open(&cfg).unwrap();
+        assert!(
+            notice.is_none(),
+            "corrupt local.search_fts shadow table must never quarantine healthy cant.db: {notice:?}"
+        );
+        let hits = store.search_messages("survives", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        store.shutdown();
+
+        // Confirm zero cant.db.corrupt.* files were ever created.
+        let corrupt_files: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert!(
+            corrupt_files.is_empty(),
+            "unexpected quarantine files: {corrupt_files:?}"
+        );
     }
 }

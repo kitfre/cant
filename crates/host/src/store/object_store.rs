@@ -493,8 +493,6 @@ impl ObjectStore for FsObjectStore {
                         visit(&child.path());
                     }
                 }
-            } else if meta.is_file() {
-                visit(&p);
             }
         }
         Ok(out)
@@ -576,6 +574,13 @@ impl ObjectStore for FsObjectStore {
 
     fn verify_checkpoint_bucket(&self, key: &str) -> io::Result<()> {
         let root = self.root_dir(ObjectNamespace::Checkpoints)?;
+        let root_meta = fs::symlink_metadata(root)?;
+        if !owned_private_dir(&root_meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "checkpoint root must be a private 0700 directory",
+            ));
+        }
         let bucket = checkpoint_bucket(key)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid blob_id"))?;
         let meta = fs::symlink_metadata(root.join(bucket))?;

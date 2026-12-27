@@ -152,7 +152,7 @@ enum ReplOp {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Authenticate checkpoints offline in a private, stopped v29 snapshot (no VM restore)
+    /// Authenticate checkpoints offline in a private, stopped v29-v31 snapshot (no VM restore)
     CheckpointCheck {
         #[arg(long, value_name = "ABS")]
         data_dir: PathBuf,

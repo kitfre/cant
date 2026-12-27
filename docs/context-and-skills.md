@@ -58,7 +58,7 @@ Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`
 
 ## Durable context frames, checkpoints & auto-rotation (`ctx/*`)
 
-Cant records an append-only durable frame log in SQLite (`context_frames` and `context_checkpoints`, spilling large bodies to `blobs/` and redacting pool/handle credentials) across all three interactive harnesses (`agy`, `pi`, `codex`):
+Cant records an append-only durable frame log in SQLite (`session_events` and `context_checkpoints`, spilling large bodies to `blobs/` and redacting pool/handle credentials) across all three interactive harnesses (`agy`, `pi`, `codex`):
 
 - **Passive capture:** `user` and `assistant` turns plus session-scoped `repl_eval` executions (with bounded 256 KiB bodies and per-session retention GC that preserves pinned frames and checkpoint-cited frames) are recorded automatically.
 - **Context operations** (Janet signatures below; Monty examples: `ctx.log(limit=10)`, `ctx.frame(frame_id)`, `ctx.checkpoint(brief="Review tests", rotate=False)`):

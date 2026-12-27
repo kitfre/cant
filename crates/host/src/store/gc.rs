@@ -1754,9 +1754,9 @@ fn finish_vacuum(
         }
     }
     let _ = conn.execute_batch(
-        "PRAGMA main.wal_checkpoint(TRUNCATE);
+        "PRAGMA local.incremental_vacuum(1024);
+         PRAGMA main.wal_checkpoint(TRUNCATE);
          PRAGMA local.wal_checkpoint(TRUNCATE);
-         PRAGMA local.incremental_vacuum(1024);
          PRAGMA optimize;",
     );
     let (_, freelist_after) = db_freelist_metrics(conn, db_path);

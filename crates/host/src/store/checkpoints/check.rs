@@ -16,7 +16,7 @@ impl StateStore {
         F: Future<Output = std::result::Result<Vec<Offer>, String>>,
     {
         let mut db = open_snapshot(dir).map_err(|_| {
-            "Expected a private, closed v29 snapshot at an absolute path (no pending WAL or journal)"
+            "Expected a private, closed v29-v31 snapshot at an absolute path (no pending WAL or journal)"
         })?;
         let mut candidates = Vec::new();
         for guest in GuestId::ALL {

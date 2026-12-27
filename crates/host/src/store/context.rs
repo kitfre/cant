@@ -1967,6 +1967,7 @@ pub(super) fn create_checkpoint(
 /// to any un-cited parent frames.
 pub(super) fn clone_checkpoint_for_branch(
     conn: &mut Connection,
+    blobs: &BlobStore,
     src_cp_id: &str,
     src_session_id: &str,
     dst_session_id: &str,
@@ -1996,6 +1997,7 @@ pub(super) fn clone_checkpoint_for_branch(
         i64,
         Option<String>,
         i64,
+        String,
     );
     let mut src_rows: Vec<BranchSourceRow> = Vec::new();
 
@@ -2005,7 +2007,7 @@ pub(super) fn clone_checkpoint_for_branch(
         }
         let row = tx
             .query_row(
-                "SELECT frame_id, frame_seq, frame_kind, summary, COALESCE(body, ''), body_blob_hash, byte_len, approx_tokens, pinned, refs_json, created_at_ms
+                "SELECT frame_id, frame_seq, frame_kind, summary, COALESCE(body, ''), body_blob_hash, byte_len, approx_tokens, pinned, refs_json, created_at_ms, event_kind
                  FROM session_events
                  WHERE frame_id = ?1 AND session_id = ?2 AND in_context = 1",
                 params![fid, src_session_id],
@@ -2022,6 +2024,7 @@ pub(super) fn clone_checkpoint_for_branch(
                         r.get::<_, i64>(8)?,
                         r.get::<_, Option<String>>(9)?,
                         r.get::<_, i64>(10)?,
+                        r.get::<_, String>(11)?,
                     ))
                 },
             )
@@ -2108,6 +2111,24 @@ pub(super) fn clone_checkpoint_for_branch(
             }
             serde_json::to_string(&val).unwrap_or_else(|_| raw.clone())
         });
+        let (body_text, body_blob_hash, byte_len, approx_tok, summary_text) = if row.11 == "turn" {
+            let raw = blobs.get_text(&row.4, row.5.as_deref(), row.6.max(0) as usize);
+            let sanitized = sanitize_body(&raw, blobs.max_blob_bytes());
+            let payload = blobs.put_lossless_text(&sanitized)?;
+            if let Some(ref hash) = payload.blob_hash {
+                record_blob_meta(&tx, hash, payload.raw_bytes, payload.compressed_bytes);
+            }
+            let red_summary = make_summary(&redact(row.3.clone()));
+            (
+                payload.inline_text,
+                payload.blob_hash,
+                payload.raw_bytes as i64,
+                approx_tokens(payload.raw_bytes) as i64,
+                red_summary,
+            )
+        } else {
+            (row.4.clone(), row.5.clone(), row.6, row.7, row.3.clone())
+        };
         tx.execute(
             "INSERT INTO session_events (
                 session_id, channel_id, event_kind, in_context,
@@ -2121,11 +2142,11 @@ pub(super) fn clone_checkpoint_for_branch(
                 new_id,
                 new_seq,
                 row.2,
-                row.3,
-                row.4,
-                row.5,
-                row.6,
-                row.7,
+                summary_text,
+                body_text,
+                body_blob_hash,
+                byte_len,
+                approx_tok,
                 row.8,
                 remapped_refs,
                 row.10,
@@ -2598,6 +2619,7 @@ impl Command {
             } => {
                 let _ = reply.send(clone_checkpoint_for_branch(
                     conn,
+                    blobs,
                     &src_cp_id,
                     &src_session_id,
                     &dst_session_id,
@@ -3125,9 +3147,16 @@ mod tests {
         )
         .unwrap();
 
-        let child_cp =
-            clone_checkpoint_for_branch(&mut conn, &cp.id, "sess_parent", "sess_child", None, 200)
-                .unwrap();
+        let child_cp = clone_checkpoint_for_branch(
+            &mut conn,
+            &blobs,
+            &cp.id,
+            "sess_parent",
+            "sess_child",
+            None,
+            200,
+        )
+        .unwrap();
         assert_eq!(child_cp.session_id, "sess_child");
         assert_ne!(child_cp.id, cp.id);
         assert!(!child_cp.projected_seed.contains(&f1.id));
@@ -3148,6 +3177,131 @@ mod tests {
             let f = get_frame(&conn, &blobs, &r.id).unwrap().unwrap();
             assert_eq!(f.meta.session_id, "sess_child");
         }
+    }
+
+    #[test]
+    fn branch_clone_redacts_turn_credentials_and_detaches_unredacted_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::new(Some(tmp.path().join("blobs")), 64, 1024 * 1024);
+        let mut conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, driver, cwd, role, status, next_turn_seq, created_at, updated_at)
+             VALUES ('sess_parent', 'agy', '/workspace/demo', 'peer', 'idle', 1, 100, 100),
+                    ('sess_child', 'agy', '/workspace/demo', 'peer', 'idle', 1, 100, 100)",
+            [],
+        )
+        .unwrap();
+
+        let inline_secret = "inline lease cant_lease_secretA1";
+        let blob_secret = format!(
+            "prefix {} token cant_handle_secretB2 suffix",
+            "x".repeat(5000)
+        );
+        let blob_payload = blobs.put_lossless_text(&blob_secret).unwrap();
+        let parent_blob_hash = blob_payload
+            .blob_hash
+            .clone()
+            .expect("large turn should spill to blob");
+        record_blob_meta(
+            &conn,
+            &parent_blob_hash,
+            blob_payload.raw_bytes,
+            blob_payload.compressed_bytes,
+        );
+
+        // Insert unified turn rows (event_kind = 'turn', in_context = 1) holding raw credentials.
+        conn.execute(
+            "INSERT INTO session_events (
+                session_id, event_kind, in_context, turn_seq, role,
+                frame_id, frame_seq, frame_kind, summary, body, body_blob_hash,
+                byte_len, approx_tokens, pinned, refs_json, created_at_ms
+             ) VALUES
+                ('sess_parent', 'turn', 1, 1, 'user', 'f-turn-inline', 1, 'user',
+                 'inline lease cant_lease_secretA1', ?1, NULL, ?2, 10, 0, '{\"turnSeq\":1}', 100),
+                ('sess_parent', 'turn', 1, 2, 'assistant', 'f-turn-blob', 2, 'assistant',
+                 'blob summary', ?3, ?4, ?5, 60, 0, '{\"turnSeq\":2}', 101)",
+            params![
+                inline_secret,
+                inline_secret.len() as i64,
+                blob_payload.inline_text,
+                parent_blob_hash,
+                blob_payload.raw_bytes as i64,
+            ],
+        )
+        .unwrap();
+
+        let cp = create_checkpoint(
+            &conn,
+            &blobs,
+            &CreateCheckpointRequest {
+                session_id: "sess_parent".into(),
+                channel_id: None,
+                parent_cp_id: None,
+                since_cp_id: None,
+                brief: "Branch with turn secrets".into(),
+                pins: Map::new(),
+                digest_rev: None,
+                digest_snapshot: None,
+                brief_source: None,
+                recent_full_frames: 4,
+                max_seed_tokens: 4_000,
+                trigger: CheckpointTrigger::Manual,
+                created_at_ms: 102,
+            },
+        )
+        .unwrap();
+
+        let child_cp = clone_checkpoint_for_branch(
+            &mut conn,
+            &blobs,
+            &cp.id,
+            "sess_parent",
+            "sess_child",
+            None,
+            200,
+        )
+        .unwrap();
+        assert_eq!(child_cp.frame_refs.len(), 2);
+
+        // Inspect child rows directly in SQLite and on-disk blobs to verify zero secret at rest.
+        let mut stmt = conn
+            .prepare(
+                "SELECT summary, body, body_blob_hash, byte_len
+                 FROM session_events
+                 WHERE session_id = 'sess_child'
+                 ORDER BY frame_seq ASC",
+            )
+            .unwrap();
+        let rows: Vec<(String, String, Option<String>, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+
+        // Row 1: inline turn redacted in both body and summary.
+        assert!(!rows[0].0.contains("cant_lease_secretA1"));
+        assert!(!rows[0].1.contains("cant_lease_secretA1"));
+        assert!(rows[0].1.contains("[redacted]"));
+
+        // Row 2: spilled turn must reference a NEW redacted blob, never the parent's raw blob.
+        let child_hash = rows[1]
+            .2
+            .as_deref()
+            .expect("redacted large body should spill to its own blob");
+        assert_ne!(child_hash, parent_blob_hash);
+        assert!(!rows[1].1.contains("cant_handle_secretB2"));
+        let child_text = blobs.get_text(&rows[1].1, Some(child_hash), rows[1].3 as usize);
+        assert!(!child_text.contains("cant_handle_secretB2"));
+        assert!(child_text.contains("[redacted]"));
+
+        // Parent's raw blob remains lossless.
+        let parent_text = blobs.get_text(
+            &blob_payload.inline_text,
+            Some(&parent_blob_hash),
+            blob_payload.raw_bytes,
+        );
+        assert_eq!(parent_text, blob_secret);
     }
 
     #[test]
