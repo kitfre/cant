@@ -2088,7 +2088,7 @@ fn external_git_no_receipt_retracts_durably_before_the_return_hook() {
 }
 
 fn reject_placeholder(f: &Fixture) -> rusqlite::Connection {
-    let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+    let db = rusqlite::Connection::open(f.dir.path().join("state/local.db")).unwrap();
     db.execute_batch(
         "CREATE TRIGGER reject_placeholder BEFORE UPDATE ON pool_slots
         WHEN json_type(OLD.record_json, '$.anchor') = 'object'
@@ -2266,7 +2266,7 @@ async fn external_git_reset_resolves_unknown_head_from_first_claim_cas() {
         let pool = start(&f).await;
         // Stop all writes after the first anchored CAS. No actor cleanup or
         // compensation can advance the durable record beyond that boundary.
-        let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+        let db = rusqlite::Connection::open(f.dir.path().join("state/local.db")).unwrap();
         db.execute_batch(
             "CREATE TRIGGER stop_after_claim BEFORE UPDATE ON pool_slots
             WHEN json_extract(OLD.record_json, '$.anchor.head_mode.kind') = 'unknown'
@@ -2378,7 +2378,7 @@ async fn external_git_discard_retires_pin_before_handoff_marker() {
     let (g, s, pin) = pinned_external_slot(&pool, &repo).await;
     // Stop at the marker CAS. The durable intent still permits recovery, but
     // the private ref must already be gone and the hook must not have run.
-    let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+    let db = rusqlite::Connection::open(f.dir.path().join("state/local.db")).unwrap();
     db.execute_batch(
         "CREATE TRIGGER interrupt_discard BEFORE UPDATE ON pool_slots
         WHEN json_extract(NEW.record_json, '$.anchor.returning') = 'Discard'
@@ -2996,7 +2996,7 @@ async fn reset_jj_recovers_unsafe_incomplete_and_missing_after_overlay_removal()
                 put(p, "extra", "dirty-edit");
                 let dirty = release(&pool, &g).await.unwrap();
                 assert_eq!(dirty_reason(&dirty.state), DirtyReason::Edits);
-                let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+                let db = rusqlite::Connection::open(f.dir.path().join("state/local.db")).unwrap();
                 db.execute_batch(
                     "CREATE TRIGGER interrupt_jj_reset_idle BEFORE UPDATE ON pool_slots
                     WHEN json_extract(NEW.record_json, '$.state.kind') = 'idle'
@@ -3381,7 +3381,7 @@ async fn reset_recovers_from_interrupted_install_and_final_commit_on_mode_flip()
             let dirty = &pool.snapshot().repos[0].slots[0];
             assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
 
-            let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+            let db = rusqlite::Connection::open(f.dir.path().join("state/local.db")).unwrap();
             db.execute_batch(
                 "CREATE TRIGGER interrupt_mode_flip_idle BEFORE UPDATE ON pool_slots
                 WHEN json_extract(NEW.record_json, '$.state.kind') = 'idle'
@@ -3474,7 +3474,7 @@ async fn reset_recovers_from_interrupted_install_and_final_commit_on_mode_flip()
             let dirty = &pool.snapshot().repos[0].slots[0];
             assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
 
-            let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+            let db = rusqlite::Connection::open(f.dir.path().join("state/local.db")).unwrap();
             db.execute_batch(
                 "CREATE TRIGGER interrupt_mid_install BEFORE UPDATE ON pool_slots
                 WHEN json_extract(OLD.record_json, '$.overlay_manifest.local') IS NULL
@@ -3530,7 +3530,7 @@ async fn reset_recovers_from_interrupted_install_and_final_commit_on_mode_flip()
                 vec![entry(".env", OverlayMode::Symlink)];
             let pool = start(&f).await;
             let dirty = &pool.snapshot().repos[0].slots[0];
-            let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+            let db = rusqlite::Connection::open(f.dir.path().join("state/local.db")).unwrap();
             db.execute_batch(
                 "CREATE TRIGGER interrupt_tamper_test BEFORE UPDATE ON pool_slots
                 WHEN json_extract(NEW.record_json, '$.state.kind') = 'idle'
@@ -3608,7 +3608,7 @@ async fn reset_recovers_retained_copy_replacement_across_post_rename_crash() {
             assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
 
             // Interrupt finish_overlay_replacement right after `.env` is renamed on disk.
-            let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+            let db = rusqlite::Connection::open(f.dir.path().join("state/local.db")).unwrap();
             db.execute_batch(
                 "CREATE TRIGGER interrupt_copy_finalize BEFORE UPDATE ON pool_slots
                 WHEN json_extract(OLD.record_json, '$.pending_overlay.path') = '.env'
@@ -3847,7 +3847,8 @@ async fn btrfs_reboot_dev_shift_preserves_idle_and_dirty_slots_and_upgrades_pool
         )
         .unwrap();
 
-        let mut stmt = conn
+        let local_conn = rusqlite::Connection::open(db_path.with_file_name("local.db")).unwrap();
+        let mut stmt = local_conn
             .prepare("SELECT slot_id, record_json FROM pool_slots ORDER BY slot_no")
             .unwrap();
         let rows: Vec<(String, String)> = stmt
@@ -3862,11 +3863,12 @@ async fn btrfs_reboot_dev_shift_preserves_idle_and_dirty_slots_and_upgrades_pool
             assert_eq!(anchor.identity.dev(), actual_dev);
             anchor.identity = anchor.identity.clone().with_dev(old_dev);
             let updated = serde_json::to_string(&record).unwrap();
-            conn.execute(
-                "UPDATE pool_slots SET record_json=?1 WHERE slot_id=?2",
-                rusqlite::params![updated, slot_id],
-            )
-            .unwrap();
+            local_conn
+                .execute(
+                    "UPDATE pool_slots SET record_json=?1 WHERE slot_id=?2",
+                    rusqlite::params![updated, slot_id],
+                )
+                .unwrap();
         }
     }
 
@@ -3974,7 +3976,8 @@ async fn btrfs_reboot_dev_shift_preserves_external_git_slot_and_rejects_swap() {
             [&legacy_root],
         )
         .unwrap();
-        let json: String = conn
+        let local_conn = rusqlite::Connection::open(db_path.with_file_name("local.db")).unwrap();
+        let json: String = local_conn
             .query_row(
                 "SELECT record_json FROM pool_slots WHERE slot_id=?1",
                 [&g.slot_id.0],
@@ -3984,11 +3987,12 @@ async fn btrfs_reboot_dev_shift_preserves_external_git_slot_and_rejects_swap() {
         let mut record: SlotRecord = serde_json::from_str(&json).unwrap();
         let anchor = record.anchor.as_mut().unwrap();
         anchor.identity = anchor.identity.clone().with_dev(old_dev);
-        conn.execute(
-            "UPDATE pool_slots SET record_json=?1 WHERE slot_id=?2",
-            rusqlite::params![serde_json::to_string(&record).unwrap(), g.slot_id.0],
-        )
-        .unwrap();
+        local_conn
+            .execute(
+                "UPDATE pool_slots SET record_json=?1 WHERE slot_id=?2",
+                rusqlite::params![serde_json::to_string(&record).unwrap(), g.slot_id.0],
+            )
+            .unwrap();
     }
 
     // Boot after simulated reboot: external slot remains ReadyToLand and can land!

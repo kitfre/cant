@@ -33,14 +33,16 @@ fn db_files_size(db_path: Option<&Path>) -> u64 {
         .and_then(|s| s.to_str())
         .unwrap_or("cant.db");
     let mut total = 0u64;
-    for suffix in ["", "-wal", "-shm"] {
-        let p = if suffix.is_empty() {
-            path.to_path_buf()
-        } else {
-            path.with_file_name(format!("{base_name}{suffix}"))
-        };
-        if let Ok(meta) = fs::metadata(&p) {
-            total = total.saturating_add(meta.len());
+    for stem in [base_name, "local.db"] {
+        for suffix in ["", "-wal", "-shm"] {
+            let p = if suffix.is_empty() && stem == base_name {
+                path.to_path_buf()
+            } else {
+                path.with_file_name(format!("{stem}{suffix}"))
+            };
+            if let Ok(meta) = fs::metadata(&p) {
+                total = total.saturating_add(meta.len());
+            }
         }
     }
     total
@@ -155,7 +157,7 @@ fn compute_repl_checkpoint_stats(
                     COALESCE(ch_home.pinned, 0),
                     COALESCE(ch_sess.pinned, 0),
                     EXISTS(
-                        SELECT 1 FROM pool_slots ps
+                        SELECT 1 FROM local.pool_slots ps
                         WHERE rc.slot IS NOT NULL
                           AND rc.lease IS NOT NULL
                           AND ps.slot_id = rc.slot
@@ -581,7 +583,7 @@ pub(super) fn delete_channel_and_fts(
         .map(|(b, _)| b)
         .collect();
     conn.execute(
-        "DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
+        "DELETE FROM local.search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
         params![channel_id],
     )
     .map_err(|e| format!("delete channel search entries: {e}"))?;
@@ -698,7 +700,7 @@ pub(super) fn reset_channel_tx(
     // Retaining a Board binding never retains guest state, including cold aliases.
     let mut revoked_blobs = super::revoke_workspaces(conn, "home = ?1", params![channel_id])?;
     conn.execute(
-        "DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
+        "DELETE FROM local.search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
         params![channel_id],
     )
     .map_err(|e| format!("delete channel search entries: {e}"))?;
@@ -1229,7 +1231,7 @@ fn run_gc_inner(
                            AND rc.phase = 'clean'
                            AND COALESCE(ch_home.pinned, 0) = 0
                            AND NOT EXISTS(
-                               SELECT 1 FROM pool_slots ps
+                               SELECT 1 FROM local.pool_slots ps
                                WHERE rc.slot IS NOT NULL
                                  AND rc.lease IS NOT NULL
                                  AND ps.slot_id = rc.slot
@@ -1392,7 +1394,7 @@ fn run_gc_inner(
                            AND COALESCE(ch_home.pinned, 0) = 0
                            AND COALESCE(ch_sess.pinned, 0) = 0
                            AND NOT EXISTS(
-                               SELECT 1 FROM pool_slots ps
+                               SELECT 1 FROM local.pool_slots ps
                                WHERE rc.slot IS NOT NULL
                                  AND rc.lease IS NOT NULL
                                  AND ps.slot_id = rc.slot
@@ -1484,7 +1486,7 @@ fn run_gc_inner(
                        AND rc.phase = 'clean'
                        AND COALESCE(ch_home.pinned, 0) = 0
                        AND NOT EXISTS(
-                           SELECT 1 FROM pool_slots ps
+                           SELECT 1 FROM local.pool_slots ps
                            WHERE rc.slot IS NOT NULL
                              AND rc.lease IS NOT NULL
                              AND ps.slot_id = rc.slot
@@ -1765,7 +1767,9 @@ fn finish_vacuum(
         }
     }
     let _ = conn.execute_batch(
-        "PRAGMA wal_checkpoint(TRUNCATE);
+        "PRAGMA main.wal_checkpoint(TRUNCATE);
+         PRAGMA local.wal_checkpoint(TRUNCATE);
+         PRAGMA local.incremental_vacuum(1024);
          PRAGMA optimize;",
     );
     let (_, freelist_after) = db_freelist_metrics(conn, db_path);

@@ -209,7 +209,7 @@ impl Fixture {
             .unwrap()
     }
     fn record(&self) -> SlotRecord {
-        let conn = rusqlite::Connection::open(self.dir.path().join("state/cant.db")).unwrap();
+        let conn = rusqlite::Connection::open(self.dir.path().join("state/local.db")).unwrap();
         let json: String = conn
             .query_row(
                 "SELECT record_json FROM pool_slots WHERE slot_no=1",

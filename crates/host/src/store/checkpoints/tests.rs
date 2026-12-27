@@ -39,7 +39,13 @@ impl Disk {
         })
     }
     pub(super) fn db(&self) -> Connection {
-        Connection::open(self.path().join("cant.db")).unwrap()
+        let conn = Connection::open(self.path().join("cant.db")).unwrap();
+        let local = self.path().join("local.db");
+        if local.exists() {
+            conn.execute("ATTACH DATABASE ?1 AS local", [local.to_str().unwrap()])
+                .unwrap();
+        }
+        conn
     }
 }
 pub(super) fn scope(store: &StateStore, sid: &str) -> ScopeGuard {
@@ -813,7 +819,8 @@ async fn same_cwd_new_lease_revokes_old_scope_and_cold_image_in_slot_cas() {
         .await
         .is_err());
     assert!(!old.is_revoked());
-    db.execute("UPDATE pool_slots SET record_json=json_set(record_json,'$.state.owner.session_id','another')", []).unwrap();
+    let local_db = rusqlite::Connection::open(disk.path().join("local.db")).unwrap();
+    local_db.execute("UPDATE pool_slots SET record_json=json_set(record_json,'$.state.owner.session_id','another')", []).unwrap();
     assert!(matches!(store.load(&old, OFFER).await, Err(Fault::Stale)));
     store.pool_rebind(&mut slot, "demo".into()).await.unwrap();
     assert!(old.is_revoked());

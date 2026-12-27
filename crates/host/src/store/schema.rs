@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 29;
+pub const CURRENT_SCHEMA_VERSION: u32 = 30;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -959,8 +959,265 @@ fn run_migrations_with_dir(
             .map_err(migration)?;
         tx.commit().map_err(migration)?;
     }
+    attach_and_init_local(conn, data_dir)?;
+    if version < 30 {
+        migrate_v30_split_local_db(conn)?;
+    }
     // Some v22 stores predate the optional display extension.
-    ensure_activity_display(conn)
+    ensure_activity_display(conn)?;
+    ensure_local_fts_seeded(conn)?;
+    if data_dir.is_some() && version < CURRENT_SCHEMA_VERSION {
+        let _ = conn.execute_batch(
+            "PRAGMA main.wal_checkpoint(TRUNCATE);
+             PRAGMA local.wal_checkpoint(TRUNCATE);",
+        );
+    }
+    Ok(())
+}
+
+const LOCAL_SCHEMA_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS local.local_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS local.pool_slots (
+    slot_id TEXT PRIMARY KEY NOT NULL,
+    repo_key TEXT NOT NULL,
+    slot_no INTEGER NOT NULL CHECK(slot_no > 0),
+    version INTEGER NOT NULL CHECK(version > 0),
+    record_json TEXT NOT NULL,
+    UNIQUE(repo_key, slot_no)
+);
+CREATE TABLE IF NOT EXISTS local.pool_bindings (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    slot_id TEXT NOT NULL REFERENCES pool_slots(slot_id),
+    generation INTEGER NOT NULL CHECK(generation > 0)
+);
+CREATE TABLE IF NOT EXISTS local.repl_restarts (
+    id INTEGER PRIMARY KEY,
+    reason TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    evaluations INTEGER NOT NULL,
+    source_bytes INTEGER NOT NULL,
+    timestamp_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS local.idx_repl_restarts_session
+    ON repl_restarts(session_id, reason);
+CREATE TABLE IF NOT EXISTS local.repl_restart_totals (
+    reason TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    last_ms INTEGER NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS local.search_fts USING fts5(
+    from_handle,
+    body,
+    tokenize='unicode61'
+);
+CREATE TABLE IF NOT EXISTS local.context_compaction_ceilings (
+    driver TEXT NOT NULL,
+    driver_version TEXT NOT NULL,
+    model TEXT NOT NULL,
+    context_window INTEGER NOT NULL CHECK (context_window > 0),
+    ceiling_tokens INTEGER NOT NULL CHECK (ceiling_tokens > 0 AND ceiling_tokens <= context_window),
+    source TEXT NOT NULL CHECK (source IN ('wire', 'config', 'observed')),
+    observed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (driver, driver_version, model, context_window)
+);
+"#;
+
+fn remove_local_db_files(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let p = if suffix.is_empty() {
+            path.to_path_buf()
+        } else {
+            path.with_file_name(format!("local.db{suffix}"))
+        };
+        let _ = fs::remove_file(&p);
+    }
+}
+
+fn local_is_attached(conn: &Connection) -> bool {
+    conn.prepare("PRAGMA database_list")
+        .and_then(|mut stmt| {
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(1)?;
+                if name == "local" {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .unwrap_or(false)
+}
+
+fn attach_and_init_local(
+    conn: &mut Connection,
+    data_dir: Option<&Path>,
+) -> Result<(), DbOpenError> {
+    if local_is_attached(conn) {
+        conn.execute_batch(LOCAL_SCHEMA_DDL)
+            .map_err(|e| classify_sqlite_error("init local schema", e))?;
+        return Ok(());
+    }
+    let local_db = "local";
+    let Some(dir) = data_dir else {
+        conn.execute("ATTACH DATABASE ':memory:' AS local", [])
+            .map_err(|e| classify_sqlite_error("attach in-memory local.db", e))?;
+        conn.execute_batch(LOCAL_SCHEMA_DDL)
+            .map_err(|e| classify_sqlite_error("init in-memory local schema", e))?;
+        return Ok(());
+    };
+
+    let local_path = dir.join("local.db");
+    let attach = |c: &Connection| -> Result<(), DbOpenError> {
+        let path_str = local_path.to_str().ok_or_else(|| DbOpenError::Io {
+            context: "local.db path must be valid UTF-8",
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "non-UTF-8 local.db path",
+            ),
+        })?;
+        c.execute("ATTACH DATABASE ?1 AS local", [path_str])
+            .map_err(|e| classify_sqlite_error("attach local.db", e))?;
+        let check: String = c
+            .pragma_query_value(Some(local_db), "quick_check", |r| r.get(0))
+            .map_err(|e| classify_sqlite_error("pragma local.quick_check", e))?;
+        if check != "ok" {
+            return Err(DbOpenError::Corrupt {
+                context: "pragma local.quick_check",
+                detail: check,
+            });
+        }
+        Ok(())
+    };
+
+    if let Err(DbOpenError::Corrupt { .. }) = attach(conn) {
+        // local.db contains only host-local runtime state and rebuildable caches:
+        // discard corrupt local.db files and initialize a clean local database.
+        let _ = conn.execute("DETACH DATABASE local", []);
+        remove_local_db_files(&local_path);
+        attach(conn)?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&local_path, fs::Permissions::from_mode(0o600));
+    }
+
+    conn.pragma_update(Some(local_db), "auto_vacuum", "INCREMENTAL")
+        .map_err(|e| classify_sqlite_error("pragma local.auto_vacuum", e))?;
+    conn.pragma_update(Some(local_db), "journal_mode", "WAL")
+        .map_err(|e| classify_sqlite_error("pragma local.journal_mode", e))?;
+    conn.pragma_update(Some(local_db), "synchronous", "NORMAL")
+        .map_err(|e| classify_sqlite_error("pragma local.synchronous", e))?;
+    conn.execute_batch(LOCAL_SCHEMA_DDL)
+        .map_err(|e| classify_sqlite_error("init local schema", e))?;
+    Ok(())
+}
+
+fn main_table_exists(tx: &rusqlite::Transaction<'_>, name: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )
+}
+
+fn migrate_v30_split_local_db(conn: &mut Connection) -> Result<(), DbOpenError> {
+    let migration = |e| classify_migration_error("v30 split local.db", e);
+    let tx = conn.transaction().map_err(migration)?;
+
+    if main_table_exists(&tx, "pool_slots").map_err(migration)? {
+        tx.execute(
+            "INSERT OR IGNORE INTO local.pool_slots(slot_id, repo_key, slot_no, version, record_json)
+             SELECT slot_id, repo_key, slot_no, version, record_json FROM main.pool_slots",
+            [],
+        )
+        .map_err(migration)?;
+    }
+    if main_table_exists(&tx, "pool_bindings").map_err(migration)? {
+        tx.execute(
+            "INSERT OR IGNORE INTO local.pool_bindings(session_id, slot_id, generation)
+             SELECT session_id, slot_id, generation FROM main.pool_bindings",
+            [],
+        )
+        .map_err(migration)?;
+    }
+    if main_table_exists(&tx, "repl_restarts").map_err(migration)? {
+        tx.execute(
+            "INSERT OR IGNORE INTO local.repl_restarts(id, reason, session_id, cwd, evaluations, source_bytes, timestamp_ms)
+             SELECT id, reason, session_id, cwd, evaluations, source_bytes, timestamp_ms FROM main.repl_restarts",
+            [],
+        )
+        .map_err(migration)?;
+    }
+    if main_table_exists(&tx, "repl_restart_totals").map_err(migration)? {
+        tx.execute(
+            "INSERT OR IGNORE INTO local.repl_restart_totals(reason, count, last_ms)
+             SELECT reason, count, last_ms FROM main.repl_restart_totals",
+            [],
+        )
+        .map_err(migration)?;
+    }
+    if main_table_exists(&tx, "context_compaction_ceilings").map_err(migration)? {
+        tx.execute(
+            "INSERT OR IGNORE INTO local.context_compaction_ceilings(
+                driver, driver_version, model, context_window, ceiling_tokens, source, observed_at_ms
+             )
+             SELECT driver, driver_version, model, context_window, ceiling_tokens, source, observed_at_ms
+             FROM main.context_compaction_ceilings",
+            [],
+        )
+        .map_err(migration)?;
+    }
+
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS main.pool_bindings;
+         DROP TABLE IF EXISTS main.pool_slots;
+         DROP INDEX IF EXISTS main.idx_repl_restarts_session;
+         DROP TABLE IF EXISTS main.repl_restarts;
+         DROP TABLE IF EXISTS main.repl_restart_totals;
+         DROP TABLE IF EXISTS main.search_fts;
+         DROP TABLE IF EXISTS main.context_compaction_ceilings;",
+    )
+    .map_err(migration)?;
+
+    tx.pragma_update(Some("main"), "user_version", 30u32)
+        .map_err(migration)?;
+    tx.commit().map_err(migration)
+}
+
+fn ensure_local_fts_seeded(conn: &mut Connection) -> Result<(), DbOpenError> {
+    let err = |e| classify_sqlite_error("seed local.search_fts", e);
+    let seeded: Option<String> = conn
+        .query_row(
+            "SELECT value FROM local.local_meta WHERE key = 'fts_seeded'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    if seeded.as_deref() == Some("1") {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(err)?;
+    tx.execute("DELETE FROM local.search_fts", [])
+        .map_err(err)?;
+    tx.execute(
+        "INSERT INTO local.search_fts(rowid, from_handle, body)
+         SELECT rowid, from_handle, body FROM main.channel_messages",
+        [],
+    )
+    .map_err(err)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO local.local_meta(key, value) VALUES ('fts_seeded', '1')",
+        [],
+    )
+    .map_err(err)?;
+    tx.commit().map_err(err)
 }
 
 fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError> {
@@ -1912,10 +2169,11 @@ mod tests {
             sessions_cols(&db),
             sessions_cols(&open_in_memory().unwrap())
         );
-        let schema = |db: &Connection| {
-            db.prepare(
-                "SELECT type, name, sql FROM sqlite_master WHERE name LIKE '%repl_restart%' ORDER BY name",
-            )
+        let local_db = Connection::open(dir.path().join("local.db")).unwrap();
+        let schema = |db: &Connection, master: &str| {
+            db.prepare(&format!(
+                "SELECT type, name, sql FROM {master} WHERE name LIKE '%repl_restart%' ORDER BY name"
+            ))
             .unwrap()
             .query_map([], |r| {
                 Ok((
@@ -1928,9 +2186,13 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
         };
-        let migrated = schema(&db);
+        assert!(schema(&db, "sqlite_master").is_empty());
+        let migrated = schema(&local_db, "sqlite_master");
         assert_eq!(migrated.len(), 4, "{migrated:?}");
-        assert_eq!(migrated, schema(&open_in_memory().unwrap()));
+        assert_eq!(
+            migrated,
+            schema(&open_in_memory().unwrap(), "local.sqlite_master")
+        );
 
         db.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
             .unwrap();
@@ -2589,5 +2851,176 @@ mod tests {
         assert!(notice.is_none(), "unexpected notice: {notice:?}");
         assert!(store.get_context_checkpoint("cp-legacy").unwrap().is_some());
         store.shutdown();
+    }
+
+    #[test]
+    fn migrates_v29_to_v30_split_local_db_and_rebuilds_fts_when_local_db_missing() {
+        use crate::store::{CompactionCeilingRow, CompactionCeilingSource, StateStore, StoreOp};
+        use cant_protocol::daemon::{ChannelMessage, RestartReason};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cant.db");
+        let local_path = dir.path().join("local.db");
+
+        // Build a genuine v29 cant.db with rows in all 6 host-local/derived tables + messages.
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            configure_connection(&conn, true).unwrap();
+            run_migrations_with_dir(&mut conn, 0, None).unwrap();
+            // Seed a v29-shaped database directly by rewinding and recreating the 6 tables in main.
+            conn.execute_batch(
+                "DETACH DATABASE local;
+                 CREATE TABLE main.pool_slots (
+                     slot_id TEXT PRIMARY KEY NOT NULL,
+                     repo_key TEXT NOT NULL,
+                     slot_no INTEGER NOT NULL CHECK(slot_no > 0),
+                     version INTEGER NOT NULL CHECK(version > 0),
+                     record_json TEXT NOT NULL,
+                     UNIQUE(repo_key, slot_no)
+                 );
+                 CREATE TABLE main.pool_bindings (
+                     session_id TEXT PRIMARY KEY NOT NULL,
+                     slot_id TEXT NOT NULL REFERENCES pool_slots(slot_id),
+                     generation INTEGER NOT NULL CHECK(generation > 0)
+                 );
+                 CREATE TABLE main.repl_restarts (
+                     id INTEGER PRIMARY KEY,
+                     reason TEXT NOT NULL,
+                     session_id TEXT NOT NULL,
+                     cwd TEXT NOT NULL,
+                     evaluations INTEGER NOT NULL,
+                     source_bytes INTEGER NOT NULL,
+                     timestamp_ms INTEGER NOT NULL
+                 );
+                 CREATE INDEX main.idx_repl_restarts_session ON repl_restarts(session_id, reason);
+                 CREATE TABLE main.repl_restart_totals (
+                     reason TEXT PRIMARY KEY,
+                     count INTEGER NOT NULL,
+                     last_ms INTEGER NOT NULL
+                 );
+                 CREATE VIRTUAL TABLE main.search_fts USING fts5(from_handle, body, tokenize='unicode61');
+                 CREATE TABLE main.context_compaction_ceilings (
+                     driver TEXT NOT NULL,
+                     driver_version TEXT NOT NULL,
+                     model TEXT NOT NULL,
+                     context_window INTEGER NOT NULL CHECK (context_window > 0),
+                     ceiling_tokens INTEGER NOT NULL CHECK (ceiling_tokens > 0 AND ceiling_tokens <= context_window),
+                     source TEXT NOT NULL CHECK (source IN ('wire', 'config', 'observed')),
+                     observed_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (driver, driver_version, model, context_window)
+                 );
+                 INSERT INTO main.channels(id, kind, name, created_at, updated_at)
+                     VALUES ('ch-1', 'room', 'demo', 100, 100);
+                 INSERT INTO main.channel_messages(channel_id, seq, from_id, from_handle, body, timestamp_ms)
+                     VALUES ('ch-1', 1, 'p1', 'alice', 'searchable nebula token', 200);
+                 INSERT INTO main.pool_slots VALUES ('slot-1', 'repo-a', 1, 2, '{\"path\":\"/workspace/demo\"}');
+                 INSERT INTO main.pool_bindings VALUES ('sess-1', 'slot-1', 2);
+                 INSERT INTO main.repl_restarts(id, reason, session_id, cwd, evaluations, source_bytes, timestamp_ms)
+                     VALUES (1, 'budget_evaluations', 'sess-1', '/workspace/demo', 42, 1024, 300);
+                 INSERT INTO main.repl_restart_totals VALUES ('budget_evaluations', 3, 300);
+                 INSERT INTO main.context_compaction_ceilings
+                     VALUES ('codex', '1.0', 'gpt-5', 200000, 150000, 'observed', 400);
+                 PRAGMA user_version = 29;",
+            )
+            .unwrap();
+        }
+        assert!(!local_path.exists());
+
+        let cfg = crate::config::PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let (store, notice) = StateStore::open(&cfg).expect("open migrates v29 -> v30");
+        assert!(notice.is_none(), "unexpected notice: {notice:?}");
+        assert!(local_path.exists(), "local.db must be created");
+
+        // Verify all 6 tables migrated losslessly and FTS search works.
+        let hits = store.search_messages("nebula", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].from_handle, "alice");
+        assert_eq!(store.restart_totals(None).unwrap().budget_evaluations, 3);
+        let ceilings = store.load_compaction_ceilings().unwrap();
+        assert_eq!(ceilings.len(), 1);
+        assert_eq!(ceilings[0].ceiling_tokens, 150000);
+        store.shutdown();
+
+        // Verify cant.db no longer holds any of the 6 local tables.
+        {
+            let main_db = Connection::open(&db_path).unwrap();
+            let leftover: i64 = main_db
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE name IN ('pool_slots', 'pool_bindings', 'repl_restarts',
+                                    'repl_restart_totals', 'search_fts', 'context_compaction_ceilings')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(leftover, 0, "local tables must be dropped from cant.db");
+            let fk_errors: usize = main_db
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query_map([], |_| Ok(()))
+                .unwrap()
+                .count();
+            assert_eq!(fk_errors, 0);
+        }
+
+        // Simulate moving cant.db to a fresh host by deleting local.db* entirely.
+        remove_local_db_files(&local_path);
+        assert!(!local_path.exists());
+
+        let (store2, notice2) = StateStore::open(&cfg).expect("reopen without local.db");
+        assert!(notice2.is_none(), "unexpected notice: {notice2:?}");
+        assert!(local_path.exists(), "local.db must be recreated");
+        let hits2 = store2.search_messages("nebula", 10).unwrap();
+        assert_eq!(
+            hits2.len(),
+            1,
+            "local.search_fts must auto-rebuild from cant.db"
+        );
+
+        // New durable + local writes continue cleanly.
+        store2
+            .commit(StoreOp::InsertMessage {
+                channel_id: "ch-1".into(),
+                message: ChannelMessage {
+                    seq: 2,
+                    channel_id: "ch-1".into(),
+                    from: "p2".into(),
+                    from_handle: "bob".into(),
+                    body: "quasar signal".into(),
+                    timestamp_ms: 501,
+                    origin: None,
+                    history: None,
+                    reply_position: None,
+                },
+            })
+            .unwrap();
+        assert_eq!(store2.search_messages("quasar", 10).unwrap().len(), 1);
+        store2.record_restart(crate::store::RestartEvent {
+            reason: RestartReason::RuntimeFailure,
+            session_id: "sess-1".into(),
+            cwd: "/workspace/demo".into(),
+            evaluations: 1,
+            source_bytes: 10,
+            timestamp_ms: 502,
+        });
+        store2
+            .upsert_compaction_ceiling(CompactionCeilingRow {
+                driver: "pi".into(),
+                driver_version: "1.0".into(),
+                model: "m".into(),
+                context_window: 100_000,
+                ceiling_tokens: 80_000,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 503,
+            })
+            .unwrap();
+        store2.flush();
+        assert_eq!(store2.restart_totals(None).unwrap().runtime_failure, 1);
+        assert_eq!(store2.load_compaction_ceilings().unwrap().len(), 1);
+        store2.shutdown();
     }
 }

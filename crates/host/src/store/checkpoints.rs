@@ -293,7 +293,7 @@ fn collect_evictable_candidates(
                 COALESCE(ch_home.pinned, 0),
                 COALESCE(ch_sess.pinned, 0),
                 EXISTS(
-                    SELECT 1 FROM pool_slots ps
+                    SELECT 1 FROM local.pool_slots ps
                     WHERE rc.slot IS NOT NULL
                       AND rc.lease IS NOT NULL
                       AND ps.slot_id = rc.slot
@@ -894,6 +894,7 @@ impl StateStore {
             let result = (|| {
                 let seal = Seal::open(&dir, db)?;
                 db.pragma_update(None, "synchronous", "FULL")?;
+                let _ = db.pragma_update(Some("local"), "synchronous", "FULL");
                 reg.seal.set(seal).map_err(|_| Fault::Private)
             })();
             let _ = tx.send(result);

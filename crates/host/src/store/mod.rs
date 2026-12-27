@@ -1269,7 +1269,8 @@ fn handle_control(
                 let pages = freelist.min(gc::PERIODIC_VACUUM_MAX_PAGES);
                 gc::run_incremental_vacuum(conn, Some(pages));
                 let _ = conn.execute_batch(
-                    "PRAGMA wal_checkpoint(TRUNCATE);
+                    "PRAGMA main.wal_checkpoint(TRUNCATE);
+                     PRAGMA local.wal_checkpoint(TRUNCATE);
                      PRAGMA optimize;",
                 );
             }
@@ -1854,9 +1855,12 @@ fn apply_op_collecting(
                 .optional()
                 .unwrap_or(None);
             if let Some(rid) = rowid {
-                let _ = conn.execute("DELETE FROM search_fts WHERE rowid = ?1", params![rid]);
                 let _ = conn.execute(
-                    "INSERT INTO search_fts(rowid, from_handle, body) VALUES (?1, ?2, ?3)",
+                    "DELETE FROM local.search_fts WHERE rowid = ?1",
+                    params![rid],
+                );
+                let _ = conn.execute(
+                    "INSERT INTO local.search_fts(rowid, from_handle, body) VALUES (?1, ?2, ?3)",
                     params![rid, message.from_handle, fts_body],
                 );
             }
@@ -3016,14 +3020,14 @@ fn upsert_compaction_ceiling_row(
     let (driver, driver_version, model, context_window, ceiling_tokens, observed_at_ms) =
         validate_compaction_ceiling_row(row)?;
     conn.execute(
-        "INSERT INTO context_compaction_ceilings (
+        "INSERT INTO local.context_compaction_ceilings (
             driver, driver_version, model, context_window, ceiling_tokens, source, observed_at_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(driver, driver_version, model, context_window) DO UPDATE SET
             ceiling_tokens = excluded.ceiling_tokens,
             source = excluded.source,
             observed_at_ms = excluded.observed_at_ms
-         WHERE excluded.observed_at_ms >= context_compaction_ceilings.observed_at_ms",
+         WHERE excluded.observed_at_ms >= local.context_compaction_ceilings.observed_at_ms",
         params![
             driver,
             driver_version,
@@ -3042,7 +3046,7 @@ fn load_compaction_ceilings(conn: &Connection) -> Result<Vec<CompactionCeilingRo
     let mut stmt = conn
         .prepare(
             "SELECT driver, driver_version, model, context_window, ceiling_tokens, source, observed_at_ms
-             FROM context_compaction_ceilings",
+             FROM local.context_compaction_ceilings",
         )
         .map_err(|e| format!("prepare load compaction ceilings: {e}"))?;
     let rows = stmt
@@ -3233,9 +3237,9 @@ fn search_fts(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Search
     let mut stmt = conn
         .prepare(
             "SELECT m.channel_id, c.name, m.seq, m.from_handle, m.body, m.timestamp_ms
-             FROM search_fts f
-             JOIN channel_messages m ON m.rowid = f.rowid
-             LEFT JOIN channels c ON c.id = m.channel_id
+             FROM local.search_fts f
+             JOIN main.channel_messages m ON m.rowid = f.rowid
+             LEFT JOIN main.channels c ON c.id = m.channel_id
              WHERE search_fts MATCH ?1
              ORDER BY m.timestamp_ms DESC
              LIMIT ?2",
@@ -4138,10 +4142,13 @@ mod tests {
                  ALTER TABLE session_turns DROP COLUMN metrics_json;
                  ALTER TABLE session_activities DROP COLUMN display_json;
                  ALTER TABLE session_activities DROP COLUMN language;
-                 DROP TABLE context_compaction_ceilings;
+                 DROP TABLE IF EXISTS context_compaction_ceilings;
                  PRAGMA user_version = 20;",
             )
             .expect("downgrade to v20");
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(dir.path().join(format!("local.db{suffix}")));
+            }
             let uv: u32 = conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();

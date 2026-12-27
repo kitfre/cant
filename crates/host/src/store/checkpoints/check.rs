@@ -63,7 +63,8 @@ fn open_snapshot(dir: &Path) -> Result<Connection> {
         uri.as_str(),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )?;
-    if db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? != 29 {
+    let version = db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?;
+    if !(29..=crate::store::schema::CURRENT_SCHEMA_VERSION).contains(&version) {
         return Err(Fault::Invalid);
     }
     Ok(db)

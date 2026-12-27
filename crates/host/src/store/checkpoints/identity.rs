@@ -57,13 +57,17 @@ fn private_key(meta: &fs::Metadata) -> bool {
     owned_file(meta) && matches!(meta.mode() & 0o7777, 0o400 | 0o600) && meta.len() == 32
 }
 
-pub(super) const STORE_FILES: [&str; 6] = [
+pub(super) const STORE_FILES: [&str; 10] = [
     "cant.db",
     "cant.db-wal",
     "cant.db-shm",
     "cant.db-journal",
     "cant.db.lock",
     "janet.key",
+    "local.db",
+    "local.db-wal",
+    "local.db-shm",
+    "local.db-journal",
 ];
 
 // Binding also creates missing ancestors and opens/chmods the sibling lock.
@@ -393,8 +397,8 @@ impl Scope {
              AND (?2 IS NULL OR EXISTS(SELECT 1 FROM channels WHERE id=?2 AND closed=0 AND archived_at IS NULL
                   AND (?1 IS NULL OR ?1 IN (SELECT value FROM json_each(members_json)))
                   AND ((kind='room' AND private=0) OR ?6 IN (SELECT value FROM json_each(members_json)))))
-             AND CASE WHEN ?3 IS NULL THEN NOT EXISTS(SELECT 1 FROM pool_bindings WHERE session_id=?5)
-              ELSE EXISTS(SELECT 1 FROM pool_bindings b JOIN pool_slots s ON b.slot_id=s.slot_id
+             AND CASE WHEN ?3 IS NULL THEN NOT EXISTS(SELECT 1 FROM local.pool_bindings WHERE session_id=?5)
+              ELSE EXISTS(SELECT 1 FROM local.pool_bindings b JOIN local.pool_slots s ON b.slot_id=s.slot_id
                           WHERE b.session_id=?1 AND b.slot_id=?3 AND b.generation=?4 AND s.version=?4
                             AND json_extract(s.record_json,'$.state.kind')='leased'
                             AND json_extract(s.record_json,'$.state.owner.kind')='session'

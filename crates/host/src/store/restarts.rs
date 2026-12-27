@@ -68,7 +68,7 @@ fn record(conn: &mut Connection, event: &RestartEvent) -> rusqlite::Result<()> {
     let reason = event.reason.as_str();
     let at = event.timestamp_ms as i64;
     tx.execute(
-        "INSERT INTO repl_restarts(reason, session_id, cwd, evaluations, source_bytes, timestamp_ms)
+        "INSERT INTO local.repl_restarts(reason, session_id, cwd, evaluations, source_bytes, timestamp_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             reason,
@@ -80,12 +80,12 @@ fn record(conn: &mut Connection, event: &RestartEvent) -> rusqlite::Result<()> {
         ],
     )?;
     tx.execute(
-        "INSERT INTO repl_restart_totals(reason, count, last_ms) VALUES (?1, 1, ?2)
+        "INSERT INTO local.repl_restart_totals(reason, count, last_ms) VALUES (?1, 1, ?2)
          ON CONFLICT(reason) DO UPDATE SET count = count + 1, last_ms = max(last_ms, excluded.last_ms)",
         params![reason, at],
     )?;
     tx.execute(
-        "DELETE FROM repl_restarts WHERE id <= (SELECT max(id) FROM repl_restarts) - ?1",
+        "DELETE FROM local.repl_restarts WHERE id <= (SELECT max(id) FROM local.repl_restarts) - ?1",
         params![MAX_EVENTS],
     )?;
     tx.commit()
@@ -97,11 +97,11 @@ pub(super) fn totals(
 ) -> rusqlite::Result<ReplRestartTotals> {
     let (sql, args): (&str, Vec<&dyn rusqlite::ToSql>) = match &session_id {
         None => (
-            "SELECT reason, count, last_ms FROM repl_restart_totals",
+            "SELECT reason, count, last_ms FROM local.repl_restart_totals",
             Vec::new(),
         ),
         Some(id) => (
-            "SELECT reason, count(*), max(timestamp_ms) FROM repl_restarts
+            "SELECT reason, count(*), max(timestamp_ms) FROM local.repl_restarts
              WHERE session_id = ?1 GROUP BY reason",
             vec![id],
         ),

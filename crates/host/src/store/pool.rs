@@ -26,8 +26,16 @@ fn durable<T>(
     let previous: i64 = conn
         .pragma_query_value(None, "synchronous", |r| r.get(0))
         .map_err(unavailable)?;
+    let local_db = "local";
+    let local_previous: Option<i64> = conn
+        .pragma_query_value(Some(local_db), "synchronous", |r| r.get(0))
+        .ok();
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(unavailable)?;
+    if local_previous.is_some() {
+        conn.pragma_update(Some(local_db), "synchronous", "FULL")
+            .map_err(unavailable)?;
+    }
     let result = (|| {
         let tx = conn.transaction().map_err(unavailable)?;
         let value = op(&tx)?;
@@ -36,6 +44,10 @@ fn durable<T>(
     })();
     conn.pragma_update(None, "synchronous", previous)
         .map_err(unavailable)?;
+    if let Some(prev) = local_previous {
+        conn.pragma_update(Some(local_db), "synchronous", prev)
+            .map_err(unavailable)?;
+    }
     result
 }
 
@@ -48,8 +60,8 @@ pub(super) fn check_detach(
 ) -> Result<(), String> {
     let mut stmt = conn
         .prepare(
-            "SELECT s.record_json, m.value FROM pool_slots s
-             LEFT JOIN meta m ON m.key='pool_source:' || s.repo_key",
+            "SELECT s.record_json, m.value FROM local.pool_slots s
+             LEFT JOIN main.meta m ON m.key='pool_source:' || s.repo_key",
         )
         .map_err(|e| e.to_string())?;
     let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
@@ -161,7 +173,7 @@ impl StateStore {
                 let mut stmt = tx
                     .prepare(
                         "SELECT slot_id, repo_key, slot_no, version, record_json
-                 FROM pool_slots ORDER BY repo_key, slot_no",
+                 FROM local.pool_slots ORDER BY repo_key, slot_no",
                     )
                     .map_err(unavailable)?;
                 let mut rows = stmt.query([]).map_err(unavailable)?;
@@ -242,12 +254,12 @@ impl StateStore {
             let (saved, revoked_blobs) = durable(conn, |tx| {
                 let changed = if old.0 == 0 {
                     tx.execute(
-                        "INSERT INTO pool_slots(slot_id,repo_key,slot_no,version,record_json)
+                        "INSERT INTO local.pool_slots(slot_id,repo_key,slot_no,version,record_json)
                          VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
                         params![next.id.0, next.repo.0, next.index, next.version.0, json])
                 } else {
                     tx.execute(
-                        "UPDATE pool_slots SET version=?1, record_json=?2
+                        "UPDATE local.pool_slots SET version=?1, record_json=?2
                          WHERE slot_id=?3 AND version=?4 AND repo_key=?5 AND slot_no=?6",
                         params![next.version.0, json, next.id.0, old.0, next.repo.0, next.index])
                 }.map_err(unavailable)?;
@@ -270,21 +282,21 @@ impl StateStore {
                     }
                     Some(BindingChange::Bind(sid)) => {
                         let bound = tx.execute(
-                            "INSERT INTO pool_bindings(session_id,slot_id,generation)
+                            "INSERT INTO local.pool_bindings(session_id,slot_id,generation)
                              VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
                             params![sid, next.id.0, next.version.0]).map_err(unavailable)?;
                         if bound != 1 { return Err(PoolError::StaleLease); }
                     }
                     Some(BindingChange::Rebind(sid)) => {
                         let updated = tx.execute(
-                            "UPDATE pool_bindings SET generation=?3
+                            "UPDATE local.pool_bindings SET generation=?3
                              WHERE session_id=?1 AND slot_id=?2",
                             params![sid, next.id.0, next.version.0]).map_err(unavailable)?;
                         if updated != 1 { return Err(PoolError::StaleLease); }
                     }
                     Some(BindingChange::Retract(sid)) => {
                         let removed = tx.execute(
-                            "DELETE FROM pool_bindings WHERE session_id=?1 AND slot_id=?2 AND generation=?3",
+                            "DELETE FROM local.pool_bindings WHERE session_id=?1 AND slot_id=?2 AND generation=?3",
                             params![sid, next.id.0, old.0]).map_err(unavailable)?;
                         if removed != 1 { return Err(PoolError::Changed); }
                     }
@@ -313,9 +325,9 @@ impl StateStore {
         self.pool(|conn| {
             // Boot only, before admission: expired sessions, failed spawns and
             // removed rows no longer need provenance. Never delete slot history.
-            conn.execute("DELETE FROM pool_bindings WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id=pool_bindings.session_id)",[]).map_err(unavailable)?;
+            conn.execute("DELETE FROM local.pool_bindings WHERE NOT EXISTS (SELECT 1 FROM main.sessions WHERE id=local.pool_bindings.session_id)",[]).map_err(unavailable)?;
             let bindings = conn
-                .prepare("SELECT session_id,slot_id,generation FROM pool_bindings")
+                .prepare("SELECT session_id,slot_id,generation FROM local.pool_bindings")
                 .map_err(unavailable)?
                 .query_map([], |r| {
                     Ok((r.get(0)?, (SlotId(r.get(1)?), SlotVersion(r.get(2)?))))
@@ -324,7 +336,7 @@ impl StateStore {
                 .collect::<rusqlite::Result<_>>()
                 .map_err(unavailable)?;
             let paths = conn
-                .prepare("SELECT json_extract(record_json, '$.path') FROM pool_slots")
+                .prepare("SELECT json_extract(record_json, '$.path') FROM local.pool_slots")
                 .map_err(unavailable)?
                 .query_map([], |r| r.get::<_, String>(0).map(Into::into))
                 .map_err(unavailable)?
@@ -341,7 +353,7 @@ impl StateStore {
     ) -> Result<Option<(SlotId, SlotVersion)>, PoolError> {
         self.pool(move |conn| {
             conn.query_row(
-                "SELECT slot_id,generation FROM pool_bindings WHERE session_id=?1",
+                "SELECT slot_id,generation FROM local.pool_bindings WHERE session_id=?1",
                 [session_id],
                 |r| Ok((SlotId(r.get(0)?), SlotVersion(r.get(1)?))),
             )

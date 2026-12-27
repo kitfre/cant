@@ -1448,7 +1448,7 @@ async fn pooled_peer_resumes_dirty_edits_across_restart_and_rejects_foreign_or_q
             .data_dir
             .as_ref()
             .unwrap()
-            .join("cant.db");
+            .join("local.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         let (slot_id, record_json): (String, String) = conn
             .query_row("SELECT slot_id, record_json FROM pool_slots", [], |r| {
@@ -1497,7 +1497,7 @@ async fn pooled_peer_resumes_dirty_edits_across_restart_and_rejects_foreign_or_q
             .data_dir
             .as_ref()
             .unwrap()
-            .join("cant.db");
+            .join("local.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         let (slot_id, record_json): (String, String) = conn
             .query_row("SELECT slot_id, record_json FROM pool_slots", [], |r| {
