@@ -1088,7 +1088,7 @@ fn pool_live_status_refresh_land_discard_and_reset() {
         .unwrap()
         .status
         .success());
-    assert!(unavailable().contains("No workspace pool"));
+    assert!(run(&[]).contains("No matching repository in the running pool."));
     run(&["set", "--sccache", "off"]);
     run(&[
         "add",

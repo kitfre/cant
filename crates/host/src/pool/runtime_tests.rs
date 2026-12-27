@@ -2790,11 +2790,14 @@ async fn auto_enroll_and_land_auto_hibernates_idle_bound_session_with_steward_ru
         .catalog
         .get_by_api_path(&["workspaces".into(), "removeRepo".into()])
         .unwrap()
-        .call(&ctx, json!({ "repo": r, "confirm": true }))
-        .await;
+        .call(&ctx, json!({ "repo": r }))
+        .await
+        .expect_err("non-Admin Steward must not remove a repo mounted in another active room");
     assert!(
-        remove_shared.is_err(),
-        "non-Admin Steward must not remove a repo mounted in another active room"
+        remove_shared
+            .to_string()
+            .contains(&PoolError::Busy.to_string()),
+        "expected PoolError::Busy, got: {remove_shared}"
     );
 
     // Peer was gracefully Hibernated (NOT permanently Stopped).

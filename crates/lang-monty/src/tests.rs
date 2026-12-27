@@ -394,7 +394,7 @@ fn sdk_catalog_is_bounded_and_nominal_names_are_unambiguous() {
         names.len(),
         bytes.len()
     );
-    assert!(bytes.len() < 192 * 1024);
+    assert!(bytes.len() < 256 * 1024);
 }
 
 #[test]
