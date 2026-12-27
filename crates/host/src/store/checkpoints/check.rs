@@ -2,7 +2,7 @@
 use super::*;
 use crate::capability::CapabilityCatalog;
 use rusqlite::OpenFlags;
-use std::{fs, future::Future, os::unix::fs::MetadataExt};
+use std::future::Future;
 
 impl StateStore {
     /// Authenticate a closed snapshot against actual offers from the candidate
@@ -88,7 +88,8 @@ fn verify_rows(
          FROM repl_checkpoints rc NOT INDEXED",
     )?;
     let mut rows = stmt.query([])?;
-    let checkpoints = dir.join("checkpoints");
+    let objects =
+        crate::store::object_store::FsObjectStore::checkpoints_only(dir.join("checkpoints"));
     let seal = Seal::try_open_existing(dir);
     let (mut verified, mut in_flight, mut unavailable, mut evicted) = (0u64, 0u64, 0u64, 0u64);
     while let Some(row) = rows.next()? {
@@ -117,20 +118,16 @@ fn verify_rows(
         let saved = read_meta(&tx, seal, &key, &scope)?;
         match saved {
             LoadMeta::Clean(clean) => {
-                let bucket = sidecar::blob_bucket(&clean.blob_id).ok_or(Fault::Invalid)?;
-                let meta = fs::symlink_metadata(checkpoints.join(bucket))?;
-                if !meta.is_dir()
-                    || meta.uid() != rustix::process::geteuid().as_raw()
-                    || meta.mode() & 0o7777 != 0o700
-                {
-                    return Err(Fault::Private);
-                }
+                use crate::store::object_store::ObjectStore;
+                objects
+                    .verify_checkpoint_bucket(&clean.blob_id)
+                    .map_err(|_| Fault::Private)?;
                 let (_, offers) = candidates
                     .iter()
                     .find(|(g, _)| *g == guest)
                     .ok_or(Fault::Invalid)?;
                 let Verified(_, meta, _, _) =
-                    clean.verify(&checkpoints, seal, guest.as_str(), &scope, offers)?;
+                    clean.verify(&objects, seal, guest.as_str(), &scope, offers)?;
                 if meta.generation == u64::MAX
                     || (guest == GuestId::Janet && meta.usage.is_some())
                     || !catalog.accepts_checkpoint_reservations(&meta.reservations)

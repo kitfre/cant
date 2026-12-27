@@ -1,9 +1,10 @@
 //! Content-addressed zstd blob store for large messages, RoomEnv values, and tool/REPL outputs.
 
+use super::object_store::{FsObjectStore, ObjectNamespace, ObjectStore};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const ZSTD_LEVEL: i32 = 3;
 const PREVIEW_HALF_BYTES: usize = 2048;
@@ -18,30 +19,32 @@ pub struct StoredPayload {
 
 #[derive(Debug, Clone)]
 pub struct BlobStore {
-    blobs_dir: Option<PathBuf>,
+    objects: Option<Arc<dyn ObjectStore>>,
     inline_threshold: usize,
     max_blob_bytes: usize,
 }
 
 impl BlobStore {
     pub fn new(blobs_dir: Option<PathBuf>, inline_threshold: usize, max_blob_bytes: usize) -> Self {
+        let objects: Option<Arc<dyn ObjectStore>> =
+            blobs_dir.map(|dir| Arc::new(FsObjectStore::blobs_only(dir)) as Arc<dyn ObjectStore>);
+        Self::with_object_store(objects, inline_threshold, max_blob_bytes)
+    }
+
+    pub fn with_object_store(
+        objects: Option<Arc<dyn ObjectStore>>,
+        inline_threshold: usize,
+        max_blob_bytes: usize,
+    ) -> Self {
         Self {
-            blobs_dir,
+            objects,
             inline_threshold: inline_threshold.max(1024),
             max_blob_bytes: max_blob_bytes.max(4096),
         }
     }
 
-    pub fn blobs_dir(&self) -> Option<&Path> {
-        self.blobs_dir.as_deref()
-    }
-
-    pub fn blob_path(&self, hash: &str) -> Option<PathBuf> {
-        let dir = self.blobs_dir.as_ref()?;
-        if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        Some(dir.join(&hash[..2]).join(format!("{hash}.zst")))
+    pub(crate) fn objects(&self) -> Option<&Arc<dyn ObjectStore>> {
+        self.objects.as_ref()
     }
 
     /// Store text either inline (if `<= inline_threshold` or in-memory) or as a deduplicated
@@ -55,7 +58,15 @@ impl BlobStore {
 
     pub(super) fn put_lossless_text(&self, text: &str) -> Result<StoredPayload, String> {
         let raw_bytes = text.len();
-        if self.blobs_dir.is_none() || raw_bytes <= self.inline_threshold {
+        let Some(objects) = self.objects.as_ref() else {
+            return Ok(StoredPayload {
+                inline_text: text.to_owned(),
+                blob_hash: None,
+                raw_bytes,
+                compressed_bytes: 0,
+            });
+        };
+        if raw_bytes <= self.inline_threshold {
             return Ok(StoredPayload {
                 inline_text: text.to_owned(),
                 blob_hash: None,
@@ -65,33 +76,14 @@ impl BlobStore {
         }
 
         let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-        let path = self
-            .blob_path(&hash)
-            .ok_or_else(|| "invalid blob hash".to_string())?;
-
-        let compressed_bytes = if let Ok(meta) = fs::metadata(&path) {
-            meta.len() as usize
+        let compressed_bytes = if let Ok(Some(len)) = objects.size(ObjectNamespace::Blobs, &hash) {
+            len as usize
         } else {
             let compressed = zstd::bulk::compress(text.as_bytes(), ZSTD_LEVEL)
                 .map_err(|e| format!("zstd compress failed: {e}"))?;
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create blob dir {}: {e}", parent.display()))?;
-            }
-            let tmp = path.with_extension(format!("zst.tmp.{}", std::process::id()));
-            {
-                let mut f = fs::File::create(&tmp)
-                    .map_err(|e| format!("create temp blob {}: {e}", tmp.display()))?;
-                f.write_all(&compressed)
-                    .map_err(|e| format!("write temp blob {}: {e}", tmp.display()))?;
-            }
-            if let Err(e) = fs::rename(&tmp, &path) {
-                let _ = fs::remove_file(&tmp);
-                if !path.exists() {
-                    return Err(format!("rename blob {}: {e}", path.display()));
-                }
-            }
-            compressed.len()
+            objects
+                .put(ObjectNamespace::Blobs, &hash, &compressed)
+                .map_err(|e| format!("put blob {hash}: {e}"))? as usize
         };
 
         Ok(StoredPayload {
@@ -120,8 +112,8 @@ impl BlobStore {
                 Err(inline_text.to_owned())
             };
         };
-        if let Some(path) = self.blob_path(hash) {
-            if let Ok(compressed) = fs::read(&path) {
+        if let Some(objects) = self.objects.as_ref() {
+            if let Ok(compressed) = objects.get(ObjectNamespace::Blobs, hash) {
                 if let Ok(raw) = zstd::decode_all(compressed.as_slice()) {
                     if blake3::hash(&raw).to_hex().as_str() == hash {
                         if let Ok(text) = String::from_utf8(raw) {
@@ -147,46 +139,29 @@ impl BlobStore {
     }
 
     pub fn delete_blob(&self, hash: &str) -> u64 {
-        let Some(path) = self.blob_path(hash) else {
+        let Some(objects) = self.objects.as_ref() else {
             return 0;
         };
-        let sz = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if fs::remove_file(&path).is_ok() {
-            sz
-        } else {
-            0
-        }
+        objects.delete(ObjectNamespace::Blobs, hash).unwrap_or(0)
     }
 
-    /// Delete any `.zst` files under `blobs/` whose hash is not in `live_hashes`.
+    /// Delete any stored blobs whose hash is not in `live_hashes`.
     pub fn sweep_orphans(&self, live_hashes: &HashSet<String>, dry_run: bool) -> (usize, u64) {
-        let Some(dir) = self.blobs_dir.as_ref() else {
+        let Some(objects) = self.objects.as_ref() else {
             return (0, 0);
         };
-        let Ok(buckets) = fs::read_dir(dir) else {
+        let Ok(entries) = objects.list(ObjectNamespace::Blobs) else {
             return (0, 0);
         };
         let mut removed = 0usize;
         let mut freed = 0u64;
-        for bucket in buckets.flatten() {
-            let bpath = bucket.path();
-            if !bpath.is_dir() {
-                continue;
-            }
-            let Ok(files) = fs::read_dir(&bpath) else {
-                continue;
-            };
-            for entry in files.flatten() {
-                let path = entry.path();
-                let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let Some(hash) = fname.strip_suffix(".zst") else {
-                    continue;
-                };
-                if !live_hashes.contains(hash) {
-                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    if dry_run || fs::remove_file(&path).is_ok() {
+        for entry in entries {
+            if !live_hashes.contains(&entry.key) {
+                if dry_run {
+                    removed += 1;
+                    freed = freed.saturating_add(entry.size_bytes);
+                } else if let Ok(sz) = objects.delete(ObjectNamespace::Blobs, &entry.key) {
+                    if sz > 0 {
                         removed += 1;
                         freed = freed.saturating_add(sz);
                     }

@@ -21,7 +21,7 @@ pub(in crate::store) use identity::{revoke_admissions, Seal};
 pub(crate) use identity::{Partition, Registry, Scope, ScopeGuard};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tokio::sync::oneshot;
 
 pub(crate) const MAX_RESERVATIONS: usize = 512 * 1024;
@@ -732,7 +732,7 @@ fn decode_meta(row: &rusqlite::Row<'_>, seal: &Seal, lang: &str, s: &Scope) -> R
 impl CleanMeta {
     fn verify(
         self,
-        dir: &Path,
+        objects: &dyn super::object_store::ObjectStore,
         seal: &Seal,
         lang: &str,
         scope: &Scope,
@@ -748,8 +748,8 @@ impl CleanMeta {
             ..
         } = self;
         let legacy = sidecar::is_legacy_v2_blob_id(&blob_id);
-        let body = sidecar::read_sidecar_bounded(
-            dir,
+        let body = sidecar::read_sidecar_bounded_from(
+            objects,
             &blob_id,
             raw_bytes,
             (!legacy).then_some(compressed_bytes),
@@ -829,10 +829,6 @@ impl Command {
 }
 
 impl StateStore {
-    pub(super) fn checkpoints_dir(&self) -> Option<PathBuf> {
-        self.data_dir.as_ref().map(|d| d.join("checkpoints"))
-    }
-
     /// Metadata only: suitable before stopping an existing daemon. Does not
     /// acquire its lock, open SQLite, or read or create a key.
     pub fn preflight_janet(
@@ -854,6 +850,7 @@ impl StateStore {
         if !cfg.enabled {
             return Err(format!("{guest} requires persistent storage"));
         }
+        identity::validate_env_seal_key()?;
         if std::env::var_os("CANT_DATA_DIR")
             .is_some_and(|raw| raw.to_str().is_none() || !Path::new(&raw).is_absolute())
         {
@@ -993,7 +990,7 @@ impl StateStore {
             }
             LoadMeta::Clean(clean) => clean,
         };
-        let Some(dir) = self.checkpoints_dir() else {
+        let Some(objects) = self.objects() else {
             return Ok(Load::Lost(Reason::Invalid));
         };
         let registry = std::sync::Arc::clone(&self.janet);
@@ -1004,8 +1001,13 @@ impl StateStore {
                 return Err(Fault::Stale);
             }
             let seal = registry.seal().ok_or(Fault::Private)?;
-            let Ok(verified) = clean.verify(&dir, seal, guard.language(), guard.scope(), &[offer])
-            else {
+            let Ok(verified) = clean.verify(
+                objects.as_ref(),
+                seal,
+                guard.language(),
+                guard.scope(),
+                &[offer],
+            ) else {
                 return Ok(Load::Lost(Reason::Invalid));
             };
             if guard.is_revoked() {
@@ -1032,8 +1034,8 @@ impl StateStore {
                 next.advance_empty(tx, seal, "flight")
             })
             .await?;
-        if let (Some(dir), Some(blob_id)) = (self.checkpoints_dir(), old_blob) {
-            let _ = sidecar::delete_sidecar(&dir, &blob_id);
+        if let (Some(objects), Some(blob_id)) = (self.objects(), old_blob) {
+            let _ = sidecar::delete_sidecar_from(objects.as_ref(), &blob_id);
         }
         Ok(Flight(flight_cursor))
     }
@@ -1059,8 +1061,8 @@ impl StateStore {
                     cursor.advance_empty(tx, seal, "unavailable")
                 })
                 .await?;
-            if let (Some(dir), Some(blob_id)) = (self.checkpoints_dir(), old_blob) {
-                let _ = sidecar::delete_sidecar(&dir, &blob_id);
+            if let (Some(objects), Some(blob_id)) = (self.objects(), old_blob) {
+                let _ = sidecar::delete_sidecar_from(objects.as_ref(), &blob_id);
             }
             return Ok(Outcome::LiveOnly {
                 cursor: next,
@@ -1086,8 +1088,8 @@ impl StateStore {
                     Ok((next, cap, old_blob))
                 })
                 .await?;
-            if let (Some(dir), Some(blob_id)) = (self.checkpoints_dir(), old_blob) {
-                let _ = sidecar::delete_sidecar(&dir, &blob_id);
+            if let (Some(objects), Some(blob_id)) = (self.objects(), old_blob) {
+                let _ = sidecar::delete_sidecar_from(objects.as_ref(), &blob_id);
             }
             return Ok(Outcome::LiveOnly {
                 cursor: next,
@@ -1108,14 +1110,14 @@ impl StateStore {
         let next_revision = cursor.revision.checked_add(1).ok_or(Fault::Invalid)?;
         let raw_bytes = body.len() as u64;
         let blob_id = sidecar::fresh_blob_id();
-        let checkpoints_dir = self.checkpoints_dir().ok_or(Fault::Private)?;
+        let objects = self.objects().ok_or(Fault::Private)?;
         let registry = std::sync::Arc::clone(&self.janet);
         let guard_bg = guard.clone();
         let cursor_bg = cursor.clone();
         let header_bg = header.clone();
         let reservations_bg = meta.reservations.clone();
         let blob_id_bg = blob_id.clone();
-        let dir_bg = checkpoints_dir.clone();
+        let objects_bg = std::sync::Arc::clone(&objects);
 
         // Off-actor: zstd compression + fsync + atomic rename FIRST so exact compressed_bytes
         // is authenticated into the streaming v3 HMAC.
@@ -1124,7 +1126,7 @@ impl StateStore {
                 return Err(Fault::Stale);
             }
             let seal = registry.seal().ok_or(Fault::Private)?;
-            let compressed = sidecar::write_sidecar(&dir_bg, &blob_id_bg, &body)?;
+            let compressed = sidecar::write_sidecar_to(objects_bg.as_ref(), &blob_id_bg, &body)?;
             let tag_res = seal.authenticate(
                 AuthV3Fields {
                     language: cursor_bg.guard.language(),
@@ -1145,12 +1147,12 @@ impl StateStore {
             let tag = match tag_res {
                 Ok(t) => t,
                 Err(e) => {
-                    let _ = sidecar::delete_sidecar(&dir_bg, &blob_id_bg);
+                    let _ = sidecar::delete_sidecar_from(objects_bg.as_ref(), &blob_id_bg);
                     return Err(e);
                 }
             };
             if guard_bg.is_revoked() {
-                let _ = sidecar::delete_sidecar(&dir_bg, &blob_id_bg);
+                let _ = sidecar::delete_sidecar_from(objects_bg.as_ref(), &blob_id_bg);
                 return Err(Fault::Stale);
             }
             Ok((tag, compressed))
@@ -1283,13 +1285,13 @@ impl StateStore {
         match commit_res {
             Ok((outcome, evicted_blobs, discard_new)) => {
                 if discard_new {
-                    let _ = sidecar::delete_sidecar(&checkpoints_dir, &blob_id);
+                    let _ = sidecar::delete_sidecar_from(objects.as_ref(), &blob_id);
                 }
-                sidecar::delete_sidecars(Some(&checkpoints_dir), &evicted_blobs);
+                sidecar::delete_sidecars_from(Some(objects.as_ref()), &evicted_blobs);
                 Ok(outcome)
             }
             Err(err) => {
-                let _ = sidecar::delete_sidecar(&checkpoints_dir, &blob_id);
+                let _ = sidecar::delete_sidecar_from(objects.as_ref(), &blob_id);
                 Err(err)
             }
         }
@@ -1298,7 +1300,7 @@ impl StateStore {
     pub(crate) async fn forget(&self, guard: &ScopeGuard) -> Result<()> {
         let guard = guard.clone();
         let (reply, rx) = oneshot::channel();
-        let checkpoints_dir = self.checkpoints_dir();
+        let objects = self.objects();
         self.janet_command(move |db, _, _, _| {
             let result = guard.transaction(db, |tx| {
                 let s = guard.scope();
@@ -1311,7 +1313,7 @@ impl StateStore {
             });
             let res = match result {
                 Ok(blobs) => {
-                    sidecar::delete_sidecars(checkpoints_dir.as_deref(), &blobs);
+                    sidecar::delete_sidecars_from(objects.as_deref(), &blobs);
                     // All queued users share this epoch. Never retire a later reattachment.
                     guard.retire();
                     Ok(())

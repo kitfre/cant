@@ -125,6 +125,33 @@ pub(super) fn check_files(dir: &Path, require_db: bool) -> Result<()> {
     Ok(())
 }
 
+pub(in crate::store) const SEAL_KEY_ENV: &str = "CANT_SEAL_KEY";
+
+pub(in crate::store) fn parse_seal_key_hex(raw: &str) -> Result<[u8; 32]> {
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Fault::Invalid);
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&raw[2 * i..2 * i + 2], 16).map_err(|_| Fault::Invalid)?;
+    }
+    Ok(out)
+}
+
+fn parse_env_seal_key(raw: Option<std::ffi::OsString>) -> Result<Option<[u8; 32]>> {
+    let Some(os) = raw else {
+        return Ok(None);
+    };
+    let s = os.to_str().ok_or(Fault::Invalid)?;
+    parse_seal_key_hex(s).map(Some)
+}
+
+pub(super) fn validate_env_seal_key() -> std::result::Result<(), String> {
+    parse_env_seal_key(std::env::var_os(SEAL_KEY_ENV))
+        .map(|_| ())
+        .map_err(|_| format!("{SEAL_KEY_ENV} must be exactly 64 hex characters"))
+}
+
 impl Seal {
     fn host_identity() -> Result<([u8; 32], Vec<[u8; 32]>)> {
         static HOST: OnceLock<Option<[u8; 32]>> = OnceLock::new();
@@ -143,10 +170,30 @@ impl Seal {
         Ok((host, previous))
     }
 
-    /// Read-only open of an existing private `janet.key` without ever creating
-    /// one. Used by GC when `enable_janet()` has not been invoked on this store.
+    /// Construct a `Seal` directly from injected 32-byte key material (for env/secret-manager
+    /// deployments or tests without a host-local `janet.key` file).
+    pub(in crate::store) fn from_key_bytes(bytes: &[u8; 32]) -> Result<Self> {
+        let (host, previous) = Self::host_identity()?;
+        Ok(Self {
+            key: hmac::Key::new(hmac::HMAC_SHA256, bytes),
+            host,
+            previous,
+        })
+    }
+
+    /// Read-only open of an existing seal key (`CANT_SEAL_KEY` if set, otherwise private
+    /// `janet.key`) without ever creating one. Fails closed if `CANT_SEAL_KEY` is malformed.
     pub(in crate::store) fn try_open_existing(dir: &Path) -> Option<Self> {
+        Self::try_open_existing_with_env(dir, std::env::var_os(SEAL_KEY_ENV))
+    }
+
+    fn try_open_existing_with_env(dir: &Path, env_val: Option<std::ffi::OsString>) -> Option<Self> {
         check_files(dir, false).ok()?;
+        match parse_env_seal_key(env_val) {
+            Ok(Some(bytes)) => return Self::from_key_bytes(&bytes).ok(),
+            Err(_) => return None,
+            Ok(None) => {}
+        }
         let (host, previous) = Self::host_identity().ok()?;
         let path = dir.join("janet.key");
         let mut file = OpenOptions::new()
@@ -168,7 +215,18 @@ impl Seal {
     }
 
     pub(super) fn open(dir: &Path, db: &Connection) -> Result<Self> {
+        Self::open_with_env(dir, db, std::env::var_os(SEAL_KEY_ENV))
+    }
+
+    fn open_with_env(
+        dir: &Path,
+        db: &Connection,
+        env_val: Option<std::ffi::OsString>,
+    ) -> Result<Self> {
         check_files(dir, true)?;
+        if let Some(bytes) = parse_env_seal_key(env_val)? {
+            return Self::from_key_bytes(&bytes);
+        }
         let (host, previous) = Self::host_identity()?;
         let path = dir.join("janet.key");
         let mut bytes = [0; 32];
@@ -681,5 +739,61 @@ mod tests {
         let current = upgrade.authenticate(fields, parts, None).unwrap();
         assert_eq!(current, isolated.authenticate(fields, parts, None).unwrap());
         assert!(next.authenticate(fields, parts, Some(&current)).is_err());
+    }
+
+    #[test]
+    fn env_seal_key_parses_authenticates_and_fails_closed() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+
+        let valid_hex = "0123456789abcdef".repeat(4);
+        let parsed = parse_seal_key_hex(&valid_hex).unwrap();
+        assert_eq!(parsed[0], 0x01);
+        assert_eq!(parsed[31], 0xef);
+        for bad in ["", "0123", &"z".repeat(64), &format!(" {valid_hex}")] {
+            assert!(parse_seal_key_hex(bad).is_err(), "expected err for {bad:?}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let db_path = dir.join("cant.db");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE repl_checkpoints (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Valid CANT_SEAL_KEY opens without creating janet.key on disk.
+        let seal_a = Seal::open_with_env(&dir, &db, Some(OsString::from(&valid_hex))).unwrap();
+        assert!(!dir.join("janet.key").exists());
+        let seal_b =
+            Seal::try_open_existing_with_env(&dir, Some(OsString::from(&valid_hex))).unwrap();
+        let tag = seal_a
+            .authenticate(
+                "probe",
+                [b"hdr".as_slice(), b"res".as_slice(), b"body".as_slice()],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            seal_b
+                .authenticate(
+                    "probe",
+                    [b"hdr".as_slice(), b"res".as_slice(), b"body".as_slice()],
+                    Some(&tag)
+                )
+                .unwrap(),
+            tag
+        );
+
+        // Even if janet.key exists on disk, malformed CANT_SEAL_KEY must fail closed.
+        let key_path = dir.join("janet.key");
+        fs::write(&key_path, [0x42u8; 32]).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Seal::open_with_env(&dir, &db, Some(OsString::from("not-hex"))).is_err());
+        assert!(Seal::try_open_existing_with_env(&dir, Some(OsString::from("not-hex"))).is_none());
+        // Unset CANT_SEAL_KEY falls back to janet.key.
+        assert!(Seal::open_with_env(&dir, &db, None).is_ok());
+        assert!(Seal::try_open_existing_with_env(&dir, None).is_some());
     }
 }

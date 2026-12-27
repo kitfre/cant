@@ -232,7 +232,7 @@ impl StateStore {
         binding: Option<BindingChange>,
     ) -> Result<(), PoolError> {
         let registry = self.janet.clone();
-        let checkpoints_dir = self.checkpoints_dir();
+        let objects = self.objects();
         let old = slot.version;
         let mut next = slot.clone();
         next.version = SlotVersion(old.0.checked_add(1).ok_or(PoolError::RecoveryRequired)?);
@@ -292,7 +292,7 @@ impl StateStore {
                 }
                 Ok((next, revoked_blobs))
             })?;
-            super::checkpoints::sidecar::delete_sidecars(checkpoints_dir.as_deref(), &revoked_blobs);
+            super::checkpoints::sidecar::delete_sidecars_from(objects.as_deref(), &revoked_blobs);
             registry.revoke_slot(&saved.id.0);
             Ok(saved)
         }).await?;

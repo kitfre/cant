@@ -12,6 +12,7 @@ pub(crate) mod checkpoints;
 pub mod context;
 mod documents;
 pub mod gc;
+pub mod object_store;
 mod pool;
 mod restarts;
 pub mod schema;
@@ -393,6 +394,7 @@ enum StoreCmd {
 
 pub struct StateStore {
     janet: std::sync::Arc<checkpoints::Registry>,
+    objects: Option<std::sync::Arc<dyn object_store::ObjectStore>>,
     tx: Sender<StoreCmd>,
     worker: Mutex<Option<JoinHandle<()>>>,
     lock_guard: Mutex<Option<DbLockGuard>>,
@@ -416,7 +418,8 @@ impl StateStore {
     pub fn in_memory_with_config(mut cfg: PersistenceConfig) -> Self {
         cfg.enabled = false;
         let conn = open_in_memory().expect("open in-memory cant store");
-        let blobs = BlobStore::new(None, cfg.inline_threshold_bytes, cfg.max_blob_bytes);
+        let blobs =
+            BlobStore::with_object_store(None, cfg.inline_threshold_bytes, cfg.max_blob_bytes);
         Self::spawn(conn, None, blobs, None, cfg, false, None)
     }
 
@@ -438,11 +441,12 @@ impl StateStore {
         let lock_path = data_dir.join("cant.db.lock");
         let lock_guard = DbLockGuard::acquire(&lock_path, lock_timeout)?;
         let db_path = data_dir.join("cant.db");
-        let blobs_dir = data_dir.join("blobs");
         let driver_sessions_dir = data_dir.join("driver-sessions");
         let (conn, notice) = open_or_recover_disk(&db_path, &lock_guard)?;
-        let blobs = BlobStore::new(
-            Some(blobs_dir),
+        let objects: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::FsObjectStore::new(data_dir));
+        let blobs = BlobStore::with_object_store(
+            Some(objects),
             cfg.inline_threshold_bytes,
             cfg.max_blob_bytes,
         );
@@ -479,6 +483,7 @@ impl StateStore {
         let ephemeral_room_ttl_ms = cfg.ephemeral_room_ttl_ms();
         let persistence = cfg.clone();
         let max_blob_bytes = blobs.max_blob_bytes();
+        let objects = blobs.objects().cloned();
         let (tx, rx) = mpsc::channel::<StoreCmd>();
         let registry = std::sync::Arc::new(checkpoints::Registry::default());
         let janet = registry.clone();
@@ -491,6 +496,7 @@ impl StateStore {
         Self {
             tx,
             janet,
+            objects,
             worker: Mutex::new(Some(handle)),
             lock_guard: Mutex::new(lock_guard),
             daemon_epoch_id,
@@ -500,6 +506,10 @@ impl StateStore {
             persistence,
             max_blob_bytes,
         }
+    }
+
+    pub(crate) fn objects(&self) -> Option<std::sync::Arc<dyn object_store::ObjectStore>> {
+        self.objects.clone()
     }
 
     pub fn ephemeral_room_ttl_ms(&self) -> u64 {
@@ -966,10 +976,6 @@ fn run_actor(
     rx: Receiver<StoreCmd>,
     janet: std::sync::Arc<checkpoints::Registry>,
 ) {
-    let checkpoints_dir = db_path
-        .as_deref()
-        .and_then(Path::parent)
-        .map(|d| d.join("checkpoints"));
     while let Ok(cmd) = rx.recv() {
         match cmd {
             StoreCmd::Write(first_op) => {
@@ -994,8 +1000,8 @@ fn run_actor(
                 ) {
                     Err(e) => eprintln!("cant-store write error: {e}"),
                     Ok(revoked_blobs) => {
-                        checkpoints::sidecar::delete_sidecars(
-                            checkpoints_dir.as_deref(),
+                        checkpoints::sidecar::delete_sidecars_from(
+                            blobs.objects().map(|o| o.as_ref()),
                             &revoked_blobs,
                         );
                         for op in &batch {
@@ -1009,7 +1015,6 @@ fn run_actor(
                         &mut conn,
                         db_path.as_deref(),
                         &blobs,
-                        checkpoints_dir.as_deref(),
                         driver_sessions_dir.as_deref(),
                         &cfg,
                         &janet,
@@ -1024,7 +1029,6 @@ fn run_actor(
                     &mut conn,
                     db_path.as_deref(),
                     &blobs,
-                    checkpoints_dir.as_deref(),
                     driver_sessions_dir.as_deref(),
                     &cfg,
                     &janet,
@@ -1042,11 +1046,11 @@ fn handle_control(
     conn: &mut Connection,
     db_path: Option<&Path>,
     blobs: &BlobStore,
-    checkpoints_dir: Option<&Path>,
     driver_sessions_dir: Option<&Path>,
     cfg: &PersistenceConfig,
     janet: &checkpoints::Registry,
 ) -> bool {
+    let objects = blobs.objects().map(|o| o.as_ref());
     match cmd {
         StoreCmd::Janet(command) => {
             command.execute(conn, janet, cfg, blobs);
@@ -1062,7 +1066,7 @@ fn handle_control(
                 cfg.max_context_frames_per_session,
             ) {
                 Ok(revoked_blobs) => {
-                    checkpoints::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
+                    checkpoints::sidecar::delete_sidecars_from(objects, &revoked_blobs);
                     janet.committed(conn, &op);
                     Ok(())
                 }
@@ -1139,7 +1143,6 @@ fn handle_control(
                 conn,
                 db_path,
                 blobs,
-                checkpoints_dir,
                 driver_sessions_dir,
                 cfg,
                 Some(janet),
@@ -1152,7 +1155,7 @@ fn handle_control(
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
                 let revoked_blobs = gc::delete_channel_and_fts(&tx, &id)?;
                 tx.commit().map_err(|e| e.to_string())?;
-                checkpoints::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
+                checkpoints::sidecar::delete_sidecars_from(objects, &revoked_blobs);
                 janet.revoke_home(&id);
                 Ok(())
             })();
@@ -1170,7 +1173,7 @@ fn handle_control(
                 let revoked_blobs =
                     gc::reset_session_tx(&tx, &session_id, status_to_str(status), updated_at)?;
                 tx.commit().map_err(|e| e.to_string())?;
-                checkpoints::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
+                checkpoints::sidecar::delete_sidecars_from(objects, &revoked_blobs);
                 janet.revoke_owner(&session_id);
                 Ok(())
             })();
@@ -1204,7 +1207,7 @@ fn handle_control(
                     &mut revoked_blobs,
                 )?;
                 tx.commit().map_err(|e| e.to_string())?;
-                checkpoints::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
+                checkpoints::sidecar::delete_sidecars_from(objects, &revoked_blobs);
                 janet.revoke_home(&id);
                 Ok(())
             })();
@@ -1221,7 +1224,6 @@ fn handle_control(
                 conn,
                 db_path,
                 blobs,
-                checkpoints_dir,
                 driver_sessions_dir,
                 cfg,
                 Some(janet),

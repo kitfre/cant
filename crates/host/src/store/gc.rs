@@ -2,6 +2,7 @@
 
 use super::blobs::{dir_size_bytes, BlobStore};
 use super::checkpoints::{self, sidecar, EvictionCandidate, Registry};
+use super::object_store::{ObjectNamespace, ObjectStore};
 use crate::config::PersistenceConfig;
 pub use cant_protocol::daemon::{
     DriverSessionStorageStats, ReplCheckpointEntry, ReplCheckpointStats,
@@ -297,8 +298,7 @@ fn compute_driver_session_stats(
 fn compute_stats_base(
     conn: &Connection,
     db_path: Option<&Path>,
-    blobs_dir: Option<&Path>,
-    checkpoints_dir: Option<&Path>,
+    objects: Option<&dyn ObjectStore>,
     driver_sessions_dir: Option<&Path>,
     cfg: &PersistenceConfig,
     janet: Option<&Registry>,
@@ -307,8 +307,14 @@ fn compute_stats_base(
     let (page_size, freelist_count) = db_freelist_metrics(conn, db_path);
     let db_freelist_bytes = freelist_count.saturating_mul(page_size);
     let db_live_bytes = db_bytes.saturating_sub(db_freelist_bytes);
-    let blobs_bytes = blobs_dir.map(dir_size_bytes).unwrap_or(0);
-    let checkpoints_bytes = checkpoints_dir.map(dir_size_bytes).unwrap_or(0);
+    let blobs_bytes = objects
+        .and_then(|o| o.stats(ObjectNamespace::Blobs).ok())
+        .map(|s| s.total_bytes)
+        .unwrap_or(0);
+    let checkpoints_bytes = objects
+        .and_then(|o| o.stats(ObjectNamespace::Checkpoints).ok())
+        .map(|s| s.total_bytes)
+        .unwrap_or(0);
     let driver_sessions_bytes = driver_sessions_dir.map(dir_size_bytes).unwrap_or(0);
     let total_bytes = db_bytes
         .saturating_add(blobs_bytes)
@@ -354,7 +360,6 @@ pub(crate) fn compute_stats(
     conn: &Connection,
     db_path: Option<&Path>,
     blobs: &BlobStore,
-    checkpoints_dir: Option<&Path>,
     driver_sessions_dir: Option<&Path>,
     cfg: &PersistenceConfig,
     janet: Option<&Registry>,
@@ -363,8 +368,7 @@ pub(crate) fn compute_stats(
     let mut stats = compute_stats_base(
         conn,
         db_path,
-        blobs.blobs_dir(),
-        checkpoints_dir,
+        blobs.objects().map(|o| o.as_ref()),
         driver_sessions_dir,
         cfg,
         janet,
@@ -373,7 +377,6 @@ pub(crate) fn compute_stats(
         conn,
         db_path,
         blobs,
-        checkpoints_dir,
         driver_sessions_dir,
         cfg,
         janet,
@@ -533,17 +536,14 @@ fn estimate_channel_blob_bytes(conn: &Connection, channel_id: &str) -> u64 {
     .max(0) as u64
 }
 
-fn checkpoint_sidecar_size(checkpoints_dir: Option<&Path>, blob_id: &str, fallback: u64) -> u64 {
-    let Some(dir) = checkpoints_dir else {
+fn checkpoint_sidecar_size(objects: Option<&dyn ObjectStore>, blob_id: &str, fallback: u64) -> u64 {
+    let Some(objects) = objects else {
         return fallback;
     };
-    let Some(path) = sidecar::blob_path(dir, blob_id) else {
-        return fallback;
-    };
-    fs::symlink_metadata(&path)
+    objects
+        .size(ObjectNamespace::Checkpoints, blob_id)
         .ok()
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
+        .flatten()
         .unwrap_or(fallback)
 }
 
@@ -864,20 +864,14 @@ fn sweep_orphan_pi_files(
 
 fn sweep_orphan_checkpoint_files(
     conn: &Connection,
-    checkpoints_dir: Option<&Path>,
+    objects: Option<&dyn ObjectStore>,
     already_counted_blobs: &HashSet<String>,
     now_ms: u64,
     dry_run: bool,
 ) -> (usize, u64) {
-    let Some(dir) = checkpoints_dir else {
+    let Some(objects) = objects else {
         return (0, 0);
     };
-    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
-        return (0, 0);
-    };
-    if !dir_meta.is_dir() {
-        return (0, 0);
-    }
 
     let mut referenced: HashSet<String> = HashSet::new();
     if let Ok(mut stmt) =
@@ -888,57 +882,37 @@ fn sweep_orphan_checkpoint_files(
         }
     }
 
+    let cutoff_ms = now_ms.saturating_sub(ORPHAN_FILE_GRACE_MS);
     let mut removed = 0usize;
     let mut freed = 0u64;
-    let mut visit_file = |path: &Path| {
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return;
-        };
-        if !meta.is_file() {
-            return;
-        }
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-            return;
-        };
-        let is_orphan = if let Some(blob_id) = fname.strip_suffix(".ckpt.zst") {
-            !referenced.contains(blob_id) && !already_counted_blobs.contains(blob_id)
-        } else {
-            fname.contains(".ckpt.zst.tmp.") || fname.ends_with(".tmp")
-        };
-        if !is_orphan {
-            return;
-        }
-        let Some(mtime_ms) = file_mtime_ms(&meta) else {
-            return;
-        };
-        if mtime_ms.saturating_add(ORPHAN_FILE_GRACE_MS) > now_ms {
-            return;
-        }
-        let sz = meta.len();
-        if dry_run || fs::remove_file(path).is_ok() {
-            removed += 1;
-            freed = freed.saturating_add(sz);
-        }
-    };
 
-    let Ok(entries) = fs::read_dir(dir) else {
-        return (0, 0);
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.is_dir() {
-            if let Ok(sub) = fs::read_dir(&path) {
-                for child in sub.flatten() {
-                    visit_file(&child.path());
+    if let Ok(entries) = objects.list(ObjectNamespace::Checkpoints) {
+        for entry in entries {
+            if referenced.contains(&entry.key) || already_counted_blobs.contains(&entry.key) {
+                continue;
+            }
+            let Some(mtime_ms) = entry.mtime_ms else {
+                continue;
+            };
+            if mtime_ms > cutoff_ms {
+                continue;
+            }
+            if dry_run {
+                removed += 1;
+                freed = freed.saturating_add(entry.size_bytes);
+            } else if let Ok(sz) = objects.delete(ObjectNamespace::Checkpoints, &entry.key) {
+                if sz > 0 {
+                    removed += 1;
+                    freed = freed.saturating_add(sz);
                 }
             }
-        } else if meta.is_file() {
-            visit_file(&path);
         }
     }
+
+    let (tmp_removed, tmp_freed) =
+        objects.sweep_stale_temps(ObjectNamespace::Checkpoints, cutoff_ms, dry_run);
+    removed = removed.saturating_add(tmp_removed);
+    freed = freed.saturating_add(tmp_freed);
     (removed, freed)
 }
 
@@ -976,22 +950,12 @@ pub(crate) fn run_gc_with_options(
     conn: &mut Connection,
     db_path: Option<&Path>,
     blobs: &BlobStore,
-    checkpoints_dir: Option<&Path>,
     driver_sessions_dir: Option<&Path>,
     cfg: &PersistenceConfig,
     janet: Option<&Registry>,
     opts: GcOptions,
 ) -> Result<GcReport, String> {
-    run_gc_inner(
-        conn,
-        db_path,
-        blobs,
-        checkpoints_dir,
-        driver_sessions_dir,
-        cfg,
-        janet,
-        opts,
-    )
+    run_gc_inner(conn, db_path, blobs, driver_sessions_dir, cfg, janet, opts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -999,12 +963,12 @@ fn run_gc_inner(
     conn: &Connection,
     db_path: Option<&Path>,
     blobs: &BlobStore,
-    checkpoints_dir: Option<&Path>,
     driver_sessions_dir: Option<&Path>,
     cfg: &PersistenceConfig,
     janet: Option<&Registry>,
     opts: GcOptions,
 ) -> Result<GcReport, String> {
+    let objects = blobs.objects().map(|o| o.as_ref());
     let GcOptions {
         now_ms,
         dry_run,
@@ -1130,7 +1094,7 @@ fn run_gc_inner(
             for (bid, comp) in &ckpts {
                 report.pruned_checkpoints += 1;
                 ckpt_bytes =
-                    ckpt_bytes.saturating_add(checkpoint_sidecar_size(checkpoints_dir, bid, *comp));
+                    ckpt_bytes.saturating_add(checkpoint_sidecar_size(objects, bid, *comp));
                 dry_counted_ckpt_blobs.insert(bid.clone());
             }
             if dry_run {
@@ -1143,7 +1107,7 @@ fn run_gc_inner(
             } else {
                 let removed_blobs = evict_channel(conn, &cid)?;
                 let (_, pi_freed) = unlink_pi_files(&pi_files, false);
-                sidecar::delete_sidecars(checkpoints_dir, &removed_blobs);
+                sidecar::delete_sidecars_from(objects, &removed_blobs);
                 report.freed_bytes = report
                     .freed_bytes
                     .saturating_add(pi_freed)
@@ -1192,7 +1156,7 @@ fn run_gc_inner(
             for (bid, comp) in &ckpts {
                 report.pruned_checkpoints += 1;
                 ckpt_bytes =
-                    ckpt_bytes.saturating_add(checkpoint_sidecar_size(checkpoints_dir, bid, *comp));
+                    ckpt_bytes.saturating_add(checkpoint_sidecar_size(objects, bid, *comp));
                 dry_counted_ckpt_blobs.insert(bid.clone());
             }
             if dry_run {
@@ -1205,7 +1169,7 @@ fn run_gc_inner(
             } else {
                 let removed_blobs = evict_channel(conn, &cid)?;
                 let (_, pi_freed) = unlink_pi_files(&pi_files, false);
-                sidecar::delete_sidecars(checkpoints_dir, &removed_blobs);
+                sidecar::delete_sidecars_from(objects, &removed_blobs);
                 report.freed_bytes = report
                     .freed_bytes
                     .saturating_add(pi_freed)
@@ -1300,7 +1264,7 @@ fn run_gc_inner(
                 pruned_any = true;
                 report.pruned_checkpoints += 1;
                 if let Some(ref bid) = row.blob_id {
-                    let sz = checkpoint_sidecar_size(checkpoints_dir, bid, row.compressed_bytes);
+                    let sz = checkpoint_sidecar_size(objects, bid, row.compressed_bytes);
                     report.freed_bytes = report.freed_bytes.saturating_add(sz);
                     dry_counted_ckpt_blobs.insert(bid.clone());
                 }
@@ -1312,8 +1276,8 @@ fn run_gc_inner(
                         )
                         .map_err(|e| format!("delete stopped session checkpoint: {e}"))?;
                     if deleted == 1 {
-                        if let (Some(dir), Some(bid)) = (checkpoints_dir, row.blob_id) {
-                            let _ = sidecar::delete_sidecar(dir, &bid);
+                        if let (Some(objects), Some(bid)) = (objects, row.blob_id) {
+                            let _ = sidecar::delete_sidecar_from(objects, &bid);
                         }
                     }
                 }
@@ -1481,7 +1445,7 @@ fn run_gc_inner(
                 }
                 report.pruned_checkpoints += 1;
                 if let Some(ref bid) = cand.blob_id {
-                    let sz = checkpoint_sidecar_size(checkpoints_dir, bid, cand.compressed_bytes);
+                    let sz = checkpoint_sidecar_size(objects, bid, cand.compressed_bytes);
                     report.freed_bytes = report.freed_bytes.saturating_add(sz);
                     dry_counted_ckpt_blobs.insert(bid.clone());
                 }
@@ -1489,8 +1453,8 @@ fn run_gc_inner(
                     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
                     let old_blob = checkpoints::mark_hibernated_evicted(&tx, seal, &cand, &reason)?;
                     tx.commit().map_err(|e| e.to_string())?;
-                    if let (Some(dir), Some(bid)) = (checkpoints_dir, old_blob) {
-                        let _ = sidecar::delete_sidecar(dir, &bid);
+                    if let (Some(objects), Some(bid)) = (objects, old_blob) {
+                        let _ = sidecar::delete_sidecar_from(objects, &bid);
                     }
                 }
             }
@@ -1563,7 +1527,7 @@ fn run_gc_inner(
             }
             report.pruned_checkpoints += 1;
             if let Some(ref bid) = blob_id {
-                let sz = checkpoint_sidecar_size(checkpoints_dir, bid, comp);
+                let sz = checkpoint_sidecar_size(objects, bid, comp);
                 report.freed_bytes = report.freed_bytes.saturating_add(sz);
                 dry_counted_ckpt_blobs.insert(bid.clone());
             }
@@ -1575,8 +1539,8 @@ fn run_gc_inner(
                     )
                     .map_err(|e| format!("delete expired standalone checkpoint: {e}"))?;
                 if deleted == 1 {
-                    if let (Some(dir), Some(bid)) = (checkpoints_dir, blob_id) {
-                        let _ = sidecar::delete_sidecar(dir, &bid);
+                    if let (Some(objects), Some(bid)) = (objects, blob_id) {
+                        let _ = sidecar::delete_sidecar_from(objects, &bid);
                     }
                 }
             }
@@ -1595,29 +1559,16 @@ fn run_gc_inner(
     report.orphan_driver_session_files = orphan_pi;
     report.freed_bytes = report.freed_bytes.saturating_add(orphan_pi_freed);
 
-    // 3c) Sweep orphaned `<data_dir>/checkpoints/` files (not in `repl_checkpoints` and mtime > 1h).
-    let (orphan_ckpts, orphan_ckpts_freed) = sweep_orphan_checkpoint_files(
-        conn,
-        checkpoints_dir,
-        &dry_counted_ckpt_blobs,
-        now_ms,
-        dry_run,
-    );
+    // 3c) Sweep orphaned checkpoint objects (not in `repl_checkpoints` and mtime > 1h).
+    let (orphan_ckpts, orphan_ckpts_freed) =
+        sweep_orphan_checkpoint_files(conn, objects, &dry_counted_ckpt_blobs, now_ms, dry_run);
     report.orphan_checkpoint_files = orphan_ckpts;
     report.freed_bytes = report.freed_bytes.saturating_add(orphan_ckpts_freed);
 
     // 4) Enforce `max_total_mb` hard disk budget (evict unpinned cold blobs first, then oldest closed unpinned rooms).
     let max_bytes = cfg.max_total_bytes();
     if max_bytes > 0 {
-        let stats = compute_stats_base(
-            conn,
-            db_path,
-            blobs.blobs_dir(),
-            checkpoints_dir,
-            driver_sessions_dir,
-            cfg,
-            janet,
-        )?;
+        let stats = compute_stats_base(conn, db_path, objects, driver_sessions_dir, cfg, janet)?;
         let projected_total = if dry_run {
             stats.total_bytes.saturating_sub(report.freed_bytes)
         } else {
@@ -1681,15 +1632,8 @@ fn run_gc_inner(
             let still_excess = if dry_run {
                 excess
             } else {
-                let cur = compute_stats_base(
-                    conn,
-                    db_path,
-                    blobs.blobs_dir(),
-                    checkpoints_dir,
-                    driver_sessions_dir,
-                    cfg,
-                    janet,
-                )?;
+                let cur =
+                    compute_stats_base(conn, db_path, objects, driver_sessions_dir, cfg, janet)?;
                 cur.total_bytes.saturating_sub(max_bytes)
             };
             if still_excess > 0 {
@@ -1721,8 +1665,7 @@ fn run_gc_inner(
                         let cur = compute_stats_base(
                             conn,
                             db_path,
-                            blobs.blobs_dir(),
-                            checkpoints_dir,
+                            objects,
                             driver_sessions_dir,
                             cfg,
                             janet,
@@ -1739,11 +1682,8 @@ fn run_gc_inner(
                     let mut ckpt_bytes = 0u64;
                     for (bid, comp) in &ckpts {
                         report.pruned_checkpoints += 1;
-                        ckpt_bytes = ckpt_bytes.saturating_add(checkpoint_sidecar_size(
-                            checkpoints_dir,
-                            bid,
-                            *comp,
-                        ));
+                        ckpt_bytes =
+                            ckpt_bytes.saturating_add(checkpoint_sidecar_size(objects, bid, *comp));
                         dry_counted_ckpt_blobs.insert(bid.clone());
                     }
                     if dry_run {
@@ -1757,7 +1697,7 @@ fn run_gc_inner(
                     } else {
                         let removed_blobs = evict_channel(conn, &cid)?;
                         let (_, pi_freed) = unlink_pi_files(&pi_files, false);
-                        sidecar::delete_sidecars(checkpoints_dir, &removed_blobs);
+                        sidecar::delete_sidecars_from(objects, &removed_blobs);
                         report.freed_bytes = report
                             .freed_bytes
                             .saturating_add(pi_freed)
