@@ -1378,8 +1378,8 @@ async fn pooled_peer_resumes_dirty_edits_across_restart_and_rejects_foreign_or_q
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO session_turns(session_id,seq,role,text,timestamp_ms,room_reply)
-             VALUES (?1,1,'user','interrupted task',1,0)",
+            "INSERT INTO session_events(session_id,event_kind,in_context,turn_seq,role,body,created_at_ms,room_reply)
+             VALUES (?1,'turn',0,1,'user','interrupted task',1,0)",
             [&s.id],
         )
         .unwrap();
@@ -1639,8 +1639,8 @@ done
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO session_turns(session_id,seq,role,text,timestamp_ms,room_reply)
-             VALUES (?1,1,'user','old interrupted turn',1,0)",
+            "INSERT INTO session_events(session_id,event_kind,in_context,turn_seq,role,body,created_at_ms,room_reply)
+             VALUES (?1,'turn',0,1,'user','old interrupted turn',1,0)",
             [&child_id],
         )
         .unwrap();

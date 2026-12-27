@@ -70,8 +70,35 @@ fn v22_upgrade_and_reopen_preserve_activity_rows() {
             "DROP INDEX idx_channels_ephemeral_updated;
              ALTER TABLE channels DROP COLUMN ephemeral;
              DROP TABLE repl_checkpoints;
-             ALTER TABLE session_turns DROP COLUMN metrics_json;
-             ALTER TABLE session_activities DROP COLUMN display_json;
+             DROP TRIGGER IF EXISTS delete_session_context;
+             DROP TABLE session_events;
+             CREATE TABLE session_turns (
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                text TEXT NOT NULL,
+                text_blob_hash TEXT,
+                text_raw_bytes INTEGER NOT NULL DEFAULT 0,
+                timestamp_ms INTEGER NOT NULL,
+                room_reply INTEGER NOT NULL DEFAULT 0,
+                direct INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (session_id, seq)
+             );
+             CREATE TABLE session_activities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                turn_seq INTEGER NOT NULL DEFAULT 0,
+                call_id TEXT,
+                kind TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                code_preview TEXT,
+                output_preview TEXT,
+                output_blob_hash TEXT,
+                output_raw_bytes INTEGER NOT NULL DEFAULT 0,
+                is_error INTEGER NOT NULL DEFAULT 0,
+                timestamp_ms INTEGER NOT NULL,
+                language TEXT
+             );
              PRAGMA user_version = 22;",
         )
         .unwrap();
@@ -86,15 +113,20 @@ fn v22_upgrade_and_reopen_preserve_activity_rows() {
         let db = Connection::open(&path).unwrap();
         let output: String = db
             .query_row(
-                "SELECT id, session_id, turn_seq, call_id, kind, summary, code_preview,
-                        output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms, language
-                 FROM session_activities WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+                "SELECT body FROM session_events WHERE session_id = ?1 AND event_kind = 'activity' ORDER BY id DESC LIMIT ?2",
                 params!["demo", 1],
-                |r| r.get(7),
+                |r| r.get(0),
             )
             .unwrap();
         assert_eq!(output, "café");
-        legacy_insert(&db, "named", schema::CURRENT_SCHEMA_VERSION);
+        db.execute(
+            "INSERT INTO session_events(
+                session_id, event_kind, in_context, turn_seq, call_id, activity_kind, summary,
+                code_preview, body, body_blob_hash, byte_len, is_error, created_at_ms, language
+             ) VALUES ('demo', 'activity', 0, 1, 'named', 'repl eval', 'done', 'answer', 'ok', NULL, 2, 0, 2, 'python')",
+            [],
+        )
+        .unwrap();
     }
     let store = open();
     let rows = store.load_session_activities("demo", 10).unwrap();
@@ -129,7 +161,7 @@ fn invalid_display_cells_never_hide_or_replace_output() {
     .unwrap();
     let json: String = db
         .query_row(
-            "SELECT display_json FROM session_activities WHERE id = 2",
+            "SELECT display_json FROM session_events WHERE id = 2",
             [],
             |r| r.get(0),
         )
@@ -146,7 +178,7 @@ fn invalid_display_cells_never_hide_or_replace_output() {
         "?1 || printf('%5000s', '')",
     ] {
         let sql = format!(
-            "UPDATE session_activities SET display_json = {cell} WHERE id = 1 AND ?1 IS NOT NULL"
+            "UPDATE session_events SET display_json = {cell} WHERE id = 1 AND ?1 IS NOT NULL"
         );
         db.execute(&sql, [&json]).unwrap();
         let rows = load_activities(&db, &blobs, "demo", 10).unwrap();
@@ -163,11 +195,11 @@ fn damaged_carriers_keep_the_activity_but_lose_the_display() {
     db.execute_batch(SESSION).unwrap();
     let blobs = BlobStore::new(None, 1024, 4096);
     let cases = [
-        ("output_preview = 'two'", Some("two")), // same byte length
-        ("output_preview = CAST(x'ff' AS TEXT)", None),
-        ("output_preview = x'ff'", None),
-        ("output_blob_hash = CAST(x'ff' AS TEXT)", Some("one")),
-        ("output_raw_bytes = 'unknown'", Some("one")),
+        ("body = 'two'", Some("two")), // same byte length
+        ("body = CAST(x'ff' AS TEXT)", None),
+        ("body = x'ff'", None),
+        ("body_blob_hash = CAST(x'ff' AS TEXT)", Some("one")),
+        ("byte_len = 'unknown'", Some("one")),
         ("language = CAST(x'ff' AS TEXT)", Some("one")),
         ("language = 'scheme'", Some("one")),
         ("language = 'unknown'", Some("one")),
@@ -175,7 +207,7 @@ fn damaged_carriers_keep_the_activity_but_lose_the_display() {
     ];
     for (i, (change, _)) in cases.iter().enumerate() {
         apply_batch(&mut db, &blobs, &[activity(&i.to_string(), "one")], 10).unwrap();
-        let sql = format!("UPDATE session_activities SET {change} WHERE id = ?1");
+        let sql = format!("UPDATE session_events SET {change} WHERE id = ?1");
         db.execute(&sql, [i + 1]).unwrap();
     }
     apply_batch(&mut db, &blobs, &[activity("valid", "one")], 10).unwrap();
@@ -215,7 +247,7 @@ fn displays_require_complete_output_even_if_the_preview_has_the_same_length() {
     assert!(before[2].display.is_none());
     assert!(before[2].output.as_ref().unwrap().contains("truncated"));
     db.execute(
-        "UPDATE session_activities SET output_blob_hash = NULL WHERE id = 1",
+        "UPDATE session_events SET body_blob_hash = NULL WHERE id = 1",
         [],
     )
     .unwrap();

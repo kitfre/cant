@@ -6422,8 +6422,8 @@ done
                 .unwrap();
                 if interrupted {
                     conn.execute(
-                        "INSERT INTO session_turns(session_id,seq,role,text,timestamp_ms,room_reply)
-                         VALUES (?1,1,'user','original task',1,1)", [id],
+                        "INSERT INTO session_events(session_id,event_kind,in_context,turn_seq,role,body,created_at_ms,room_reply)
+                         VALUES (?1,'turn',0,1,'user','original task',1,1)", [id],
                     ).unwrap();
                 }
             }
@@ -7043,8 +7043,8 @@ done
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO session_turns(session_id,seq,role,text,timestamp_ms,room_reply)
-             VALUES ('sess_solo',1,'user','solo original task',1,0)",
+            "INSERT INTO session_events(session_id,event_kind,in_context,turn_seq,role,body,created_at_ms,room_reply)
+             VALUES ('sess_solo','turn',0,1,'user','solo original task',1,0)",
             [],
         )
         .unwrap();
@@ -7092,8 +7092,8 @@ done
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO session_turns(session_id,seq,role,text,timestamp_ms,room_reply)
-             VALUES ('sess_solo',6,'user','later task',2,0)",
+            "INSERT INTO session_events(session_id,event_kind,in_context,turn_seq,role,body,created_at_ms,room_reply)
+             VALUES ('sess_solo','turn',0,6,'user','later task',2,0)",
             [],
         )
         .unwrap();
@@ -9497,7 +9497,7 @@ exec sleep 10"#;
         assert!(!received.contains(&format!(r#"(channels/send \"{}\""#, w.room)));
         assert!(w.pending(&mgr).is_empty());
         assert!(mgr.session_history(CHIEF).unwrap().1.is_empty());
-        assert_eq!(w.db().query_row("SELECT count(*) FROM session_turns WHERE session_id=?1 AND direct=1 AND role='user'", [CHILD], |r| r.get::<_,usize>(0)).unwrap(), 2);
+        assert_eq!(w.db().query_row("SELECT count(*) FROM session_events WHERE session_id=?1 AND event_kind='turn' AND direct=1 AND role='user'", [CHILD], |r| r.get::<_,usize>(0)).unwrap(), 2);
         w.no_chat(&mgr);
         w.close(mgr);
     }
@@ -9946,7 +9946,7 @@ exec sleep 10"#;
         mgr.comms.read_channel(Some(CHIEF), &dm, false, 20).unwrap();
         assert!(mgr.comms.drain_notices(CHIEF).is_empty());
         let conn = w.db();
-        conn.execute_batch("CREATE TRIGGER fail_claim BEFORE INSERT ON session_turns BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        conn.execute_batch("CREATE TRIGGER fail_claim BEFORE INSERT ON session_events BEGIN SELECT RAISE(IGNORE); END;").unwrap();
         assert!(mgr.begin_coordination(&key, 1).is_err());
         conn.execute_batch("DROP TRIGGER fail_claim").unwrap();
         let channel = stored(&mgr, &dm);
@@ -10354,7 +10354,7 @@ exec sleep 10"#;
         let key = queued_key(&mgr, &mut inbox);
         w.hit(&mgr); // The update came after admission, before claim.
         let db = w.db();
-        db.execute_batch("CREATE TRIGGER fail_claim BEFORE INSERT ON session_turns BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        db.execute_batch("CREATE TRIGGER fail_claim BEFORE INSERT ON session_events BEGIN SELECT RAISE(IGNORE); END;").unwrap();
         assert!(mgr.begin_coordination(&key, 1).is_err());
         let room = stored(&mgr, &w.room);
         assert_eq!(room.pending.len(), 1);
@@ -11149,9 +11149,12 @@ exec sleep 10"#;
                 panic!()
             };
             assert_eq!(
-                db.query_row("SELECT count(*) FROM context_frames", [], |r| r
-                    .get::<_, usize>(0))
-                    .unwrap(),
+                db.query_row(
+                    "SELECT count(*) FROM session_events WHERE in_context=1",
+                    [],
+                    |r| r.get::<_, usize>(0)
+                )
+                .unwrap(),
                 0
             );
             let _flight = store.begin(&new, &c, 1).await.unwrap();
@@ -11347,7 +11350,7 @@ exec sleep 10"#;
         w.hit(&mgr);
         let conn = w.db();
         for op in [
-            "INSERT ON session_turns",
+            "INSERT ON session_events",
             "UPDATE OF next_turn_seq ON sessions",
             "UPDATE OF in_flight_turn_seq ON sessions",
         ] {
@@ -11359,7 +11362,11 @@ exec sleep 10"#;
             assert!(mgr.begin_coordination(&key, 1).is_err());
             assert_eq!(w.pending(&mgr).len(), 1);
             let count: u64 = conn
-                .query_row("SELECT COUNT(*) FROM session_turns", [], |r| r.get(0))
+                .query_row(
+                    "SELECT COUNT(*) FROM session_events WHERE event_kind='turn'",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(count, 0);
             assert!(mgr.session_history(CHIEF).unwrap().1.is_empty());
@@ -12469,7 +12476,7 @@ exec sleep 10"#;
             let hash: String = w
                 .db()
                 .query_row(
-                    "SELECT text_blob_hash FROM session_turns WHERE session_id=?1",
+                    "SELECT body_blob_hash FROM session_events WHERE session_id=?1 AND event_kind='turn'",
                     [CHIEF],
                     |r| r.get(0),
                 )
@@ -12528,7 +12535,7 @@ exec sleep 10"#;
         assert_eq!(mgr.session_history(CHIEF).unwrap().1[1].text, expected);
         assert_eq!(
             db.query_row(
-                "SELECT text FROM session_turns WHERE session_id=?1 AND seq=2",
+                "SELECT body FROM session_events WHERE session_id=?1 AND event_kind='turn' AND turn_seq=2",
                 [CHIEF],
                 |r| r.get::<_, String>(0)
             )
@@ -12681,7 +12688,7 @@ exec sleep 10"#;
         // A previously recorded aggregate included a private peer turn.
         w.db()
             .execute(
-                "UPDATE session_turns SET direct=1,room_reply=0 WHERE session_id=?1",
+                "UPDATE session_events SET direct=1,room_reply=0 WHERE session_id=?1 AND event_kind='turn'",
                 [CHILD],
             )
             .unwrap();
@@ -15669,6 +15676,10 @@ done
                     metrics: None,
                 },
                 audience: TurnAudience::Coordination,
+            });
+            // Simulate a pre-v20 session whose legacy turns predate context frames.
+            store.send(StoreOp::DeleteSessionContext {
+                session_id: sid.into(),
             });
             store.flush();
             store.shutdown();

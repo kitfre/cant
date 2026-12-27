@@ -2065,29 +2065,83 @@ fn apply_op_collecting(
                     serde_json::to_string(m).map_err(|e| format!("serialize turn metrics: {e}"))
                 })
                 .transpose()?;
-            let n = conn.execute(
-                "INSERT INTO session_turns(
-                    session_id, seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply, direct, metrics_json
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                params![
+            let channel_id: Option<String> = conn
+                .query_row(
+                    "SELECT channel_id FROM sessions WHERE id = ?1",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("lookup session channel {session_id}: {e}"))?
+                .flatten();
+            let in_context =
+                !turn.text.trim().is_empty() && matches!(turn.role.as_str(), "user" | "assistant");
+            let (frame_id, frame_seq, frame_kind, summary, approx_tokens, refs_json) = if in_context
+            {
+                let next_seq = context::next_frame_seq(conn, session_id)?;
+                let fid = context::allocate_frame_id(
+                    conn,
                     session_id,
-                    turn.seq as i64,
-                    turn.role,
-                    payload.inline_text,
-                    payload.blob_hash,
-                    payload.raw_bytes as i64,
-                    turn.timestamp_ms as i64,
-                    *audience == TurnAudience::Room,
-                    *audience == TurnAudience::Direct,
-                    metrics_json,
-                ],
-            )
-            .map_err(|e| format!("insert turn {session_id}#{}: {e}", turn.seq))?;
+                    next_seq,
+                    &turn.role,
+                    turn.timestamp_ms,
+                    &turn.text,
+                )?;
+                let summary = context::make_redacted_summary(&turn.text);
+                let tokens = context::estimate_tokens(payload.raw_bytes);
+                let refs = format!(r#"{{"turnSeq":{}}}"#, turn.seq);
+                (
+                    Some(fid),
+                    Some(next_seq),
+                    Some(turn.role.as_str()),
+                    summary,
+                    tokens as i64,
+                    Some(refs),
+                )
+            } else {
+                (None, None, None, String::new(), 0i64, None)
+            };
+            let n = conn
+                .execute(
+                    "INSERT INTO session_events(
+                        session_id, channel_id, event_kind, in_context,
+                        frame_id, frame_seq, frame_kind,
+                        turn_seq, role, room_reply, direct, metrics_json,
+                        summary, body, body_blob_hash, byte_len, approx_tokens,
+                        pinned, refs_json, created_at_ms
+                     ) VALUES (?1,?2,'turn',?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,0,?17,?18)",
+                    params![
+                        session_id,
+                        channel_id,
+                        in_context as i64,
+                        frame_id,
+                        frame_seq,
+                        frame_kind,
+                        turn.seq as i64,
+                        turn.role,
+                        *audience == TurnAudience::Room,
+                        *audience == TurnAudience::Direct,
+                        metrics_json,
+                        summary,
+                        payload.inline_text,
+                        payload.blob_hash,
+                        payload.raw_bytes as i64,
+                        approx_tokens,
+                        refs_json,
+                        turn.timestamp_ms as i64,
+                    ],
+                )
+                .map_err(|e| format!("insert turn {session_id}#{}: {e}", turn.seq))?;
             require_one(n, "insert turn")?;
-            let n = conn.execute(
-                "UPDATE sessions SET next_turn_seq = MAX(next_turn_seq, ?2), updated_at = ?3 WHERE id = ?1",
-                params![session_id, *next_turn_seq as i64, turn.timestamp_ms as i64],
-            ).map_err(|e| e.to_string())?;
+            if in_context && max_context_frames > 0 {
+                let _ = context::prune_session_frames(conn, session_id, max_context_frames)?;
+            }
+            let n = conn
+                .execute(
+                    "UPDATE sessions SET next_turn_seq = MAX(next_turn_seq, ?2), updated_at = ?3 WHERE id = ?1",
+                    params![session_id, *next_turn_seq as i64, turn.timestamp_ms as i64],
+                )
+                .map_err(|e| e.to_string())?;
             require_one(n, "advance turn sequence")?;
         }
         StoreOp::InsertActivity {
@@ -2129,13 +2183,25 @@ fn apply_op_collecting(
             let code_preview = code
                 .as_deref()
                 .map(|c| blobs::middle_truncate_utf8(c, 8192));
+            let channel_id: Option<String> = conn
+                .query_row(
+                    "SELECT channel_id FROM sessions WHERE id = ?1",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .flatten();
             conn.execute(
-                "INSERT INTO session_activities(
-                    session_id, turn_seq, call_id, kind, summary, code_preview,
-                    output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms, language, display_json
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                "INSERT INTO session_events(
+                    session_id, channel_id, event_kind, in_context,
+                    turn_seq, call_id, activity_kind, summary, code_preview,
+                    body, body_blob_hash, byte_len, is_error, created_at_ms, language, display_json
+                 ) VALUES (?1,?2,'activity',0,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
                     session_id,
+                    channel_id,
                     *turn_seq as i64,
                     call_id,
                     kind,
@@ -2348,10 +2414,15 @@ fn apply_op_collecting(
         }
         StoreOp::DeleteSessionContext { session_id } => {
             conn.execute(
-                "DELETE FROM context_frames WHERE session_id = ?1",
+                "DELETE FROM session_events WHERE session_id = ?1 AND event_kind = 'context_frame'",
                 params![session_id],
             )
             .map_err(|e| format!("delete session context frames {session_id}: {e}"))?;
+            conn.execute(
+                "UPDATE session_events SET in_context = 0, frame_id = NULL, frame_seq = NULL, frame_kind = NULL, pinned = 0 WHERE session_id = ?1 AND event_kind = 'turn' AND in_context = 1",
+                params![session_id],
+            )
+            .map_err(|e| format!("demote session turn context frames {session_id}: {e}"))?;
             conn.execute(
                 "DELETE FROM context_checkpoints WHERE session_id = ?1",
                 params![session_id],
@@ -2881,8 +2952,10 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
         let turns = {
             let mut tstmt = conn
                 .prepare(
-                    "SELECT seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply, direct, metrics_json
-                     FROM session_turns WHERE session_id = ?1 ORDER BY seq ASC",
+                    "SELECT turn_seq, role, COALESCE(body, ''), body_blob_hash, byte_len, created_at_ms, room_reply, direct, metrics_json
+                     FROM session_events
+                     WHERE session_id = ?1 AND event_kind = 'turn'
+                     ORDER BY turn_seq ASC",
                 )
                 .map_err(|e| format!("prepare load turns: {e}"))?;
             let out: Vec<SessionTurn> = tstmt
@@ -3143,13 +3216,13 @@ fn load_activities(
 ) -> Result<Vec<PersistedActivity>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, session_id, turn_seq, call_id, kind, summary, code_preview,
-                    output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms, language,
-                    CASE WHEN kind = 'repl eval' AND is_error = 0 AND call_id <> '' AND language = 'python'
+            "SELECT id, session_id, turn_seq, call_id, activity_kind, summary, code_preview,
+                    body, body_blob_hash, byte_len, is_error, created_at_ms, language,
+                    CASE WHEN activity_kind = 'repl eval' AND is_error = 0 AND call_id <> '' AND language = 'python'
                               AND typeof(display_json) = 'text' AND octet_length(display_json) <= ?3
                          THEN display_json END
-             FROM session_activities
-             WHERE session_id = ?1
+             FROM session_events
+             WHERE session_id = ?1 AND event_kind = 'activity'
              ORDER BY id DESC LIMIT ?2",
         )
         .map_err(|e| format!("prepare load activities: {e}"))?;
@@ -4139,9 +4212,34 @@ mod tests {
                 "DROP INDEX idx_channels_ephemeral_updated;
                  ALTER TABLE channels DROP COLUMN ephemeral;
                  DROP TABLE repl_checkpoints;
-                 ALTER TABLE session_turns DROP COLUMN metrics_json;
-                 ALTER TABLE session_activities DROP COLUMN display_json;
-                 ALTER TABLE session_activities DROP COLUMN language;
+                 DROP TRIGGER IF EXISTS delete_session_context;
+                 DROP TABLE session_events;
+                 CREATE TABLE session_turns (
+                     session_id TEXT NOT NULL,
+                     seq INTEGER NOT NULL,
+                     role TEXT NOT NULL,
+                     text TEXT NOT NULL,
+                     text_blob_hash TEXT,
+                     text_raw_bytes INTEGER NOT NULL DEFAULT 0,
+                     timestamp_ms INTEGER NOT NULL,
+                     room_reply INTEGER NOT NULL DEFAULT 0,
+                     direct INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY (session_id, seq)
+                 );
+                 CREATE TABLE session_activities (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     session_id TEXT NOT NULL,
+                     turn_seq INTEGER NOT NULL DEFAULT 0,
+                     call_id TEXT,
+                     kind TEXT NOT NULL,
+                     summary TEXT NOT NULL DEFAULT '',
+                     code_preview TEXT,
+                     output_preview TEXT,
+                     output_blob_hash TEXT,
+                     output_raw_bytes INTEGER NOT NULL DEFAULT 0,
+                     is_error INTEGER NOT NULL DEFAULT 0,
+                     timestamp_ms INTEGER NOT NULL
+                 );
                  DROP TABLE IF EXISTS context_compaction_ceilings;
                  PRAGMA user_version = 20;",
             )
@@ -4607,8 +4705,8 @@ mod tests {
              ('sess-hib-old','pi','/workspace/demo','ch-open','hibernated',1,{old_10d});
              INSERT INTO channel_messages(channel_id,seq,from_id,from_handle,body,timestamp_ms) VALUES
              ('ch-open',1,'guide','guide','keep this chat',{old_20d});
-             INSERT INTO session_turns(session_id,seq,role,text,timestamp_ms) VALUES
-             ('sess-stop-open',1,'user','keep this turn',{old_20d});"
+             INSERT INTO session_events(session_id,event_kind,in_context,turn_seq,role,body,created_at_ms) VALUES
+             ('sess-stop-open','turn',0,1,'user','keep this turn',{old_20d});"
         ))
         .unwrap();
 
@@ -4807,21 +4905,21 @@ mod tests {
             .unwrap();
         let turn_count: u64 = db
             .query_row(
-                "SELECT COUNT(*) FROM session_turns WHERE session_id='sess-stop-open'",
+                "SELECT COUNT(*) FROM session_events WHERE session_id='sess-stop-open' AND event_kind='turn'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
         let (open_blob, open_preview_len): (Option<String>, usize) = db
             .query_row(
-                "SELECT output_blob_hash, octet_length(output_preview) FROM session_activities WHERE session_id='sess-stop-open'",
+                "SELECT body_blob_hash, octet_length(body) FROM session_events WHERE session_id='sess-stop-open' AND event_kind='activity'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         let pin_blob: Option<String> = db
             .query_row(
-                "SELECT output_blob_hash FROM session_activities WHERE session_id='sess-stop-pin'",
+                "SELECT body_blob_hash FROM session_events WHERE session_id='sess-stop-pin' AND event_kind='activity'",
                 [],
                 |r| r.get(0),
             )
@@ -5045,9 +5143,9 @@ mod tests {
         {
             let db = Connection::open(dir.path().join("cant.db")).unwrap();
             db.execute_batch(
-                "UPDATE session_turns SET metrics_json = '{not valid json' WHERE session_id = 'sess-metrics' AND seq = 3;
-                 UPDATE session_turns SET metrics_json = '{\"turnSeq\":\"oops\"}' WHERE session_id = 'sess-metrics' AND seq = 4;
-                 UPDATE session_turns SET metrics_json = X'deadbeef' WHERE session_id = 'sess-metrics' AND seq = 5;",
+                "UPDATE session_events SET metrics_json = '{not valid json' WHERE session_id = 'sess-metrics' AND event_kind = 'turn' AND turn_seq = 3;
+                 UPDATE session_events SET metrics_json = '{\"turnSeq\":\"oops\"}' WHERE session_id = 'sess-metrics' AND event_kind = 'turn' AND turn_seq = 4;
+                 UPDATE session_events SET metrics_json = X'deadbeef' WHERE session_id = 'sess-metrics' AND event_kind = 'turn' AND turn_seq = 5;",
             )
             .unwrap();
         }

@@ -399,9 +399,7 @@ fn collect_referenced_hashes(conn: &Connection) -> Result<HashSet<String>, Strin
     let queries = [
         "SELECT body_blob_hash FROM channel_messages WHERE body_blob_hash IS NOT NULL",
         "SELECT value_blob_hash FROM room_env_bindings WHERE value_blob_hash IS NOT NULL",
-        "SELECT text_blob_hash FROM session_turns WHERE text_blob_hash IS NOT NULL",
-        "SELECT output_blob_hash FROM session_activities WHERE output_blob_hash IS NOT NULL",
-        "SELECT body_blob_hash FROM context_frames WHERE body_blob_hash IS NOT NULL",
+        "SELECT body_blob_hash FROM session_events WHERE body_blob_hash IS NOT NULL",
     ];
     for sql in queries {
         let mut stmt = conn
@@ -424,9 +422,7 @@ fn collect_blob_ref_counts(conn: &Connection) -> Result<HashMap<String, usize>, 
     let queries = [
         "SELECT body_blob_hash FROM channel_messages WHERE body_blob_hash IS NOT NULL",
         "SELECT value_blob_hash FROM room_env_bindings WHERE value_blob_hash IS NOT NULL",
-        "SELECT text_blob_hash FROM session_turns WHERE text_blob_hash IS NOT NULL",
-        "SELECT output_blob_hash FROM session_activities WHERE output_blob_hash IS NOT NULL",
-        "SELECT body_blob_hash FROM context_frames WHERE body_blob_hash IS NOT NULL",
+        "SELECT body_blob_hash FROM session_events WHERE body_blob_hash IS NOT NULL",
     ];
     for sql in queries {
         let mut stmt = conn
@@ -522,14 +518,8 @@ fn estimate_channel_blob_bytes(conn: &Connection, channel_id: &str) -> u64 {
              UNION
              SELECT value_blob_hash FROM room_env_bindings WHERE channel_id = ?1 AND value_blob_hash IS NOT NULL
              UNION
-             SELECT t.text_blob_hash FROM session_turns t JOIN sessions s ON s.id = t.session_id
-              WHERE s.channel_id = ?1 AND t.text_blob_hash IS NOT NULL
-             UNION
-             SELECT a.output_blob_hash FROM session_activities a JOIN sessions s ON s.id = a.session_id
-              WHERE s.channel_id = ?1 AND a.output_blob_hash IS NOT NULL
-             UNION
-             SELECT f.body_blob_hash FROM context_frames f JOIN sessions s ON s.id = f.session_id
-              WHERE s.channel_id = ?1 AND f.body_blob_hash IS NOT NULL
+             SELECT e.body_blob_hash FROM session_events e JOIN sessions s ON s.id = e.session_id
+              WHERE s.channel_id = ?1 AND e.body_blob_hash IS NOT NULL
          )",
         params![channel_id],
         |r| r.get::<_, i64>(0),
@@ -642,25 +632,15 @@ pub(super) fn reset_session_tx(
     )
     .map_err(|e| format!("reset watches: {e}"))?;
     conn.execute(
-        "DELETE FROM session_turns WHERE session_id = ?1",
+        "DELETE FROM session_events WHERE session_id = ?1",
         params![session_id],
     )
-    .map_err(|e| format!("delete session turns: {e}"))?;
-    conn.execute(
-        "DELETE FROM session_activities WHERE session_id = ?1",
-        params![session_id],
-    )
-    .map_err(|e| format!("delete session activities: {e}"))?;
+    .map_err(|e| format!("delete session events: {e}"))?;
     conn.execute(
         "DELETE FROM conversation_imports WHERE session_id = ?1",
         params![session_id],
     )
     .map_err(|e| format!("delete session import record: {e}"))?;
-    conn.execute(
-        "DELETE FROM context_frames WHERE session_id = ?1",
-        params![session_id],
-    )
-    .map_err(|e| format!("delete session context frames: {e}"))?;
     conn.execute(
         "DELETE FROM context_checkpoints WHERE session_id = ?1",
         params![session_id],
@@ -992,11 +972,12 @@ fn run_gc_inner(
         let expired_act: Vec<(i64, String)> = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT a.id, a.output_blob_hash FROM session_activities a
-                     JOIN sessions s ON s.id = a.session_id
+                    "SELECT e.id, e.body_blob_hash FROM session_events e
+                     JOIN sessions s ON s.id = e.session_id
                      LEFT JOIN channels c ON c.id = s.channel_id
-                     WHERE a.output_blob_hash IS NOT NULL
-                       AND a.timestamp_ms < ?1
+                     WHERE e.event_kind = 'activity'
+                       AND e.body_blob_hash IS NOT NULL
+                       AND e.created_at_ms < ?1
                        AND COALESCE(c.pinned, 0) = 0",
                 )
                 .map_err(|e| format!("prepare expired act blobs: {e}"))?;
@@ -1012,12 +993,14 @@ fn run_gc_inner(
         let expired_turns: Vec<String> = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT t.text_blob_hash FROM session_turns t
-                     JOIN sessions s ON s.id = t.session_id
+                    "SELECT e.body_blob_hash FROM session_events e
+                     JOIN sessions s ON s.id = e.session_id
                      LEFT JOIN channels c ON c.id = s.channel_id
-                     WHERE t.text_blob_hash IS NOT NULL
-                       AND t.seq IS NOT s.interrupted_turn_seq AND t.seq IS NOT s.in_flight_turn_seq
-                       AND t.timestamp_ms < ?1
+                     WHERE e.event_kind = 'turn'
+                       AND e.body_blob_hash IS NOT NULL
+                       AND NOT (e.in_context = 1 AND e.pinned = 1)
+                       AND e.turn_seq IS NOT s.interrupted_turn_seq AND e.turn_seq IS NOT s.in_flight_turn_seq
+                       AND e.created_at_ms < ?1
                        AND COALESCE(c.pinned, 0) = 0",
                 )
                 .map_err(|e| format!("prepare expired turn blobs: {e}"))?;
@@ -1039,26 +1022,29 @@ fn run_gc_inner(
             }
         } else if report.expired_blobs > 0 {
             let _ = conn.execute(
-                "UPDATE session_activities SET output_blob_hash = NULL
+                "UPDATE session_events SET body_blob_hash = NULL
                  WHERE id IN (
-                     SELECT a.id FROM session_activities a
-                     JOIN sessions s ON s.id = a.session_id
+                     SELECT e.id FROM session_events e
+                     JOIN sessions s ON s.id = e.session_id
                      LEFT JOIN channels c ON c.id = s.channel_id
-                     WHERE a.output_blob_hash IS NOT NULL
-                       AND a.timestamp_ms < ?1
+                     WHERE e.event_kind = 'activity'
+                       AND e.body_blob_hash IS NOT NULL
+                       AND e.created_at_ms < ?1
                        AND COALESCE(c.pinned, 0) = 0
                  )",
                 params![cutoff],
             );
             let _ = conn.execute(
-                "UPDATE session_turns SET text_blob_hash = NULL
-                 WHERE rowid IN (
-                     SELECT t.rowid FROM session_turns t
-                     JOIN sessions s ON s.id = t.session_id
+                "UPDATE session_events SET body_blob_hash = NULL
+                 WHERE id IN (
+                     SELECT e.id FROM session_events e
+                     JOIN sessions s ON s.id = e.session_id
                      LEFT JOIN channels c ON c.id = s.channel_id
-                     WHERE t.text_blob_hash IS NOT NULL
-                       AND t.seq IS NOT s.interrupted_turn_seq AND t.seq IS NOT s.in_flight_turn_seq
-                       AND t.timestamp_ms < ?1
+                     WHERE e.event_kind = 'turn'
+                       AND e.body_blob_hash IS NOT NULL
+                       AND NOT (e.in_context = 1 AND e.pinned = 1)
+                       AND e.turn_seq IS NOT s.interrupted_turn_seq AND e.turn_seq IS NOT s.in_flight_turn_seq
+                       AND e.created_at_ms < ?1
                        AND COALESCE(c.pinned, 0) = 0
                  )",
                 params![cutoff],
@@ -1294,12 +1280,12 @@ fn run_gc_inner(
                 report.freed_bytes = report.freed_bytes.saturating_add(pi_freed);
             }
 
-            // (c) Activity output_blob_hash references for this stopped session.
+            // (c) Activity body_blob_hash references for this stopped session.
             let act_blobs: Vec<(i64, String)> = {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id, output_blob_hash FROM session_activities
-                         WHERE session_id = ?1 AND output_blob_hash IS NOT NULL",
+                        "SELECT id, body_blob_hash FROM session_events
+                         WHERE session_id = ?1 AND event_kind = 'activity' AND body_blob_hash IS NOT NULL",
                     )
                     .map_err(|e| format!("prepare stopped act blobs: {e}"))?;
                 let out = stmt
@@ -1324,19 +1310,19 @@ fn run_gc_inner(
                     }
                 } else {
                     let _ = conn.execute(
-                        "UPDATE session_activities SET output_blob_hash = NULL
-                         WHERE session_id = ?1 AND output_blob_hash IS NOT NULL",
+                        "UPDATE session_events SET body_blob_hash = NULL
+                         WHERE session_id = ?1 AND event_kind = 'activity' AND body_blob_hash IS NOT NULL",
                         params![sid],
                     );
                 }
             }
 
-            // (d) Truncate oversized `session_activities.output_preview` > 1 KiB.
+            // (d) Truncate oversized activity `body` > 1 KiB.
             let long_previews: Vec<(i64, String)> = {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id, output_preview FROM session_activities
-                         WHERE session_id = ?1 AND octet_length(output_preview) > ?2",
+                        "SELECT id, body FROM session_events
+                         WHERE session_id = ?1 AND event_kind = 'activity' AND octet_length(body) > ?2",
                     )
                     .map_err(|e| format!("prepare stopped act previews: {e}"))?;
                 let out = stmt
@@ -1354,7 +1340,7 @@ fn run_gc_inner(
                     for (act_id, preview) in long_previews {
                         let short = truncate_preview_utf8(&preview, STOPPED_PREVIEW_MAX_BYTES);
                         let _ = conn.execute(
-                            "UPDATE session_activities SET output_preview = ?1 WHERE id = ?2",
+                            "UPDATE session_events SET body = ?1 WHERE id = ?2",
                             params![short, act_id],
                         );
                     }
@@ -1582,14 +1568,15 @@ fn run_gc_inner(
             let candidates: Vec<(i64, String, u64)> = {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT a.id, a.output_blob_hash, COALESCE(b.compressed_bytes, 0)
-                         FROM session_activities a
-                         JOIN sessions s ON s.id = a.session_id
+                        "SELECT e.id, e.body_blob_hash, COALESCE(b.compressed_bytes, 0)
+                         FROM session_events e
+                         JOIN sessions s ON s.id = e.session_id
                          LEFT JOIN channels c ON c.id = s.channel_id
-                         LEFT JOIN blobs b ON b.hash = a.output_blob_hash
-                         WHERE a.output_blob_hash IS NOT NULL
+                         LEFT JOIN blobs b ON b.hash = e.body_blob_hash
+                         WHERE e.event_kind = 'activity'
+                           AND e.body_blob_hash IS NOT NULL
                            AND COALESCE(c.pinned, 0) = 0
-                         ORDER BY COALESCE(c.closed, 0) DESC, a.timestamp_ms ASC",
+                         ORDER BY COALESCE(c.closed, 0) DESC, e.created_at_ms ASC",
                     )
                     .map_err(|e| format!("prepare budget act gc: {e}"))?;
                 let out = stmt
@@ -1618,7 +1605,7 @@ fn run_gc_inner(
                     report.freed_bytes = report.freed_bytes.saturating_add(comp_bytes);
                 } else {
                     let _ = conn.execute(
-                        "UPDATE session_activities SET output_blob_hash = NULL WHERE id = ?1",
+                        "UPDATE session_events SET body_blob_hash = NULL WHERE id = ?1",
                         params![act_id],
                     );
                 }

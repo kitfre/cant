@@ -133,35 +133,6 @@ impl SessionManager {
             .map(|e| e.summary.driver.clone())
     }
 
-    pub(super) fn record_turn_context_frame(
-        &self,
-        session_id: &str,
-        channel_id: Option<&str>,
-        kind: crate::store::context::FrameKind,
-        text: &str,
-        turn_seq: u64,
-        timestamp_ms: u64,
-    ) {
-        let Some(ref store) = self.store else {
-            return;
-        };
-        if text.trim().is_empty() {
-            return;
-        }
-        store.send(StoreOp::AppendContextFrame(Box::new(
-            crate::store::context::NewContextFrame {
-                session_id: session_id.to_owned(),
-                channel_id: channel_id.map(ToOwned::to_owned),
-                kind,
-                summary: None,
-                body: text.to_owned(),
-                pinned: false,
-                refs: Some(serde_json::json!({ "turnSeq": turn_seq })),
-                created_at_ms: timestamp_ms,
-            },
-        )));
-    }
-
     pub(super) fn coordination_paused(&self, id: &str) -> bool {
         self.inner
             .lock()

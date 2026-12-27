@@ -428,6 +428,70 @@ fn short_id(prefix: &str, parts: &[&[u8]], salt: u64) -> String {
     format!("{prefix}-{}", &hex[..12])
 }
 
+pub(super) fn next_frame_seq(conn: &Connection, session_id: &str) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(frame_seq), 0) + 1 FROM session_events WHERE session_id = ?1 AND frame_seq IS NOT NULL",
+        params![session_id],
+        |r| r.get(0),
+    )
+    .map_err(|e| format!("next frame seq: {e}"))
+}
+
+pub(super) fn allocate_frame_id(
+    conn: &Connection,
+    session_id: &str,
+    next_seq: i64,
+    kind: &str,
+    created_at_ms: u64,
+    body: &str,
+) -> Result<String, String> {
+    let seq_bytes = next_seq.to_le_bytes();
+    let ts_bytes = created_at_ms.to_le_bytes();
+    let mut id = short_id(
+        "f",
+        &[
+            session_id.as_bytes(),
+            &seq_bytes,
+            kind.as_bytes(),
+            &ts_bytes,
+            body.as_bytes(),
+        ],
+        0,
+    );
+    let mut salt = 1u64;
+    while conn
+        .query_row(
+            "SELECT 1 FROM session_events WHERE frame_id = ?1",
+            params![id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|e| format!("check frame id collision: {e}"))?
+        .is_some()
+    {
+        id = short_id(
+            "f",
+            &[
+                session_id.as_bytes(),
+                &seq_bytes,
+                kind.as_bytes(),
+                &ts_bytes,
+            ],
+            salt,
+        );
+        salt = salt.saturating_add(1);
+    }
+    Ok(id)
+}
+
+pub(super) fn make_redacted_summary(text: &str) -> String {
+    make_summary(&redact(text.to_owned()))
+}
+
+pub(super) fn estimate_tokens(byte_len: usize) -> usize {
+    approx_tokens(byte_len)
+}
+
 /// Append one immutable context frame and run bounded per-session retention GC.
 /// Pinned frames, frames referenced by any checkpoint, and transitive source frames
 /// of surviving `fold` frames are never evicted.
@@ -456,60 +520,27 @@ pub(super) fn append_frame(
         .map(|v| serde_json::to_string(v).map_err(|e| format!("serialize frame refs: {e}")))
         .transpose()?;
 
-    let next_seq: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM context_frames WHERE session_id = ?1",
-            params![req.session_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| format!("next frame seq: {e}"))?;
-
-    let seq_bytes = next_seq.to_le_bytes();
-    let ts_bytes = req.created_at_ms.to_le_bytes();
-    let mut id = short_id(
-        "f",
-        &[
-            req.session_id.as_bytes(),
-            &seq_bytes,
-            req.kind.as_str().as_bytes(),
-            &ts_bytes,
-            body.as_bytes(),
-        ],
-        0,
-    );
-    let mut salt = 1u64;
-    while conn
-        .query_row(
-            "SELECT 1 FROM context_frames WHERE id = ?1",
-            params![id],
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(|e| format!("check frame id collision: {e}"))?
-        .is_some()
-    {
-        id = short_id(
-            "f",
-            &[
-                req.session_id.as_bytes(),
-                &seq_bytes,
-                req.kind.as_str().as_bytes(),
-                &ts_bytes,
-            ],
-            salt,
-        );
-        salt = salt.saturating_add(1);
-    }
+    let next_seq = next_frame_seq(conn, &req.session_id)?;
+    let id = allocate_frame_id(
+        conn,
+        &req.session_id,
+        next_seq,
+        req.kind.as_str(),
+        req.created_at_ms,
+        &body,
+    )?;
 
     conn.execute(
-        "INSERT INTO context_frames (
-            id, session_id, channel_id, seq, kind, summary, body, body_blob_hash,
-            byte_len, approx_tokens, pinned, refs_json, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO session_events (
+            session_id, channel_id, event_kind, in_context,
+            frame_id, frame_seq, frame_kind,
+            summary, body, body_blob_hash, byte_len, approx_tokens,
+            pinned, refs_json, created_at_ms
+         ) VALUES (?1, ?2, 'context_frame', 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
-            id,
             req.session_id,
             req.channel_id,
+            id,
             next_seq,
             req.kind.as_str(),
             summary,
@@ -554,16 +585,14 @@ pub(super) fn prune_session_frames(
     session_id: &str,
     max_unpinned_frames: usize,
 ) -> Result<usize, String> {
-    let deleted = conn
-        .execute(
-            "WITH RECURSIVE protected(id) AS (
-                 SELECT id FROM context_frames
-                 WHERE session_id = ?1 AND pinned = 1
+    const PROTECTED_CTE: &str = "WITH RECURSIVE protected(id) AS (
+                 SELECT frame_id FROM session_events
+                 WHERE session_id = ?1 AND in_context = 1 AND pinned = 1
                  UNION
-                 SELECT id FROM (
-                     SELECT id FROM context_frames
-                     WHERE session_id = ?1 AND pinned = 0
-                     ORDER BY seq DESC
+                 SELECT frame_id FROM (
+                     SELECT frame_id FROM session_events
+                     WHERE session_id = ?1 AND in_context = 1 AND pinned = 0
+                     ORDER BY frame_seq DESC
                      LIMIT ?2
                  )
                  UNION
@@ -573,17 +602,38 @@ pub(super) fn prune_session_frames(
                  UNION
                  SELECT je.value
                  FROM protected p
-                 JOIN context_frames f ON f.id = p.id AND f.session_id = ?1 AND f.kind = 'fold'
+                 JOIN session_events f ON f.frame_id = p.id AND f.session_id = ?1 AND f.in_context = 1 AND f.frame_kind = 'fold'
                  JOIN json_each(f.refs_json, '$.foldedIds') je
                  WHERE f.refs_json IS NOT NULL
-             )
-             DELETE FROM context_frames
-             WHERE session_id = ?1
-               AND id NOT IN (SELECT id FROM protected)",
+             )";
+    let deleted = conn
+        .execute(
+            &format!(
+                "{PROTECTED_CTE}
+                 DELETE FROM session_events
+                 WHERE session_id = ?1
+                   AND event_kind = 'context_frame'
+                   AND in_context = 1
+                   AND frame_id NOT IN (SELECT id FROM protected)"
+            ),
             params![session_id, max_unpinned_frames as i64],
         )
         .map_err(|e| format!("prune context frames: {e}"))?;
-    Ok(deleted)
+    let demoted = conn
+        .execute(
+            &format!(
+                "{PROTECTED_CTE}
+                 UPDATE session_events
+                 SET in_context = 0, frame_id = NULL, frame_seq = NULL, frame_kind = NULL, pinned = 0
+                 WHERE session_id = ?1
+                   AND event_kind = 'turn'
+                   AND in_context = 1
+                   AND frame_id NOT IN (SELECT id FROM protected)"
+            ),
+            params![session_id, max_unpinned_frames as i64],
+        )
+        .map_err(|e| format!("demote pruned turn context frames: {e}"))?;
+    Ok(deleted + demoted)
 }
 
 fn since_cutoff_seq(conn: &Connection, session_id: &str, since_cp_id: &str) -> Result<u64, String> {
@@ -603,10 +653,11 @@ fn since_cutoff_seq(conn: &Connection, session_id: &str, since_cp_id: &str) -> R
     };
     let max_ref_seq: Option<i64> = conn
         .query_row(
-            "SELECT MAX(f.seq)
-             FROM context_frames f
+            "SELECT MAX(f.frame_seq)
+             FROM session_events f
              WHERE f.session_id = ?1
-               AND f.id IN (
+               AND f.in_context = 1
+               AND f.frame_id IN (
                    SELECT json_extract(je.value, '$.id')
                    FROM json_each(?2) je
                )",
@@ -619,7 +670,7 @@ fn since_cutoff_seq(conn: &Connection, session_id: &str, since_cp_id: &str) -> R
     }
     let fallback: Option<i64> = conn
         .query_row(
-            "SELECT MAX(seq) FROM context_frames WHERE session_id = ?1 AND created_at_ms <= ?2",
+            "SELECT MAX(frame_seq) FROM session_events WHERE session_id = ?1 AND in_context = 1 AND created_at_ms <= ?2",
             params![session_id, created_at_ms],
             |r| r.get(0),
         )
@@ -665,18 +716,19 @@ pub(super) fn list_frames(
 
     let mut stmt = conn
         .prepare(
-            "SELECT id, session_id, channel_id, seq, kind, summary, byte_len, approx_tokens, pinned, refs_json, created_at_ms
+            "SELECT frame_id, session_id, channel_id, frame_seq, frame_kind, summary, byte_len, approx_tokens, pinned, refs_json, created_at_ms
              FROM (
-                 SELECT id, session_id, channel_id, seq, kind, summary, byte_len, approx_tokens, pinned, refs_json, created_at_ms
-                 FROM context_frames
+                 SELECT frame_id, session_id, channel_id, frame_seq, frame_kind, summary, byte_len, approx_tokens, pinned, refs_json, created_at_ms
+                 FROM session_events
                  WHERE session_id = ?1
-                   AND seq > ?2
-                   AND (?3 IS NULL OR kind = ?3)
+                   AND in_context = 1
+                   AND frame_seq > ?2
+                   AND (?3 IS NULL OR frame_kind = ?3)
                    AND (?4 IS NULL OR pinned = ?4)
-                 ORDER BY seq DESC
+                 ORDER BY frame_seq DESC
                  LIMIT ?5
              )
-             ORDER BY seq ASC",
+             ORDER BY frame_seq ASC",
         )
         .map_err(|e| format!("prepare list context frames: {e}"))?;
 
@@ -700,7 +752,7 @@ fn hydrate_body(
     blob_hash: Option<String>,
     byte_len: usize,
 ) -> String {
-    blobs.get_text(&inline, blob_hash.as_deref(), byte_len)
+    redact(blobs.get_text(&inline, blob_hash.as_deref(), byte_len))
 }
 
 pub(super) fn get_frame(
@@ -710,9 +762,9 @@ pub(super) fn get_frame(
 ) -> Result<Option<ContextFrame>, String> {
     let row = conn
         .query_row(
-            "SELECT id, session_id, channel_id, seq, kind, summary, byte_len, approx_tokens, pinned, refs_json, created_at_ms, body, body_blob_hash
-             FROM context_frames
-             WHERE id = ?1",
+            "SELECT frame_id, session_id, channel_id, frame_seq, frame_kind, summary, byte_len, approx_tokens, pinned, refs_json, created_at_ms, COALESCE(body, ''), body_blob_hash
+             FROM session_events
+             WHERE frame_id = ?1 AND in_context = 1",
             params![id],
             |r| {
                 let meta = row_to_meta(r)?;
@@ -738,7 +790,7 @@ pub(super) fn set_pinned(
 ) -> Result<bool, String> {
     let changed = conn
         .execute(
-            "UPDATE context_frames SET pinned = ?3 WHERE id = ?1 AND session_id = ?2",
+            "UPDATE session_events SET pinned = ?3 WHERE frame_id = ?1 AND session_id = ?2 AND in_context = 1",
             params![id, session_id, if pinned { 1i64 } else { 0i64 }],
         )
         .map_err(|e| format!("update context frame pinned: {e}"))?;
@@ -773,7 +825,7 @@ pub(super) fn fold_frames(
     for id in &unique_ids {
         let owned: Option<i64> = conn
             .query_row(
-                "SELECT 1 FROM context_frames WHERE id = ?1 AND session_id = ?2",
+                "SELECT 1 FROM session_events WHERE frame_id = ?1 AND session_id = ?2 AND in_context = 1",
                 params![id, session_id],
                 |r| r.get(0),
             )
@@ -824,9 +876,9 @@ fn load_frame_metas_for_slice(
             }
             let meta = conn
                 .query_row(
-                    "SELECT id, session_id, channel_id, seq, kind, summary, byte_len, approx_tokens, pinned, refs_json, created_at_ms
-                     FROM context_frames
-                     WHERE id = ?1 AND session_id = ?2",
+                    "SELECT frame_id, session_id, channel_id, frame_seq, frame_kind, summary, byte_len, approx_tokens, pinned, refs_json, created_at_ms
+                     FROM session_events
+                     WHERE frame_id = ?1 AND session_id = ?2 AND in_context = 1",
                     params![trimmed, session_id],
                     row_to_meta,
                 )
@@ -845,15 +897,15 @@ fn load_frame_metas_for_slice(
     };
 
     let sql = if carry_pinned && cutoff > 0 {
-        "SELECT id, session_id, channel_id, seq, kind, summary, byte_len, approx_tokens, pinned, refs_json, created_at_ms
-         FROM context_frames
-         WHERE session_id = ?1 AND (seq > ?2 OR pinned = 1)
-         ORDER BY seq ASC"
+        "SELECT frame_id, session_id, channel_id, frame_seq, frame_kind, summary, byte_len, approx_tokens, pinned, refs_json, created_at_ms
+         FROM session_events
+         WHERE session_id = ?1 AND in_context = 1 AND (frame_seq > ?2 OR pinned = 1)
+         ORDER BY frame_seq ASC"
     } else {
-        "SELECT id, session_id, channel_id, seq, kind, summary, byte_len, approx_tokens, pinned, refs_json, created_at_ms
-         FROM context_frames
-         WHERE session_id = ?1 AND seq > ?2
-         ORDER BY seq ASC"
+        "SELECT frame_id, session_id, channel_id, frame_seq, frame_kind, summary, byte_len, approx_tokens, pinned, refs_json, created_at_ms
+         FROM session_events
+         WHERE session_id = ?1 AND in_context = 1 AND frame_seq > ?2
+         ORDER BY frame_seq ASC"
     };
 
     let mut stmt = conn
@@ -901,9 +953,9 @@ fn hydrate_selected_bodies(
     }
     let mut stmt = conn
         .prepare(
-            "SELECT body, body_blob_hash, byte_len
-             FROM context_frames
-             WHERE id = ?1 AND session_id = ?2",
+            "SELECT COALESCE(body, ''), body_blob_hash, byte_len
+             FROM session_events
+             WHERE frame_id = ?1 AND session_id = ?2 AND in_context = 1",
         )
         .map_err(|e| format!("prepare hydrate frame body: {e}"))?;
     for id in ids {
@@ -1953,9 +2005,9 @@ pub(super) fn clone_checkpoint_for_branch(
         }
         let row = tx
             .query_row(
-                "SELECT id, seq, kind, summary, body, body_blob_hash, byte_len, approx_tokens, pinned, refs_json, created_at_ms
-                 FROM context_frames
-                 WHERE id = ?1 AND session_id = ?2",
+                "SELECT frame_id, frame_seq, frame_kind, summary, COALESCE(body, ''), body_blob_hash, byte_len, approx_tokens, pinned, refs_json, created_at_ms
+                 FROM session_events
+                 WHERE frame_id = ?1 AND session_id = ?2 AND in_context = 1",
                 params![fid, src_session_id],
                 |r| {
                     Ok((
@@ -2013,7 +2065,7 @@ pub(super) fn clone_checkpoint_for_branch(
         let mut salt = 1u64;
         while tx
             .query_row(
-                "SELECT 1 FROM context_frames WHERE id = ?1",
+                "SELECT 1 FROM session_events WHERE frame_id = ?1",
                 params![new_id],
                 |_| Ok(()),
             )
@@ -2057,14 +2109,16 @@ pub(super) fn clone_checkpoint_for_branch(
             serde_json::to_string(&val).unwrap_or_else(|_| raw.clone())
         });
         tx.execute(
-            "INSERT INTO context_frames (
-                id, session_id, channel_id, seq, kind, summary, body, body_blob_hash,
-                byte_len, approx_tokens, pinned, refs_json, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            "INSERT INTO session_events (
+                session_id, channel_id, event_kind, in_context,
+                frame_id, frame_seq, frame_kind,
+                summary, body, body_blob_hash, byte_len, approx_tokens,
+                pinned, refs_json, created_at_ms
+             ) VALUES (?1, ?2, 'context_frame', 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
-                new_id,
                 dst_session_id,
                 dst_channel_id,
+                new_id,
                 new_seq,
                 row.2,
                 row.3,
@@ -2941,7 +2995,7 @@ mod tests {
         assert!(full.body.contains("[redacted]"));
         let hash: Option<String> = conn
             .query_row(
-                "SELECT body_blob_hash FROM context_frames WHERE id = ?1",
+                "SELECT body_blob_hash FROM session_events WHERE frame_id = ?1",
                 params![meta.id],
                 |r| r.get(0),
             )

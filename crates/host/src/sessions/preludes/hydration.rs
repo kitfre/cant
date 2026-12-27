@@ -183,8 +183,8 @@ fn historical_steel_sqlite_rows_are_tolerated_without_leaking() {
          VALUES ('legacy', 'steel', '[]', '(define x 1)', '[]', 'deadbeef', 1);
          INSERT INTO sessions(id, driver, cwd, role, status, created_at, updated_at)
          VALUES ('sess_legacy_steel', 'agy', '/workspace/demo', 'peer', 'hibernated', 100, 200);
-         INSERT INTO session_activities(session_id, turn_seq, kind, summary, code_preview, timestamp_ms, language)
-         VALUES ('sess_legacy_steel', 1, 'repl eval', 'done', '(+ 1 2)', 150, 'steel');",
+         INSERT INTO session_events(session_id, event_kind, in_context, turn_seq, activity_kind, summary, code_preview, created_at_ms, language)
+         VALUES ('sess_legacy_steel', 'activity', 0, 1, 'repl eval', 'done', '(+ 1 2)', 150, 'steel');",
     )
     .unwrap();
     drop(conn);

@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 30;
+pub const CURRENT_SCHEMA_VERSION: u32 = 31;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -963,8 +963,11 @@ fn run_migrations_with_dir(
     if version < 30 {
         migrate_v30_split_local_db(conn)?;
     }
-    // Some v22 stores predate the optional display extension.
-    ensure_activity_display(conn)?;
+    if version < 31 {
+        // Some v22 stores predate the optional display extension on session_activities.
+        ensure_activity_display(conn)?;
+        migrate_v31_session_events(conn)?;
+    }
     ensure_local_fts_seeded(conn)?;
     if data_dir.is_some() && version < CURRENT_SCHEMA_VERSION {
         let _ = conn.execute_batch(
@@ -1190,6 +1193,132 @@ fn migrate_v30_split_local_db(conn: &mut Connection) -> Result<(), DbOpenError> 
     tx.commit().map_err(migration)
 }
 
+const MIGRATION_V31_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS session_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    channel_id TEXT,
+    event_kind TEXT NOT NULL CHECK (event_kind IN ('turn', 'activity', 'context_frame')),
+    in_context INTEGER NOT NULL DEFAULT 0 CHECK (in_context IN (0, 1)),
+    frame_id TEXT UNIQUE,
+    frame_seq INTEGER,
+    frame_kind TEXT CHECK (frame_kind IS NULL OR frame_kind IN ('user', 'assistant', 'repl_eval', 'receipt', 'digest', 'fold')),
+    turn_seq INTEGER,
+    role TEXT,
+    room_reply INTEGER NOT NULL DEFAULT 0 CHECK (room_reply IN (0, 1)),
+    direct INTEGER NOT NULL DEFAULT 0 CHECK (direct IN (0, 1)),
+    metrics_json TEXT,
+    call_id TEXT,
+    activity_kind TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    code_preview TEXT,
+    body TEXT,
+    body_blob_hash TEXT,
+    byte_len INTEGER NOT NULL DEFAULT 0,
+    approx_tokens INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    refs_json TEXT,
+    display_json TEXT,
+    is_error INTEGER NOT NULL DEFAULT 0 CHECK (is_error IN (0, 1)),
+    language TEXT,
+    created_at_ms INTEGER NOT NULL,
+    CHECK (
+        (in_context = 0 AND frame_id IS NULL AND frame_seq IS NULL)
+        OR (in_context = 1 AND frame_id IS NOT NULL AND frame_seq IS NOT NULL AND frame_kind IS NOT NULL)
+    )
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_session_events_turn
+    ON session_events(session_id, turn_seq) WHERE event_kind = 'turn';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_session_events_frame_seq
+    ON session_events(session_id, frame_seq) WHERE frame_seq IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_session_events_context_pinned
+    ON session_events(session_id, pinned, frame_seq) WHERE in_context = 1;
+CREATE INDEX IF NOT EXISTS idx_session_events_context_channel
+    ON session_events(channel_id, created_at_ms) WHERE in_context = 1;
+CREATE INDEX IF NOT EXISTS idx_session_events_activities
+    ON session_events(session_id, id DESC) WHERE event_kind = 'activity';
+CREATE INDEX IF NOT EXISTS idx_session_events_blob
+    ON session_events(body_blob_hash) WHERE body_blob_hash IS NOT NULL;
+DROP TRIGGER IF EXISTS delete_session_context;
+CREATE TRIGGER delete_session_context AFTER DELETE ON sessions BEGIN
+    DELETE FROM session_events WHERE session_id = old.id;
+    DELETE FROM context_checkpoints WHERE session_id = old.id;
+END;
+"#;
+
+fn migrate_v31_session_events(conn: &mut Connection) -> Result<(), DbOpenError> {
+    let migration = |e| classify_migration_error("v31 session_events", e);
+    let tx = conn.transaction().map_err(migration)?;
+    tx.execute_batch(MIGRATION_V31_DDL).map_err(migration)?;
+
+    if main_table_exists(&tx, "context_frames").map_err(migration)? {
+        tx.execute(
+            "INSERT OR IGNORE INTO session_events (
+                session_id, channel_id, event_kind, in_context,
+                frame_id, frame_seq, frame_kind,
+                summary, body, body_blob_hash, byte_len, approx_tokens,
+                pinned, refs_json, created_at_ms
+             )
+             SELECT session_id, channel_id, 'context_frame', 1,
+                    id, seq, kind,
+                    summary, body, body_blob_hash, byte_len, approx_tokens,
+                    pinned, refs_json, created_at_ms
+             FROM main.context_frames
+             ORDER BY created_at_ms ASC, session_id ASC, seq ASC",
+            [],
+        )
+        .map_err(migration)?;
+    }
+
+    if main_table_exists(&tx, "session_turns").map_err(migration)? {
+        tx.execute(
+            "INSERT OR IGNORE INTO session_events (
+                session_id, channel_id, event_kind, in_context,
+                turn_seq, role, room_reply, direct, metrics_json,
+                body, body_blob_hash, byte_len, created_at_ms
+             )
+             SELECT t.session_id, s.channel_id, 'turn', 0,
+                    t.seq, t.role, t.room_reply, t.direct, t.metrics_json,
+                    t.text, t.text_blob_hash, t.text_raw_bytes, t.timestamp_ms
+             FROM main.session_turns t
+             LEFT JOIN main.sessions s ON s.id = t.session_id
+             ORDER BY t.timestamp_ms ASC, t.session_id ASC, t.seq ASC",
+            [],
+        )
+        .map_err(migration)?;
+    }
+
+    if main_table_exists(&tx, "session_activities").map_err(migration)? {
+        tx.execute(
+            "INSERT INTO session_events (
+                session_id, channel_id, event_kind, in_context,
+                turn_seq, call_id, activity_kind, summary, code_preview,
+                body, body_blob_hash, byte_len, display_json, is_error, language, created_at_ms
+             )
+             SELECT a.session_id, s.channel_id, 'activity', 0,
+                    a.turn_seq, a.call_id, a.kind, a.summary, a.code_preview,
+                    a.output_preview, a.output_blob_hash, a.output_raw_bytes,
+                    a.display_json, a.is_error, a.language, a.timestamp_ms
+             FROM main.session_activities a
+             LEFT JOIN main.sessions s ON s.id = a.session_id
+             ORDER BY a.id ASC",
+            [],
+        )
+        .map_err(migration)?;
+    }
+
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS main.context_frames;
+         DROP TABLE IF EXISTS main.session_turns;
+         DROP TABLE IF EXISTS main.session_activities;",
+    )
+    .map_err(migration)?;
+
+    tx.pragma_update(Some("main"), "user_version", 31u32)
+        .map_err(migration)?;
+    tx.commit().map_err(migration)
+}
+
 fn ensure_local_fts_seeded(conn: &mut Connection) -> Result<(), DbOpenError> {
     let err = |e| classify_sqlite_error("seed local.search_fts", e);
     let seeded: Option<String> = conn
@@ -1361,6 +1490,11 @@ fn migrate_v25_repl_checkpoints(
 fn migrate_v26_turn_metrics(conn: &mut Connection) -> Result<(), DbOpenError> {
     let migration = |e| classify_migration_error("v26 turn_metrics", e);
     let tx = conn.transaction().map_err(migration)?;
+    if !main_table_exists(&tx, "session_turns").map_err(migration)? {
+        tx.pragma_update(None, "user_version", 26u32)
+            .map_err(migration)?;
+        return tx.commit().map_err(migration);
+    }
     let compatible = tx
         .query_row(
             "SELECT type = 'TEXT' COLLATE NOCASE AND [notnull] = 0 AND dflt_value IS NULL
@@ -1450,6 +1584,9 @@ fn migrate_v28_session_guest(conn: &mut Connection) -> Result<(), DbOpenError> {
 fn ensure_activity_display(conn: &mut Connection) -> Result<(), DbOpenError> {
     let migration = |e| classify_migration_error("ensure activity display", e);
     let tx = conn.transaction().map_err(migration)?;
+    if !main_table_exists(&tx, "session_activities").map_err(migration)? {
+        return Ok(());
+    }
     let compatible = tx
         .query_row(
             "SELECT type = 'TEXT' COLLATE NOCASE AND [notnull] = 0 AND dflt_value IS NULL
@@ -2479,10 +2616,11 @@ mod tests {
             let mut stmt = conn
                 .prepare(
                     "SELECT type, name FROM sqlite_master
-                     WHERE name IN ('context_frames', 'context_checkpoints', 'delete_session_context',
-                                    'idx_context_frames_session_seq', 'idx_context_frames_session_pinned',
-                                    'idx_context_frames_channel', 'idx_context_checkpoints_session',
-                                    'idx_context_checkpoints_channel')
+                     WHERE name IN ('session_events', 'context_checkpoints', 'delete_session_context',
+                                    'idx_session_events_turn', 'idx_session_events_frame_seq',
+                                    'idx_session_events_context_pinned', 'idx_session_events_context_channel',
+                                    'idx_session_events_activities', 'idx_session_events_blob',
+                                    'idx_context_checkpoints_session', 'idx_context_checkpoints_channel')
                      ORDER BY type, name",
                 )
                 .unwrap();
@@ -2492,7 +2630,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(schema_objects(&upgraded), schema_objects(&fresh));
-        assert_eq!(schema_objects(&upgraded).len(), 8);
+        assert_eq!(schema_objects(&upgraded).len(), 11);
     }
 
     #[test]
@@ -3022,5 +3160,159 @@ mod tests {
         assert_eq!(store2.restart_totals(None).unwrap().runtime_failure, 1);
         assert_eq!(store2.load_compaction_ceilings().unwrap().len(), 1);
         store2.shutdown();
+    }
+
+    #[test]
+    fn migrates_v30_to_v31_session_events_losslessly_and_writes_new_turns_once() {
+        use crate::sessions::TurnAudience;
+        use crate::store::{StateStore, StoreOp};
+        use cant_protocol::daemon::SessionTurn;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cant.db");
+
+        // Build a v30 database with legacy session_turns, session_activities, context_frames,
+        // and a context_checkpoint citing an existing f-... frame ID.
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            configure_connection(&conn, true).unwrap();
+            for (ver, sql) in [
+                (1u32, MIGRATION_V1),
+                (2, MIGRATION_V2),
+                (3, MIGRATION_V3),
+                (4, MIGRATION_V4),
+                (5, MIGRATION_V5),
+                (6, MIGRATION_V6),
+                (7, MIGRATION_V7),
+                (8, MIGRATION_V8),
+                (9, MIGRATION_V9),
+                (10, MIGRATION_V10),
+                (11, MIGRATION_V11),
+                (12, MIGRATION_V12),
+                (13, MIGRATION_V13),
+                (14, MIGRATION_V14),
+                (15, MIGRATION_V15),
+                (16, MIGRATION_V16),
+                (17, MIGRATION_V17),
+                (18, MIGRATION_V18),
+                (19, MIGRATION_V19),
+                (20, MIGRATION_V20),
+                (21, MIGRATION_V21),
+                (22, MIGRATION_V22),
+                (23, MIGRATION_V23),
+                (24, MIGRATION_V24),
+            ] {
+                conn.execute_batch(sql).unwrap();
+                conn.pragma_update(None, "user_version", ver).unwrap();
+            }
+            migrate_v25_repl_checkpoints(&mut conn, Some(dir.path())).unwrap();
+            migrate_v26_turn_metrics(&mut conn).unwrap();
+            migrate_v27_checkpoint_telemetry(&mut conn).unwrap();
+            migrate_v28_session_guest(&mut conn).unwrap();
+            conn.execute_batch(MIGRATION_V29).unwrap();
+            conn.pragma_update(None, "user_version", 29u32).unwrap();
+            attach_and_init_local(&mut conn, Some(dir.path())).unwrap();
+            migrate_v30_split_local_db(&mut conn).unwrap();
+            ensure_activity_display(&mut conn).unwrap();
+
+            conn.execute_batch(
+                "INSERT INTO channels(id, kind, name, created_at, updated_at)
+                     VALUES ('ch-1', 'room', 'demo', 100, 100);
+                 INSERT INTO sessions(id, channel_id, driver, cwd, role, status, next_turn_seq, created_at, updated_at)
+                     VALUES ('sess-1', 'ch-1', 'pi', '/workspace/demo', 'steward', 'hibernated', 2, 100, 200);
+                 INSERT INTO session_turns(session_id, seq, role, text, timestamp_ms, room_reply, direct)
+                     VALUES ('sess-1', 1, 'user', 'legacy user turn', 101, 1, 0),
+                            ('sess-1', 2, 'assistant', 'legacy assistant turn', 102, 0, 0);
+                 INSERT INTO session_activities(session_id, turn_seq, call_id, kind, summary, code_preview, output_preview, is_error, timestamp_ms, language)
+                     VALUES ('sess-1', 1, 'c1', 'repl eval', 'eval ok', '(+ 1 2)', '3', 0, 101, 'janet');
+                 INSERT INTO context_frames(id, session_id, channel_id, seq, kind, summary, body, byte_len, approx_tokens, pinned, refs_json, created_at_ms)
+                     VALUES ('f-0123456789ab', 'sess-1', 'ch-1', 1, 'user', 'legacy user turn', 'legacy user turn', 16, 4, 1, '{\"turnSeq\":1}', 101);
+                 INSERT INTO context_checkpoints(id, session_id, channel_id, brief, projected_seed, frame_refs_json, pins_json, total_approx_tokens, trigger, created_at_ms)
+                     VALUES ('cp-1', 'sess-1', 'ch-1', 'brief', 'seed', '[{\"id\":\"f-0123456789ab\",\"kind\":\"user\",\"mode\":\"full\"}]', '{}', 4, 'manual', 105);",
+            )
+            .unwrap();
+        }
+
+        let cfg = crate::config::PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            inline_threshold_bytes: 1024,
+            ..Default::default()
+        };
+        let (store, notice) = StateStore::open(&cfg).expect("open migrates v30 -> v31");
+        assert!(notice.is_none(), "unexpected notice: {notice:?}");
+
+        // Existing turns, activities, and exact f-... context frames survive migration.
+        let snap = store.load_sessions_snapshot().unwrap();
+        assert_eq!(snap.sessions.len(), 1);
+        assert_eq!(snap.sessions[0].turns.len(), 2);
+        assert_eq!(snap.sessions[0].turns[0].text, "legacy user turn");
+        assert_eq!(snap.sessions[0].activities.len(), 1);
+        assert_eq!(snap.sessions[0].activities[0].output.as_deref(), Some("3"));
+        let frame = store
+            .get_context_frame("f-0123456789ab")
+            .unwrap()
+            .expect("legacy f-... frame preserved");
+        assert!(frame.meta.pinned);
+        assert_eq!(frame.body, "legacy user turn");
+        assert!(store.get_context_checkpoint("cp-1").unwrap().is_some());
+
+        // Inserting a new large turn writes ONE canonical session_events row (both turn + in_context frame).
+        let big_turn = format!(
+            "token cant_lease_demo_secret_1234567890 {}",
+            "x".repeat(2048)
+        );
+        store
+            .commit(StoreOp::InsertTurn {
+                session_id: "sess-1".into(),
+                next_turn_seq: 3,
+                turn: SessionTurn {
+                    seq: 3,
+                    role: "user".into(),
+                    text: big_turn.clone(),
+                    timestamp_ms: 200,
+                    metrics: None,
+                },
+                audience: TurnAudience::Room,
+            })
+            .unwrap();
+
+        let frames = store
+            .list_context_frames("sess-1", None, None, None, 20)
+            .unwrap();
+        assert_eq!(frames.len(), 2, "legacy frame + new unified turn frame");
+        assert_eq!(frames[1].seq, 2);
+        let new_frame = store.get_context_frame(&frames[1].id).unwrap().unwrap();
+        assert!(
+            !new_frame.body.contains("cant_lease_demo_secret_1234567890")
+                && new_frame.body.contains("[redacted]"),
+            "context frame view must redact lease credentials: {}",
+            new_frame.body
+        );
+        // SessionTurn history remains lossless while sharing the single canonical event row.
+        let snap2 = store.load_sessions_snapshot().unwrap();
+        assert_eq!(snap2.sessions[0].turns.len(), 3);
+        assert_eq!(snap2.sessions[0].turns[2].text, big_turn);
+        store.shutdown();
+
+        // Confirm old tables are gone and only 1 row exists for turn 3.
+        let db = Connection::open(&db_path).unwrap();
+        let old_tables: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE name IN ('session_turns', 'session_activities', 'context_frames')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_tables, 0);
+        let turn3_rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM session_events WHERE session_id = 'sess-1' AND turn_seq = 3",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(turn3_rows, 1, "turn 3 must be stored in exactly one row");
     }
 }

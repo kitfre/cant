@@ -816,14 +816,6 @@ impl SessionManager {
         policy: &crate::config::CantConfig,
     ) {
         let seq = turn.seq;
-        self.record_turn_context_frame(
-            &entry.summary.id,
-            entry.summary.channel_id.as_deref(),
-            crate::store::context::FrameKind::User,
-            &turn.text,
-            turn.seq,
-            turn.timestamp_ms,
-        );
         entry.next_turn_seq = seq;
         entry.turns.push(turn);
         SessionEntry::trim_history(&mut entry.turns, entry.summary.interrupted_turn_seq);
@@ -1044,14 +1036,6 @@ impl SessionManager {
             entry.summary.interrupted_turn_seq = None;
         }
         if let Some(turn) = assistant {
-            self.record_turn_context_frame(
-                &entry.summary.id,
-                entry.summary.channel_id.as_deref(),
-                crate::store::context::FrameKind::Assistant,
-                &turn.text,
-                turn.seq,
-                turn.timestamp_ms,
-            );
             entry.next_turn_seq = turn.seq;
             entry.turns.push(turn);
             SessionEntry::trim_history(&mut entry.turns, entry.summary.interrupted_turn_seq);

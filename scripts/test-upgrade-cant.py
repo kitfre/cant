@@ -117,7 +117,7 @@ class UpgradeTest(unittest.TestCase):
         (self.new / "cant").write_text(SMOKE)
         self.pin()
         with closing(sqlite3.connect(self.data / "cant.db")) as db:
-            db.execute("PRAGMA user_version = 31")
+            db.execute("PRAGMA user_version = 32")
             db.commit()
         with self.assertRaisesRegex(ValueError, "schema"):
             up.upgrade(self.args)
