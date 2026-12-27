@@ -4882,3 +4882,53 @@ async fn live_repo_crud_slot_edit_diff_remove_and_sequential_parallel_land() {
         pool.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn jj_repo_with_per_repo_config_id_boots_and_acquires_without_enotdir() {
+    if !jj_available() {
+        return;
+    }
+    let (f, r) = init("no-colocate");
+    // Modern jj (>=0.47) writes .jj/repo/config-id and looks up $XDG_CONFIG_HOME/jj/repos/<id>.
+    // Simulate a repo initialized under a real user HOME so vcs::execute cannot rely on HOME=/dev/null.
+    fs::write(r.join(".jj/repo/config-id"), "0123456789abcdef0123").unwrap();
+
+    let pool = start(&f).await;
+    assert_eq!(pool.snapshot().repos.len(), 1);
+    assert!(pool.snapshot().unavailable_repos.is_empty());
+
+    let g = grant(&pool).await.unwrap();
+    put(&g.path, "jj_cfg.txt", "ok\n");
+    let user_home = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new("jj")
+        .args(["commit", "-m", "jj-config-id"])
+        .current_dir(&g.path)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .envs([
+            ("HOME", user_home.path().to_str().unwrap()),
+            (
+                "XDG_CONFIG_HOME",
+                user_home.path().join("cfg").to_str().unwrap(),
+            ),
+            ("JJ_CONFIG", "/dev/null"),
+            ("JJ_USER", "Demo"),
+            ("JJ_EMAIL", "demo@example.com"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "jj commit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let diff = pool
+        .diff_slot_detailed(g.slot_id.clone(), None)
+        .await
+        .unwrap();
+    assert!(diff.stat.contains("jj_cfg.txt"), "stat={}", diff.stat);
+    let s = release(&pool, &g).await.unwrap();
+    let landed = pool.land(fence(&g, s.version), ready(&s)).await.unwrap();
+    assert_eq!(landed.state, SlotState::Idle);
+    pool.shutdown().await.unwrap();
+}

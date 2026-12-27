@@ -29,7 +29,7 @@ if args == ["--version"]:
     print("cant {tag}")
     raise SystemExit(0)
 if "restart" in args:
-    Path("{log}").write_text("restarted {tag}\\n")
+    Path("{log}").write_text("restarted {tag} " + " ".join(args) + "\\n")
     print("Cant daemon restarted.")
     raise SystemExit(0)
 if "ping" in args:
@@ -80,7 +80,7 @@ class InstallRollbackTest(unittest.TestCase):
         self.assertTrue((self.rollback / "prev/cant-janet-runner-previous").is_file())
         # Supervised daemon leaves pending.json for ExecStartPost --mark-healthy.
         self.assertTrue((self.rollback / "pending.json").is_file())
-        self.assertEqual(self.log.read_text().strip(), "restarted new")
+        self.assertEqual(self.log.read_text().strip(), "restarted new restart")
 
         # ExecStartPost --mark-healthy clears the marker so later unrelated crashes don't roll back.
         self.assertEqual(rb.main(["--rollback-dir", str(self.rollback), "--mark-healthy"]), 0)
@@ -223,6 +223,16 @@ class InstallRollbackTest(unittest.TestCase):
         self.assertFalse((self.rollback / "pending.json").exists())
         for name, expected in old_hashes.items():
             self.assertEqual(inst.sha(self.bin / name), expected)
+
+    def test_drain_secs_passes_drain_flag_to_cant_restart(self):
+        rc = inst.main([
+            "--candidate-bin", str(self.cand),
+            "--bin-dir", str(self.bin),
+            "--rollback-dir", str(self.rollback),
+            "--drain-secs", "15",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.log.read_text().strip(), "restarted new restart --drain 15")
 
 
 if __name__ == "__main__":

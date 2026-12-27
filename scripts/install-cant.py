@@ -226,7 +226,7 @@ def install_and_restart(args) -> dict:
             cmd.extend(["--socket", str(args.socket)])
         cmd.append("restart")
         if args.drain_secs is not None:
-            cmd.extend(["--drain-timeout", str(args.drain_secs)])
+            cmd.extend(["--drain", str(args.drain_secs)])
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=args.restart_timeout)
         require(res.returncode == 0, f"cant restart failed ({res.returncode}): {(res.stderr or res.stdout).strip()}")
         restarted = True

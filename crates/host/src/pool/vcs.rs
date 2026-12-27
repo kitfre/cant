@@ -193,6 +193,7 @@ fn build_command(
     args: &[&str],
     author: Option<&author::Author>,
     held: Option<&overlay::Reservation>,
+    jj_home: Option<&Path>,
 ) -> Result<Command> {
     let path = env::var_os("PATH").ok_or(PoolError::Unsupported)?;
     let bin = |name| executable(&path, name).ok_or(PoolError::Unsupported);
@@ -205,7 +206,6 @@ fn build_command(
         .env("PATH", git.parent().ok_or(PoolError::Unsafe)?)
         .envs([
             ("LC_ALL", "C"),
-            ("HOME", "/dev/null"),
             ("JJ_CONFIG", "/dev/null"),
             ("GIT_CONFIG_NOSYSTEM", "1"),
             ("GIT_CONFIG_GLOBAL", "/dev/null"),
@@ -217,6 +217,14 @@ fn build_command(
             ("GIT_PAGER", "cat"),
             ("GIT_ALLOW_PROTOCOL", ""),
         ]);
+    if let Some(home) = jj_home {
+        // Modern jj (>=0.47) resolves per-repo config under $XDG_CONFIG_HOME/jj/repos/<config-id>
+        // and aborts with ENOTDIR when HOME is /dev/null. Give jj an isolated empty 0700 home.
+        cmd.env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("config"));
+    } else {
+        cmd.env("HOME", "/dev/null");
+    }
     if let Some(author) = author {
         cmd.env("JJ_USER", &author.name)
             .env("JJ_EMAIL", &author.email)
@@ -265,7 +273,21 @@ async fn execute(
     author: Option<&author::Author>,
     held: Option<&overlay::Reservation>,
 ) -> Result<Output> {
-    let mut cmd = build_command(cwd, vcs, args, author, held)?;
+    let _jj_home = if vcs == Vcs::Jj {
+        Some(safe(
+            tempfile::Builder::new().prefix("cant-jj-home-").tempdir(),
+        )?)
+    } else {
+        None
+    };
+    let mut cmd = build_command(
+        cwd,
+        vcs,
+        args,
+        author,
+        held,
+        _jj_home.as_ref().map(|d| d.path()),
+    )?;
     bounded(&mut cmd, Duration::from_secs(60), (8 << 20) - 1).await
 }
 
@@ -281,6 +303,7 @@ pub(super) async fn stream_git_stdout(
         Vcs::Git,
         args,
         Some(author::operator(Vcs::Git).await),
+        None,
         None,
     )?;
     let mut child = safe(
