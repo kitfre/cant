@@ -149,6 +149,9 @@ async function complete() {
     const blocks = reply.content.filter(b => b.type !== "thinking" && !isCommentary(b));
     if (!blocks.length || blocks.some(b => b.type !== "text" || typeof b.text !== "string")) return failed;
     const u = reply.usage;
+    const costTotal = u?.cost?.total;
+    const cost = typeof costTotal === "number" && Number.isFinite(costTotal) && costTotal >= 0
+        ? { total: costTotal } : undefined;
     const usage = u && {
         input_tokens: u.input, output_tokens: u.output, thinking_tokens: u.reasoning,
         cache_read_tokens: u.cacheRead, total_tokens: u.totalTokens,
@@ -157,12 +160,12 @@ async function complete() {
     if (structured) {
         if (!applied) return { status: "schema" };
         try {
-            if (validator.check(parseJson(answer)) !== true) return { status: "mismatch", usage };
+            if (validator.check(parseJson(answer)) !== true) return { status: "mismatch", usage, cost };
         } catch {
-            return { status: "mismatch", usage };
+            return { status: "mismatch", usage, cost };
         }
     }
-    return { status: "ok", text: answer, structured, usage };
+    return { status: "ok", text: answer, structured, usage, cost };
 }
 
 // Provider errors can contain request data. Return fixed codes, never exceptions.

@@ -117,6 +117,8 @@ struct Backend {
     /// Optional real user home directory from which cached OAuth credentials are copied into
     /// each turn's isolated profile (`None` in offline fake-binary tests).
     auth_profile_home: Option<PathBuf>,
+    /// Optional `<cant_data_dir>/llm-usage` directory for appending JSONL usage records.
+    usage_dir: Option<PathBuf>,
     #[cfg(test)]
     timeout_override: Option<Duration>,
     #[cfg(test)]
@@ -167,6 +169,7 @@ impl Backend {
             auth_profile_home: std::env::var_os("HOME")
                 .filter(|h| !h.is_empty())
                 .map(PathBuf::from),
+            usage_dir: None,
             #[cfg(test)]
             timeout_override: None,
             #[cfg(test)]
@@ -879,9 +882,107 @@ fn llm_model_matches(a: &str, b: &str) -> bool {
     !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
-async fn run_turn_with_failover(backend: &Backend, turn: &Turn, content: &str) -> ExecutedTurn {
+/// Howard Hinnant's civil-from-days algorithm: UTC `(year, month)` from Unix seconds.
+fn utc_year_month(unix_secs: u64) -> (i64, u32) {
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = y + i64::from(m <= 2);
+    (year, m)
+}
+
+fn usage_has_activity(usage: Option<Usage>, cost_usd: Option<f64>) -> bool {
+    let has_tokens = usage.is_some_and(|u| {
+        u.input_tokens > 0
+            || u.output_tokens > 0
+            || u.thinking_tokens > 0
+            || u.cache_read_tokens > 0
+            || u.total_tokens > 0
+    });
+    let has_cost = cost_usd.is_some_and(|c| c.is_finite() && c > 0.0);
+    has_tokens || has_cost
+}
+
+/// Best-effort append of one compact JSONL line to `<usage_dir>/YYYY-MM.jsonl` (0600, O_NOFOLLOW)
+/// so local usage scanners can include `llm/ask`, `llm/map`, and `llm/auto-brief` calls.
+fn record_usage(
+    usage_dir: Option<&Path>,
+    op: &str,
+    driver: LlmDriver,
+    model: &str,
+    usage: Option<Usage>,
+    cost_usd: Option<f64>,
+) {
+    let Some(dir) = usage_dir else {
+        return;
+    };
+    if !usage_has_activity(usage, cost_usd) {
+        return;
+    }
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return;
+    };
+    let ts = now.as_secs();
+    let (year, month) = utc_year_month(ts);
+    let u = usage.unwrap_or_default();
+    let mut row = json!({
+        "timestamp": ts,
+        "driver": driver.as_str(),
+        "model": model,
+        "op": op,
+        "usage": {
+            "input_tokens": u.input_tokens,
+            "output_tokens": u.output_tokens,
+            "thinking_tokens": u.thinking_tokens,
+            "cache_read_tokens": u.cache_read_tokens,
+            "total_tokens": u.total_tokens,
+        }
+    });
+    if let Some(total) = cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("cost".into(), json!({ "total": total }));
+        }
+    }
+    let Ok(mut line) = serde_json::to_string(&row) else {
+        return;
+    };
+    line.push('\n');
+
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(format!("{year:04}-{month:02}.jsonl"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    if let Ok(mut file) = opts.open(&path) {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+async fn run_turn_with_failover(
+    backend: &Backend,
+    op: &str,
+    turn: &Turn,
+    content: &str,
+) -> ExecutedTurn {
     let total_timeout = backend.effective_timeout(turn.timeout_secs);
-    let primary = run_turn_with_timeout(backend, turn, content, total_timeout).await;
+    let primary = run_turn_with_timeout(backend, op, turn, content, total_timeout).await;
     let quota_hit = primary
         .reply
         .as_ref()
@@ -950,7 +1051,7 @@ async fn run_turn_with_failover(backend: &Backend, turn: &Turn, content: &str) -
         schema_value: turn.schema_value.clone(),
         timeout_secs: remaining.as_secs().max(1),
     };
-    let backup = run_turn_with_timeout(backend, &fallback_turn, content, remaining).await;
+    let backup = run_turn_with_timeout(backend, op, &fallback_turn, content, remaining).await;
     ExecutedTurn {
         outcome: Outcome {
             duration: primary.duration.saturating_add(backup.duration),
@@ -965,13 +1066,23 @@ async fn run_turn_with_failover(backend: &Backend, turn: &Turn, content: &str) -
 
 async fn run_turn_with_timeout(
     backend: &Backend,
+    op: &str,
     turn: &Turn,
     content: &str,
     timeout: Duration,
 ) -> Outcome {
     let started = Instant::now();
     let mut usage = None;
-    let reply = execute(backend, turn, content, timeout, &mut usage).await;
+    let mut cost_usd = None;
+    let reply = execute(backend, turn, content, timeout, &mut usage, &mut cost_usd).await;
+    record_usage(
+        backend.usage_dir.as_deref(),
+        op,
+        turn.driver,
+        &turn.model,
+        usage,
+        cost_usd,
+    );
     Outcome {
         duration: started.elapsed(),
         usage,
@@ -985,6 +1096,7 @@ async fn execute(
     content: &str,
     timeout: Duration,
     usage: &mut Option<Usage>,
+    cost_usd: &mut Option<f64>,
 ) -> Result<Reply, TurnError> {
     let (sandbox, mut cmd) = match turn.driver {
         LlmDriver::Agy => {
@@ -1092,6 +1204,7 @@ async fn execute(
                 status.map_err(TurnError::Io)?,
                 turn.schema.is_some(),
                 usage,
+                cost_usd,
             )
         }
         Ok(Output::Agy(Some(env))) => env,
@@ -1210,7 +1323,13 @@ async fn ask(backend: &Backend, args: &Value) -> Result<Value, CapabilityError> 
         Some(input) => Some(render_input(TOOL, "'input'", input)?),
     };
     let turn = Turn::parse(TOOL, args, backend)?;
-    let executed = run_turn_with_failover(backend, &turn, &compose(prompt, input.as_deref())).await;
+    let executed = run_turn_with_failover(
+        backend,
+        "llm/ask",
+        &turn,
+        &compose(prompt, input.as_deref()),
+    )
+    .await;
     let mut extras = vec![
         ("structured", Value::Bool(turn.schema.is_some())),
         ("driver", Value::String(executed.driver.as_str().into())),
@@ -1295,7 +1414,7 @@ async fn map(backend: &Backend, args: &Value) -> Result<Value, CapabilityError> 
     let spawn_one = |set: &mut JoinSet<CompactItem>, index: usize, content: String| {
         let (backend, turn) = (backend.clone(), turn.clone());
         set.spawn(async move {
-            let executed = run_turn_with_failover(&backend, &turn, &content).await;
+            let executed = run_turn_with_failover(&backend, "llm/map", &turn, &content).await;
             let mut extras = vec![("index", json!(index))];
             if let Some((from_driver, from_model)) = executed.fallback_from {
                 extras.push(("driver", Value::String(executed.driver.as_str().into())));
@@ -1428,13 +1547,15 @@ pub(crate) fn sanitize_auto_brief_text(raw: &str) -> Option<String> {
 /// quota failover and the normal configured timeout). Never nests when `CANT_SUB_LLM` is set.
 pub(crate) async fn generate_auto_brief(
     llm_cfg: &LlmConfig,
+    usage_dir: Option<PathBuf>,
     prompt: &str,
     input: &str,
 ) -> Result<Option<String>, String> {
     if std::env::var_os(SUB_LLM_ENV).is_some() {
         return Ok(None);
     }
-    let backend = Backend::from_config(llm_cfg);
+    let mut backend = Backend::from_config(llm_cfg);
+    backend.usage_dir = usage_dir;
     if backend.default_driver == LlmDriver::Pi && !pi::valid_model(&backend.default_model) {
         return Err("invalid pi default model for auto-brief".into());
     }
@@ -1446,7 +1567,7 @@ pub(crate) async fn generate_auto_brief(
         timeout_secs: backend.default_timeout_secs,
     };
     let content = compose(prompt, Some(input));
-    let executed = run_turn_with_failover(&backend, &turn, &content).await;
+    let executed = run_turn_with_failover(&backend, "llm/auto-brief", &turn, &content).await;
     match executed.outcome.reply {
         Ok(Reply::Text(text)) | Ok(Reply::Structured { text, .. }) => {
             Ok(sanitize_auto_brief_text(&text))
@@ -1460,7 +1581,12 @@ fn load_backend() -> Result<Backend, CapabilityError> {
     let llm_cfg = cfg
         .validated_llm()
         .map_err(|e| CapabilityError::exec("ConfigError", e))?;
-    Ok(Backend::from_config(llm_cfg))
+    let mut backend = Backend::from_config(llm_cfg);
+    backend.usage_dir = cfg
+        .persistence
+        .resolved_data_dir()
+        .map(|d| d.join("llm-usage"));
+    Ok(backend)
 }
 
 struct LlmAsk(CapabilityMeta);
@@ -1667,6 +1793,7 @@ mod tests {
             max_concurrency: MAX_CONCURRENCY,
             default_timeout_secs: DEFAULT_TIMEOUT_SECS,
             auth_profile_home: None,
+            usage_dir: None,
             timeout_override: None,
             max_stdout_override: None,
             max_reply_bytes_override: None,
@@ -2887,5 +3014,89 @@ else:
         assert_eq!(bad_schema["driver"], "pi");
         assert_eq!(bad_schema["failover"], true);
         assert_eq!(call_count(), 1);
+    }
+
+    #[test]
+    fn llm_usage_jsonl_logs_completed_turns_and_skips_symlinks() {
+        assert_eq!(utc_year_month(0), (1970, 1));
+        assert_eq!(utc_year_month(1_798_410_500), (2026, 12));
+
+        let dir = tempfile::tempdir().unwrap();
+        let usage_dir = dir.path().join("llm-usage");
+        let usage = Usage {
+            input_tokens: 420,
+            output_tokens: 95,
+            thinking_tokens: 12,
+            cache_read_tokens: 128,
+            total_tokens: 655,
+        };
+        record_usage(
+            Some(&usage_dir),
+            "llm/ask",
+            LlmDriver::Pi,
+            "openai-codex/gpt-5.4-mini",
+            Some(usage),
+            Some(0.00125),
+        );
+        // Zero-token / no-cost calls write nothing.
+        record_usage(
+            Some(&usage_dir),
+            "llm/map",
+            LlmDriver::Agy,
+            "gemini-helium-low",
+            Some(Usage::default()),
+            None,
+        );
+        record_usage(
+            Some(&usage_dir),
+            "llm/map",
+            LlmDriver::Agy,
+            "gemini-helium-low",
+            None,
+            None,
+        );
+
+        let entries: Vec<_> = std::fs::read_dir(&usage_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let file = &entries[0];
+        let body = std::fs::read_to_string(file).unwrap();
+        let lines: Vec<_> = body.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let row: Value = serde_json::from_str(lines[0]).unwrap();
+        assert!(row["timestamp"].as_u64().unwrap() > 1_700_000_000);
+        assert_eq!(row["driver"], "pi");
+        assert_eq!(row["model"], "openai-codex/gpt-5.4-mini");
+        assert_eq!(row["op"], "llm/ask");
+        assert_eq!(row["usage"]["input_tokens"], 420);
+        assert_eq!(row["usage"]["output_tokens"], 95);
+        assert_eq!(row["usage"]["thinking_tokens"], 12);
+        assert_eq!(row["usage"]["cache_read_tokens"], 128);
+        assert_eq!(row["usage"]["total_tokens"], 655);
+        assert!((row["cost"]["total"].as_f64().unwrap() - 0.00125).abs() < 1e-9);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Symlinked target is safely skipped via O_NOFOLLOW.
+            let target = dir.path().join("outside.txt");
+            std::fs::write(&target, "untouched").unwrap();
+            std::fs::remove_file(file).unwrap();
+            std::os::unix::fs::symlink(&target, file).unwrap();
+            record_usage(
+                Some(&usage_dir),
+                "llm/ask",
+                LlmDriver::Agy,
+                "gemini-helium-low",
+                Some(usage),
+                None,
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        }
     }
 }

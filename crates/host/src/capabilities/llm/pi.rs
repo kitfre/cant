@@ -164,17 +164,27 @@ pub(super) async fn read(
 
 // The only diagnostics crossing this boundary are fixed codes. No stderr,
 // provider exception, rejected input, SDK debug output or auth details.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cost {
+    total: f64,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum Response {
     Ok {
         text: String,
         usage: Option<Usage>,
+        #[serde(default)]
+        cost: Option<Cost>,
         structured: bool,
     },
     Schema,
     Mismatch {
         usage: Option<Usage>,
+        #[serde(default)]
+        cost: Option<Cost>,
     },
     Model,
     Auth,
@@ -188,6 +198,7 @@ pub(super) fn finish(
     status: ExitStatus,
     structured: bool,
     usage: &mut Option<Usage>,
+    cost_usd: &mut Option<f64>,
 ) -> Result<Reply, TurnError> {
     if !status.success() {
         return Err(TurnError::Protocol(
@@ -200,9 +211,11 @@ pub(super) fn finish(
         Response::Ok {
             text,
             usage: tokens,
+            cost,
             structured: checked,
         } => {
             *usage = tokens;
+            *cost_usd = cost.map(|c| c.total).filter(|v| v.is_finite() && *v >= 0.0);
             if structured != checked {
                 return Err(TurnError::Protocol("unexpected Pi output mode".into()));
             }
@@ -219,8 +232,12 @@ pub(super) fn finish(
         Response::Schema => Err(TurnError::PiSchema(
             "unsupported or invalid response schema",
         )),
-        Response::Mismatch { usage: tokens } => {
+        Response::Mismatch {
+            usage: tokens,
+            cost,
+        } => {
             *usage = tokens;
+            *cost_usd = cost.map(|c| c.total).filter(|v| v.is_finite() && *v >= 0.0);
             Err(TurnError::PiSchema(
                 "response did not match the requested schema",
             ))
@@ -247,7 +264,14 @@ mod tests {
         // Rounding either value here can violate bounds already checked by Pi.
         let text = r#"{"fraction":0.9999999999999999,"integer":9007199254740991.0}"#;
         let bytes = json!({"status":"ok", "structured":true, "text":text}).to_string();
-        let reply = finish(bytes.as_bytes(), ExitStatus::default(), true, &mut None).unwrap();
+        let reply = finish(
+            bytes.as_bytes(),
+            ExitStatus::default(),
+            true,
+            &mut None,
+            &mut None,
+        )
+        .unwrap();
         let Reply::Structured { value, .. } = reply else {
             panic!("expected structured output");
         };

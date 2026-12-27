@@ -245,7 +245,17 @@ impl SessionManager {
             return None;
         };
         const AUTO_BRIEF_PROMPT: &str = "Write a tight 3-5 line plain-text handoff brief (<= 550 chars, no markdown heading) for resuming this session after an automatic context checkpoint. Cover: (1) current goal/task, (2) key progress, decisions, and unresolved errors, (3) immediate next step. Preserve concrete file paths, IDs, and error details; omit filler.";
-        match crate::capabilities::llm::generate_auto_brief(llm_cfg, AUTO_BRIEF_PROMPT, input).await
+        let usage_dir = cfg
+            .persistence
+            .resolved_data_dir()
+            .map(|d| d.join("llm-usage"));
+        match crate::capabilities::llm::generate_auto_brief(
+            llm_cfg,
+            usage_dir,
+            AUTO_BRIEF_PROMPT,
+            input,
+        )
+        .await
         {
             Ok(Some(brief)) => Some(brief),
             Ok(None) | Err(_) => None,
