@@ -40,6 +40,7 @@ pub enum WriterStatus {
 pub(super) enum Credential {
     Lease(LeaseId),
     BoundSession(String),
+    AdminExternal,
 }
 
 pub(super) struct Cleanup {
@@ -61,16 +62,42 @@ impl From<Fence> for Cleanup {
 pub(super) enum Action {
     Acquire(Acquire),
     Reacquire(SlotId, String),
-    Release(SlotId, LeaseId, WriterStatus),
+    Release(SlotId, Option<LeaseId>, WriterStatus),
     Land(Cleanup, Revision, Option<String>),
     Discard(Cleanup),
     Reset(SlotId, SlotVersion),
     Refresh(SlotId, Option<SlotVersion>),
+    UpdateConfig {
+        config: crate::config::RepoPoolConfig,
+        limit: u32,
+        sccache: SccacheMode,
+    },
+    DrainForRemove {
+        prune_disk: bool,
+    },
+    EditSlot {
+        slot_id: SlotId,
+        expected_version: SlotVersion,
+        task: Option<String>,
+        base_ref: Option<String>,
+    },
+    RemoveSlot {
+        slot_id: SlotId,
+        expected_version: SlotVersion,
+    },
+    Diff {
+        slot_id: SlotId,
+        max_bytes: usize,
+    },
 }
 
 pub(super) enum Reply {
     Granted(LeaseGrant, oneshot::Sender<()>),
     Updated(SlotSummary),
+    Diff(SlotDiff),
+    RepoUpdated,
+    RepoRemoved,
+    SlotRemoved,
 }
 pub(super) type Request = (
     Action,
@@ -84,12 +111,23 @@ struct Lane {
     renew: mpsc::Sender<Renewal>,
 }
 
+struct PoolDefaults {
+    slots: u32,
+    sccache: SccacheMode,
+}
+
 #[derive(Clone)]
 pub struct WorkspacePoolManager {
-    lanes: Arc<BTreeMap<RepoId, Lane>>,
+    lanes: Arc<std::sync::RwLock<BTreeMap<RepoId, Lane>>>,
+    tx: watch::Sender<Arc<PoolSnapshot>>,
     latest: watch::Receiver<Arc<PoolSnapshot>>,
     root: Arc<root::RootLock>,
     active_external: ExternalClaims,
+    store: Arc<StateStore>,
+    backend: Arc<dyn PoolBackend>,
+    defaults: Arc<std::sync::RwLock<PoolDefaults>>,
+    repo_configs: Arc<std::sync::RwLock<BTreeMap<PathBuf, crate::config::RepoPoolConfig>>>,
+    config_path: Option<PathBuf>,
 }
 
 impl WorkspacePoolManager {
@@ -98,12 +136,24 @@ impl WorkspacePoolManager {
         settings: PoolSettings,
         backend: Arc<dyn PoolBackend>,
     ) -> Result<Self> {
+        Self::start_with_watch(store, settings, backend, None).await
+    }
+
+    pub(super) async fn start_with_watch(
+        store: Arc<StateStore>,
+        settings: PoolSettings,
+        backend: Arc<dyn PoolBackend>,
+        external_tx: Option<watch::Sender<Arc<PoolSnapshot>>>,
+    ) -> Result<Self> {
         let data = store
             .data_dir()
             .ok_or(PoolError::PersistenceUnavailable)?
             .to_owned();
         let path = settings.root;
         let config = settings.config;
+        let resilient = settings.resilient;
+        let config_path = settings.config_path;
+        let mut unavailable_repos = settings.unavailable_repos;
         let ((guard, identity, fresh), settings) = tokio::task::spawn_blocking(move || {
             check_separate(&path, &data)?;
             for ext in config
@@ -136,16 +186,29 @@ impl WorkspacePoolManager {
         let mut buckets = BTreeSet::new();
         let mut actors = BTreeMap::new();
         let mut sources = Vec::new();
+        let mut repo_configs = BTreeMap::new();
         let mut capacity = 0;
+        let default_slots = settings.slots;
+        let default_sccache = settings.sccache;
         for (source, config) in settings.repos {
-            let (id, vcs) = if config.external_git.is_some() {
-                let result = backend.identify_external(&source).await?;
-                if result.1 != Vcs::Git {
-                    return Err(PoolError::InvalidConfig);
+            let identified = if config.external_git.is_some() {
+                match backend.identify_external(&source).await {
+                    Ok((_, vcs)) if vcs != Vcs::Git => Err(PoolError::InvalidConfig),
+                    other => other,
                 }
-                result
             } else {
-                backend.identify(&source).await?
+                backend.identify(&source).await
+            };
+            let (id, vcs) = match identified {
+                Ok(pair) => pair,
+                Err(_) if resilient => {
+                    unavailable_repos.push(UnavailableRepo {
+                        repo: source,
+                        reason: "failed to identify git or jj repository".into(),
+                    });
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
             let slug: String = source
                 .file_name()
@@ -160,17 +223,14 @@ impl WorkspacePoolManager {
             if actors.contains_key(&id) || !buckets.insert(bucket.clone()) {
                 return Err(PoolError::Unsafe);
             }
-            sources.push((
-                id.0.clone(),
-                source.to_str().ok_or(PoolError::InvalidConfig)?.to_owned(),
-            ));
+            let source_str = source.to_str().ok_or(PoolError::InvalidConfig)?.to_owned();
             let repo = Repository {
                 id: id.clone(),
-                source,
+                source: source.clone(),
                 vcs,
-                limit: config.slots.unwrap_or(settings.slots),
-                config,
-                sccache: settings.sccache,
+                limit: config.slots.unwrap_or(default_slots),
+                sccache: config.sccache.unwrap_or(default_sccache),
+                config: config.clone(),
                 bucket,
                 active_external: active_external.clone(),
             };
@@ -179,19 +239,73 @@ impl WorkspacePoolManager {
             if capacity > crate::config::MAX_POOL_SLOTS {
                 return Err(PoolError::InvalidConfig);
             }
-            let actor =
-                actor::Actor::recover(repo, store.clone(), backend.clone(), root.clone(), slots)
-                    .await?;
-            actors.insert(id, actor);
+            match actor::Actor::recover(repo, store.clone(), backend.clone(), root.clone(), slots)
+                .await
+            {
+                Ok(actor) => {
+                    sources.push((id.0.clone(), source_str));
+                    repo_configs.insert(source, config);
+                    actors.insert(id, actor);
+                }
+                Err(e) if resilient => {
+                    unavailable_repos.push(UnavailableRepo {
+                        repo: source,
+                        reason: format!("repository recovery failed: {e}"),
+                    });
+                }
+                Err(e) => return Err(e),
+            }
         }
         if !records.is_empty() {
-            return Err(PoolError::RecoveryRequired);
+            if !resilient {
+                return Err(PoolError::RecoveryRequired);
+            }
+            for (orphan_id, orphan_slots) in records {
+                let all_idle = orphan_slots
+                    .iter()
+                    .all(|s| s.pending.is_none() && matches!(s.state, SlotState::Idle));
+                if all_idle {
+                    tracing::warn!(
+                        repo_id = %orphan_id.0,
+                        slots = orphan_slots.len(),
+                        "pruning idle orphaned pool_slots for unconfigured repository"
+                    );
+                    let _ = store.pool_delete_repo(orphan_id.0).await;
+                } else {
+                    let stored_path = store
+                        .pool_source_lookup(orphan_id.0.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from(format!("<repo:{}>", orphan_id.0)));
+                    tracing::warn!(
+                        repo = %stored_path.display(),
+                        repo_id = %orphan_id.0,
+                        "unconfigured repository still has non-idle slots in local.db; leaving intact"
+                    );
+                    unavailable_repos.push(UnavailableRepo {
+                        repo: stored_path,
+                        reason: "unconfigured repository still has non-idle slots in local.db"
+                            .into(),
+                    });
+                }
+            }
         }
-        let (tx, latest) = watch::channel(Arc::new(PoolSnapshot {
+        let initial_snapshot = Arc::new(PoolSnapshot {
             epoch: uuid::Uuid::new_v4().to_string(),
-            rev: 0,
+            rev: 1,
             repos: actors.values().map(actor::Actor::summary).collect(),
-        }));
+            unavailable_repos,
+        });
+        let (tx, latest) = match external_tx {
+            Some(tx) => {
+                tx.send_replace(initial_snapshot);
+                let latest = tx.subscribe();
+                (tx, latest)
+            }
+            None => watch::channel(initial_snapshot),
+        };
         store.pool_sources(sources).await?;
         let mut lanes = BTreeMap::new();
         for (id, actor) in actors {
@@ -201,10 +315,19 @@ impl WorkspacePoolManager {
             lanes.insert(id, Lane { actor, work, renew });
         }
         Ok(Self {
-            lanes: Arc::new(lanes),
+            lanes: Arc::new(std::sync::RwLock::new(lanes)),
+            tx,
             latest,
             root,
             active_external,
+            store,
+            backend,
+            defaults: Arc::new(std::sync::RwLock::new(PoolDefaults {
+                slots: default_slots,
+                sccache: default_sccache,
+            })),
+            repo_configs: Arc::new(std::sync::RwLock::new(repo_configs)),
+            config_path,
         })
     }
 
@@ -216,32 +339,51 @@ impl WorkspacePoolManager {
         self.latest.borrow().clone()
     }
 
-    fn lane(&self, id: &SlotId) -> Result<&Lane> {
+    fn lane_sender(&self, id: &SlotId) -> Result<mpsc::Sender<Request>> {
         let snapshot = self.snapshot();
         let repo = snapshot
             .repos
             .iter()
             .find(|r| r.slots.iter().any(|s| &s.id == id))
             .ok_or(PoolError::NotFound)?;
-        self.lanes.get(&repo.id).ok_or(PoolError::NotFound)
+        self.lanes
+            .read()
+            .unwrap()
+            .get(&repo.id)
+            .map(|l| l.work.clone())
+            .ok_or(PoolError::NotFound)
+    }
+
+    fn renew_sender(&self, id: &SlotId) -> Result<mpsc::Sender<Renewal>> {
+        let snapshot = self.snapshot();
+        let repo = snapshot
+            .repos
+            .iter()
+            .find(|r| r.slots.iter().any(|s| &s.id == id))
+            .ok_or(PoolError::NotFound)?;
+        self.lanes
+            .read()
+            .unwrap()
+            .get(&repo.id)
+            .map(|l| l.renew.clone())
+            .ok_or(PoolError::NotFound)
     }
 
     async fn request_detailed(
         &self,
-        lane: &Lane,
+        work: &mpsc::Sender<Request>,
         action: Action,
     ) -> std::result::Result<Reply, PoolFailure> {
         let (tx, rx) = oneshot::channel();
-        lane.work
-            .send((action, tx))
+        work.send((action, tx))
             .await
             .map_err(|_| PoolFailure::new(PoolError::RecoveryRequired))?;
         rx.await
             .map_err(|_| PoolFailure::new(PoolError::RecoveryRequired))?
     }
 
-    async fn request(&self, lane: &Lane, action: Action) -> Result<Reply> {
-        self.request_detailed(lane, action)
+    async fn request(&self, work: &mpsc::Sender<Request>, action: Action) -> Result<Reply> {
+        self.request_detailed(work, action)
             .await
             .map_err(|e| e.code)
     }
@@ -258,8 +400,14 @@ impl WorkspacePoolManager {
             return Err(PoolError::InvalidRequest);
         }
         args.claimant.validate()?;
-        let lane = self.lanes.get(&args.repo).ok_or(PoolError::NotFound)?;
-        self.receive_grant(lane, Action::Acquire(args)).await
+        let work = self
+            .lanes
+            .read()
+            .unwrap()
+            .get(&args.repo)
+            .map(|l| l.work.clone())
+            .ok_or(PoolError::NotFound)?;
+        self.receive_grant(&work, Action::Acquire(args)).await
     }
 
     pub(crate) async fn reacquire(&self, slot: SlotId, session_id: String) -> Result<LeaseGrant> {
@@ -270,13 +418,17 @@ impl WorkspacePoolManager {
         {
             return Err(PoolError::InvalidRequest);
         }
-        let lane = self.lane(&slot)?;
-        self.receive_grant(lane, Action::Reacquire(slot, session_id))
+        let work = self.lane_sender(&slot)?;
+        self.receive_grant(&work, Action::Reacquire(slot, session_id))
             .await
     }
 
-    async fn receive_grant(&self, lane: &Lane, action: Action) -> Result<LeaseGrant> {
-        match self.request(lane, action).await? {
+    async fn receive_grant(
+        &self,
+        work: &mpsc::Sender<Request>,
+        action: Action,
+    ) -> Result<LeaseGrant> {
+        match self.request(work, action).await? {
             Reply::Granted(grant, received) => {
                 // Check that a non-native grant is still claimed before the
                 // receipt transfers ownership to the caller.
@@ -297,9 +449,9 @@ impl WorkspacePoolManager {
     }
 
     pub async fn renew(&self, slot: SlotId, lease: LeaseId, ttl_ms: u64) -> Result<SlotSummary> {
+        let renew = self.renew_sender(&slot)?;
         let (tx, rx) = oneshot::channel();
-        self.lane(&slot)?
-            .renew
+        renew
             .send((slot, lease, ttl_ms, tx))
             .await
             .map_err(|_| PoolError::RecoveryRequired)?;
@@ -313,9 +465,10 @@ impl WorkspacePoolManager {
         let slot = match &action {
             Action::Release(id, ..) | Action::Refresh(id, _) | Action::Reset(id, _) => id,
             Action::Land(fence, ..) | Action::Discard(fence) => &fence.slot,
-            Action::Acquire(_) | Action::Reacquire(..) => unreachable!(),
+            _ => unreachable!(),
         };
-        match self.request_detailed(self.lane(slot)?, action).await? {
+        let work = self.lane_sender(slot)?;
+        match self.request_detailed(&work, action).await? {
             Reply::Updated(slot) => Ok(slot),
             _ => Err(PoolFailure::new(PoolError::RecoveryRequired)),
         }
@@ -331,7 +484,8 @@ impl WorkspacePoolManager {
         lease: LeaseId,
         writers: WriterStatus,
     ) -> Result<SlotSummary> {
-        self.update(Action::Release(slot, lease, writers)).await
+        self.update(Action::Release(slot, Some(lease), writers))
+            .await
     }
 
     pub async fn land(&self, fence: Fence, head: Revision) -> Result<SlotSummary> {
@@ -460,11 +614,367 @@ impl WorkspacePoolManager {
         .await
     }
 
+    pub(crate) async fn cleanup_external_detailed(
+        &self,
+        slot: SlotId,
+        version: SlotVersion,
+        land: Option<(Revision, Option<String>)>,
+    ) -> std::result::Result<SlotSummary, PoolFailure> {
+        if let Some((_, Some(ref target_ref))) = land {
+            if !valid_base_ref(target_ref) || runtime::has_credential(target_ref) {
+                return Err(PoolFailure::new(PoolError::InvalidRequest));
+            }
+        }
+        let f = Cleanup {
+            slot,
+            credential: Credential::AdminExternal,
+            version,
+        };
+        self.update_detailed(match land {
+            Some((head, target_ref)) => Action::Land(f, head, target_ref),
+            None => Action::Discard(f),
+        })
+        .await
+    }
+
+    pub async fn release_admin(&self, slot: SlotId, writers: WriterStatus) -> Result<SlotSummary> {
+        self.update(Action::Release(slot, None, writers)).await
+    }
+
+    pub async fn edit_slot_detailed(
+        &self,
+        slot_id: SlotId,
+        expected_version: SlotVersion,
+        task: Option<String>,
+        base_ref: Option<String>,
+    ) -> std::result::Result<SlotSummary, PoolFailure> {
+        if task.is_none() && base_ref.is_none() {
+            return Err(PoolFailure::new(PoolError::InvalidRequest));
+        }
+        if let Some(ref t) = task {
+            if t.trim().is_empty() || t.len() > 4096 || runtime::has_credential(t) {
+                return Err(PoolFailure::new(PoolError::InvalidRequest));
+            }
+        }
+        if let Some(ref br) = base_ref {
+            if !valid_base_ref(br) || runtime::has_credential(br) {
+                return Err(PoolFailure::new(PoolError::InvalidRequest));
+            }
+        }
+        let lane = self.lane_sender(&slot_id)?;
+        match self
+            .request_detailed(
+                &lane,
+                Action::EditSlot {
+                    slot_id,
+                    expected_version,
+                    task,
+                    base_ref,
+                },
+            )
+            .await?
+        {
+            Reply::Updated(slot) => Ok(slot),
+            _ => Err(PoolFailure::new(PoolError::RecoveryRequired)),
+        }
+    }
+
+    pub async fn remove_slot_detailed(
+        &self,
+        slot_id: SlotId,
+        expected_version: SlotVersion,
+        confirm: bool,
+    ) -> std::result::Result<PoolSnapshot, PoolFailure> {
+        if !confirm {
+            return Err(PoolFailure::new(PoolError::InvalidRequest));
+        }
+        let lane = self.lane_sender(&slot_id)?;
+        match self
+            .request_detailed(
+                &lane,
+                Action::RemoveSlot {
+                    slot_id,
+                    expected_version,
+                },
+            )
+            .await?
+        {
+            Reply::SlotRemoved => Ok((*self.snapshot()).clone()),
+            _ => Err(PoolFailure::new(PoolError::RecoveryRequired)),
+        }
+    }
+
+    pub async fn diff_slot_detailed(
+        &self,
+        slot_id: SlotId,
+        max_bytes: Option<u64>,
+    ) -> std::result::Result<SlotDiff, PoolFailure> {
+        let cap = max_bytes.unwrap_or(128 * 1024).clamp(1024, 512 * 1024) as usize;
+        let lane = self.lane_sender(&slot_id)?;
+        match self
+            .request_detailed(
+                &lane,
+                Action::Diff {
+                    slot_id,
+                    max_bytes: cap,
+                },
+            )
+            .await?
+        {
+            Reply::Diff(diff) => Ok(diff),
+            _ => Err(PoolFailure::new(PoolError::RecoveryRequired)),
+        }
+    }
+
+    pub async fn upsert_repo_detailed(
+        &self,
+        repo_path: PathBuf,
+        slots: Option<u32>,
+        base_ref: Option<String>,
+        sccache: Option<SccacheMode>,
+        overlay: Option<Vec<OverlayEntry>>,
+        run_cmd: Option<Vec<String>>,
+    ) -> std::result::Result<PoolSnapshot, PoolFailure> {
+        let canonical = tokio::task::spawn_blocking(move || std::fs::canonicalize(&repo_path))
+            .await
+            .map_err(|_| PoolFailure::new(PoolError::Unsafe))?
+            .map_err(|_| PoolFailure::new(PoolError::NotFound))?;
+        if !canonical.is_dir() {
+            return Err(PoolFailure::new(PoolError::NotFound));
+        }
+        check_separate(&self.root.path, &canonical)?;
+        let (default_slots, default_sccache) = {
+            let d = self.defaults.read().unwrap();
+            (d.slots, d.sccache)
+        };
+        let existing_cfg = self.repo_configs.read().unwrap().get(&canonical).cloned();
+        let mut merged = existing_cfg.unwrap_or_default();
+        if let Some(s) = slots {
+            merged.slots = Some(s);
+        }
+        if let Some(br) = base_ref {
+            merged.base_ref = if br.is_empty() { None } else { Some(br) };
+        }
+        if let Some(sc) = sccache {
+            merged.sccache = Some(sc);
+        }
+        if let Some(ov) = overlay {
+            merged.overlay = ov;
+        }
+        if let Some(rc) = run_cmd {
+            merged.run_cmd = if rc.is_empty() { None } else { Some(rc) };
+        }
+        crate::config::PoolConfig::validate_repo_config(&canonical, &merged, default_slots)
+            .map_err(|msg| PoolFailure {
+                code: PoolError::InvalidConfig,
+                detail: Some(msg),
+            })?;
+
+        let (id, vcs) = if merged.external_git.is_some() {
+            let res = self.backend.identify_external(&canonical).await?;
+            if res.1 != Vcs::Git {
+                return Err(PoolFailure::new(PoolError::InvalidConfig));
+            }
+            res
+        } else {
+            self.backend.identify(&canonical).await?
+        };
+        let effective_limit = merged.slots.unwrap_or(default_slots);
+        let effective_sccache = merged.sccache.unwrap_or(default_sccache);
+
+        let current_total: usize = self
+            .snapshot()
+            .repos
+            .iter()
+            .filter(|r| r.id != id)
+            .map(|r| r.limit as usize)
+            .sum();
+        if current_total + effective_limit as usize > crate::config::MAX_POOL_SLOTS {
+            return Err(PoolFailure::new(PoolError::InvalidConfig));
+        }
+
+        let existing_lane = self.lanes.read().unwrap().get(&id).map(|l| l.work.clone());
+        if let Some(work) = existing_lane {
+            match self
+                .request_detailed(
+                    &work,
+                    Action::UpdateConfig {
+                        config: merged.clone(),
+                        limit: effective_limit,
+                        sccache: effective_sccache,
+                    },
+                )
+                .await?
+            {
+                Reply::RepoUpdated => {}
+                _ => return Err(PoolFailure::new(PoolError::RecoveryRequired)),
+            }
+        } else {
+            let slug: String = canonical
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| PoolFailure::new(PoolError::InvalidConfig))?
+                .chars()
+                .take(64)
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            let hash = blake3::hash(id.0.as_bytes()).to_hex();
+            let bucket = self.root.path.join(format!("{slug}-{}", &hash[..8]));
+            let repo = Repository {
+                id: id.clone(),
+                source: canonical.clone(),
+                vcs,
+                limit: effective_limit,
+                config: merged.clone(),
+                sccache: effective_sccache,
+                bucket,
+                active_external: self.active_external.clone(),
+            };
+            let actor = actor::Actor::recover(
+                repo,
+                self.store.clone(),
+                self.backend.clone(),
+                self.root.clone(),
+                Vec::new(),
+            )
+            .await?;
+            let summary = actor.summary();
+            let source_str = canonical
+                .to_str()
+                .ok_or_else(|| PoolFailure::new(PoolError::InvalidConfig))?
+                .to_owned();
+            self.store
+                .pool_sources(vec![(id.0.clone(), source_str)])
+                .await?;
+
+            self.tx.send_modify(|latest| {
+                let latest = Arc::make_mut(latest);
+                latest.unavailable_repos.retain(|u| u.repo != canonical);
+                match latest.repos.binary_search_by(|r| r.id.cmp(&id)) {
+                    Ok(i) => latest.repos[i] = summary,
+                    Err(i) => latest.repos.insert(i, summary),
+                }
+                latest.rev += 1;
+            });
+            let (work, requests) = mpsc::channel(64);
+            let (renew, renewals) = mpsc::channel(64);
+            let handle = tokio::spawn(actor.run(requests, renewals, self.tx.clone()));
+            self.lanes.write().unwrap().insert(
+                id,
+                Lane {
+                    actor: handle,
+                    work,
+                    renew,
+                },
+            );
+        }
+
+        self.repo_configs
+            .write()
+            .unwrap()
+            .insert(canonical.clone(), merged.clone());
+        if let Some(ref cfg_path) = self.config_path {
+            let p = cfg_path.clone();
+            let r = canonical.clone();
+            let c = merged;
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::config::CantConfig::persist_pool_repo_change(&p, &r, Some(&c))
+            })
+            .await;
+        }
+        Ok((*self.snapshot()).clone())
+    }
+
+    pub async fn remove_repo_detailed(
+        &self,
+        repo_path: PathBuf,
+        prune_disk: bool,
+    ) -> std::result::Result<PoolSnapshot, PoolFailure> {
+        let canonical = std::fs::canonicalize(&repo_path).unwrap_or_else(|_| repo_path.clone());
+        let snap = self.snapshot();
+        if let Some(found) = snap
+            .repos
+            .iter()
+            .find(|r| r.repo == canonical || r.repo == repo_path)
+        {
+            let repo_id = found.id.clone();
+            let repo_key_path = found.repo.clone();
+            let work = self
+                .lanes
+                .read()
+                .unwrap()
+                .get(&repo_id)
+                .map(|l| l.work.clone())
+                .ok_or_else(|| PoolFailure::new(PoolError::NotFound))?;
+            match self
+                .request_detailed(&work, Action::DrainForRemove { prune_disk })
+                .await?
+            {
+                Reply::RepoRemoved => {}
+                _ => return Err(PoolFailure::new(PoolError::RecoveryRequired)),
+            }
+            let removed_lane = self.lanes.write().unwrap().remove(&repo_id);
+            if let Some(lane) = removed_lane {
+                let _ = lane.actor.await;
+            }
+            self.tx.send_modify(|latest| {
+                let latest = Arc::make_mut(latest);
+                latest.repos.retain(|r| r.id != repo_id);
+                latest
+                    .unavailable_repos
+                    .retain(|u| u.repo != repo_key_path && u.repo != repo_path);
+                latest.rev += 1;
+            });
+            self.repo_configs.write().unwrap().remove(&repo_key_path);
+            if let Some(ref cfg_path) = self.config_path {
+                let p = cfg_path.clone();
+                let r = repo_key_path;
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::config::CantConfig::persist_pool_repo_change(&p, &r, None)
+                })
+                .await;
+            }
+            return Ok((*self.snapshot()).clone());
+        }
+
+        if snap
+            .unavailable_repos
+            .iter()
+            .any(|u| u.repo == canonical || u.repo == repo_path)
+        {
+            self.tx.send_modify(|latest| {
+                let latest = Arc::make_mut(latest);
+                latest
+                    .unavailable_repos
+                    .retain(|u| u.repo != canonical && u.repo != repo_path);
+                latest.rev += 1;
+            });
+            if let Some(ref cfg_path) = self.config_path {
+                let p = cfg_path.clone();
+                let r = repo_path.clone();
+                let c = canonical.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::config::CantConfig::persist_pool_repo_change(&p, &r, None);
+                    if c != r {
+                        let _ = crate::config::CantConfig::persist_pool_repo_change(&p, &c, None);
+                    }
+                })
+                .await;
+            }
+            return Ok((*self.snapshot()).clone());
+        }
+
+        Err(PoolFailure::new(PoolError::NotFound))
+    }
+
     /// Close admission and wait for pending durable operations after all handles
     /// have drained. Never release the root lock from under an active worker.
     pub async fn shutdown(self) -> Result<()> {
         let Self { lanes, root, .. } = self;
-        let lanes = Arc::try_unwrap(lanes).map_err(|_| PoolError::Busy)?;
+        let lanes = Arc::try_unwrap(lanes)
+            .map_err(|_| PoolError::Busy)?
+            .into_inner()
+            .map_err(|_| PoolError::RecoveryRequired)?;
         // Close every sender before joining. Watch closure alone doesn't prove
         // the actor has dropped its root guard (including on panic).
         let actors: Vec<_> = lanes.into_values().map(|lane| lane.actor).collect();

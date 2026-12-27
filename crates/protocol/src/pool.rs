@@ -116,12 +116,37 @@ pub enum Vcs {
     Git,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OverlayMode {
+    #[default]
+    Copy,
+    Symlink,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayEntry {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub mode: OverlayMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnavailableRepo {
+    pub repo: PathBuf,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolSnapshot {
     pub epoch: String,
     pub rev: u64,
     pub repos: Vec<RepoSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_repos: Vec<UnavailableRepo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,7 +268,8 @@ pub enum PoolRequest {
     },
     Release {
         slot_id: SlotId,
-        lease_id: LeaseId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_id: Option<LeaseId>,
     },
     Land {
         slot_id: SlotId,
@@ -269,6 +295,43 @@ pub enum PoolRequest {
     Refresh {
         slot_id: SlotId,
     },
+    UpsertRepo {
+        repo: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slots: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sccache: Option<SccacheMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlay: Option<Vec<OverlayEntry>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_cmd: Option<Vec<String>>,
+    },
+    RemoveRepo {
+        repo: PathBuf,
+        #[serde(default)]
+        prune_disk: bool,
+    },
+    EditSlot {
+        slot_id: SlotId,
+        expected_version: SlotVersion,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
+    },
+    RemoveSlot {
+        slot_id: SlotId,
+        expected_version: SlotVersion,
+        #[serde(alias = "confirmed")]
+        confirm: bool,
+    },
+    Diff {
+        slot_id: SlotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -278,8 +341,27 @@ pub enum PoolRequest {
     reason = "Keep the public Updated { slot: SlotSummary } API without boxing each update"
 )]
 pub enum PoolReply {
-    Snapshot { snapshot: PoolSnapshot },
-    Granted { grant: LeaseGrant },
-    Updated { slot: SlotSummary },
-    Failed { code: PoolError, message: String },
+    Snapshot {
+        snapshot: PoolSnapshot,
+    },
+    Granted {
+        grant: LeaseGrant,
+    },
+    Updated {
+        slot: SlotSummary,
+    },
+    #[serde(rename_all = "camelCase")]
+    Diff {
+        slot_id: SlotId,
+        base_ref: String,
+        base_rev: Option<Revision>,
+        head_rev: Option<Revision>,
+        stat: String,
+        diff: String,
+        truncated: bool,
+    },
+    Failed {
+        code: PoolError,
+        message: String,
+    },
 }

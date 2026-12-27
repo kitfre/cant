@@ -26,8 +26,37 @@ pub(super) enum PoolCommand {
     Set(Settings),
     /// Register a trusted repository (offline)
     Add(Add),
-    /// Unregister a repository without deleting its checkouts (offline)
-    Remove { repo: PathBuf },
+    /// Unregister a repository (live if daemon is running, offline otherwise)
+    Remove {
+        repo: PathBuf,
+        /// Also remove idle slot checkouts from disk (live daemon only)
+        #[arg(long)]
+        prune_disk: bool,
+    },
+    /// Edit a non-idle slot's task label and/or baseRef at its reviewed version
+    EditSlot {
+        slot_id: String,
+        #[arg(long)]
+        version: u64,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        base_ref: Option<String>,
+    },
+    /// Permanently remove an idle slot checkout from disk and local pool state
+    RemoveSlot {
+        slot_id: String,
+        #[arg(long)]
+        version: u64,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    /// Show stat + unified diff for a workspace slot
+    Diff {
+        slot_id: String,
+        #[arg(long)]
+        max_bytes: Option<u64>,
+    },
     /// Reclaim a released dirty or quarantined slot as idle at the current baseRef
     ///
     /// Discards local work but keeps ignored target/ build caches. Old jj commits
@@ -304,6 +333,30 @@ async fn execute(
                 confirm,
             }
         }
+        PoolCommand::EditSlot {
+            slot_id,
+            version,
+            task,
+            base_ref,
+        } => PoolRequest::EditSlot {
+            slot_id: SlotId(slot_id),
+            expected_version: SlotVersion(version),
+            task,
+            base_ref,
+        },
+        PoolCommand::RemoveSlot {
+            slot_id,
+            version,
+            confirm,
+        } => PoolRequest::RemoveSlot {
+            slot_id: SlotId(slot_id),
+            expected_version: SlotVersion(version),
+            confirm,
+        },
+        PoolCommand::Diff { slot_id, max_bytes } => PoolRequest::Diff {
+            slot_id: SlotId(slot_id),
+            max_bytes,
+        },
         _ if cfg.has_parse_error(cant_host::config::ConfigSection::Pool) => {
             let path = cfg.loaded_from.unwrap_or_default();
             return Err(format!(
@@ -337,19 +390,66 @@ async fn execute(
             );
         }
         PoolCommand::Add(args) => {
+            if args.sibling.is_empty() {
+                let live_req = DaemonRequest::WorkspacePool {
+                    request: PoolRequest::UpsertRepo {
+                        repo: canonical(&args.repo)?,
+                        slots: args.slots,
+                        base_ref: args.base_ref.clone(),
+                        sccache: None,
+                        overlay: (!args.overlay.is_empty()).then(|| args.overlay.clone()),
+                        run_cmd: args.run_cmd.clone(),
+                    },
+                };
+                if let Some(DaemonResponse::WorkspacePool { reply }) =
+                    send_daemon_request_if_running(socket, &live_req).await?
+                {
+                    return match reply {
+                        PoolReply::Snapshot { snapshot } => Ok(show_snapshot(&snapshot)),
+                        PoolReply::Failed { code, message } => Err(if message.is_empty() {
+                            code.to_string()
+                        } else {
+                            message
+                        }),
+                        _ => Err("Unexpected pool response.".into()),
+                    };
+                }
+            }
             add(&mut cfg, args)?;
             return save(&cfg, "");
         }
-        PoolCommand::Remove { repo } => {
+        PoolCommand::Remove { repo, prune_disk } => {
+            let target = std::fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
+            let live_req = DaemonRequest::WorkspacePool {
+                request: PoolRequest::RemoveRepo {
+                    repo: target,
+                    prune_disk,
+                },
+            };
+            if let Some(DaemonResponse::WorkspacePool { reply }) =
+                send_daemon_request_if_running(socket, &live_req).await?
+            {
+                return match reply {
+                    PoolReply::Snapshot { snapshot } => Ok(show_snapshot(&snapshot)),
+                    PoolReply::Failed { code, message } => Err(if message.is_empty() {
+                        code.to_string()
+                    } else {
+                        message
+                    }),
+                    _ => Err("Unexpected pool response.".into()),
+                };
+            }
             remove(&mut cfg, repo)?;
-
             return save(
                 &cfg,
                 "Checkouts and slot records retained; recovery may require re-adding the repository. ",
             );
         }
     };
-    let listing = matches!(request, PoolRequest::List { .. });
+    let listing = matches!(
+        request,
+        PoolRequest::List { .. } | PoolRequest::RemoveSlot { .. }
+    );
     let request = DaemonRequest::WorkspacePool { request };
     let response = send_daemon_request_if_running(socket, &request)
         .await?
@@ -367,6 +467,31 @@ async fn execute(
         PoolReply::Snapshot { snapshot } if listing && as_json => pretty(&snapshot),
         PoolReply::Snapshot { snapshot } if listing => Ok(show_snapshot(&snapshot)),
         PoolReply::Updated { slot } if !listing => Ok(slot_table(&[slot])),
+        PoolReply::Diff {
+            stat,
+            diff,
+            truncated,
+            ..
+        } => {
+            let mut out = String::new();
+            if !stat.is_empty() {
+                writeln!(out, "{stat}").unwrap();
+            }
+            if !diff.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&diff);
+            }
+            if truncated {
+                writeln!(out, "\n[diff truncated]").unwrap();
+            }
+            if out.is_empty() {
+                Ok("(no changes)".into())
+            } else {
+                Ok(out)
+            }
+        }
         PoolReply::Failed {
             code: PoolError::NotFound,
             ..
@@ -424,7 +549,7 @@ fn show_config(cfg: &CantConfig, as_json: bool) -> Result<String, String> {
 }
 
 fn show_snapshot(snapshot: &PoolSnapshot) -> String {
-    if snapshot.repos.is_empty() {
+    if snapshot.repos.is_empty() && snapshot.unavailable_repos.is_empty() {
         return "No matching repository in the running pool.".into();
     }
     let mut out = String::new();
@@ -452,6 +577,12 @@ fn show_snapshot(snapshot: &PoolSnapshot) -> String {
         .unwrap();
         writeln!(out, "runCmd:  {}", json!(repo.run_cmd)).unwrap();
         writeln!(out, "{}", slot_table(&repo.slots)).unwrap();
+    }
+    if !snapshot.unavailable_repos.is_empty() {
+        writeln!(out, "unavailable:").unwrap();
+        for entry in &snapshot.unavailable_repos {
+            writeln!(out, "  {}  ({})", entry.repo.display(), entry.reason).unwrap();
+        }
     }
     out
 }

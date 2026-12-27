@@ -2597,3 +2597,125 @@ async fn set_cwd_rejects_bound_pooled_slot_and_standalone_workspace_lease() {
 
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn auto_enroll_and_land_auto_hibernates_idle_bound_session_with_steward_run_cmd_guard() {
+    let (mut f, r) = init("git");
+    // Start with ZERO repos configured in pool.repos to test lazy pool boot + auto-enroll!
+    f.config.pool.repos.clear();
+    let (mgr, mut ctx) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+
+    let room = mgr
+        .comms()
+        .open_channel(
+            "cli-demo",
+            &r,
+            crate::comms::OpenChannelOpts {
+                name: Some("auto-slot-room".into()),
+                workspaces: vec![cant_protocol::daemon::ChannelWorkspace {
+                    path: r.to_string_lossy().into_owned(),
+                    label: None,
+                    added_by: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+
+    let steward = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            role: cant_protocol::daemon::AgentRole::Steward,
+            handle: Some("steward".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+
+    // Room Steward cannot set runCmd via workspaces/upsert-repo (Admin-only security boundary).
+    ctx.session_id = steward.id.clone();
+    ctx.cwd = r.clone();
+    let denied = ctx
+        .catalog
+        .get_by_api_path(&["workspaces".into(), "upsertRepo".into()])
+        .unwrap()
+        .call(
+            &ctx,
+            json!({ "repo": r, "slots": 3, "runCmd": ["echo", "nope"] }),
+        )
+        .await;
+    assert!(denied.is_err(), "Steward must not be allowed to set runCmd");
+
+    // Spawning a pooled peer on an unconfigured mounted repo auto-enrolls the repo live!
+    let peer = sessions
+        .start_pooled(
+            StartSessionOpts {
+                driver: "pi".into(),
+                cwd: r.to_string_lossy().into_owned(),
+                channel: Some(room.clone()),
+                handle: Some("worker".into()),
+                parent_session_id: Some(steward.id.clone()),
+                ..Default::default()
+            },
+            WorkspaceOptions {
+                task: Some("auto-enrolled feature".into()),
+                base_ref: None,
+            },
+            SessionAdmission::Agent,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
+
+    let list = call(&ctx, "workspaces_list", json!({})).await;
+    assert_eq!(list["repos"].as_array().unwrap().len(), 1);
+    let slot = &list["repos"][0]["slots"][0];
+    let slot_id = slot["id"].as_str().unwrap().to_string();
+    let slot_path = PathBuf::from(slot["path"].as_str().unwrap());
+    let slot_ver = slot["version"].as_u64().unwrap();
+    assert_eq!(slot["state"]["kind"], "leased");
+
+    // Commit work in the peer's bound slot while peer is Idle (still holding the lease!).
+    put(&slot_path, "auto.txt", "auto landed\n");
+    cmd(&slot_path, "git add auto.txt");
+    cmd(&slot_path, "git commit -m auto-feature");
+
+    // Steward inspects diff while Leased via workspaces/diff!
+    let diff = call(&ctx, "workspaces_diff", json!({ "slotId": slot_id })).await;
+    assert!(diff["stat"].as_str().unwrap().contains("auto.txt"));
+    assert!(diff["diff"].as_str().unwrap().contains("auto landed"));
+
+    // Steward calls workspaces/land directly on the Leased idle bound slot:
+    // Cant auto-hibernates the idle peer -> settles to ReadyToLand -> lands onto main!
+    let landed = call(
+        &ctx,
+        "workspaces_land",
+        json!({
+            "slotId": slot_id,
+            "sessionId": peer.id,
+            "expectedVersion": slot_ver,
+        }),
+    )
+    .await;
+    assert_eq!(landed["state"]["kind"], "idle");
+    assert_eq!(get(&r, "auto.txt"), "auto landed\n");
+
+    // Peer was gracefully Hibernated (NOT permanently Stopped).
+    let peer_now = sessions
+        .list_sessions()
+        .0
+        .into_iter()
+        .find(|s| s.id == peer.id)
+        .unwrap();
+    assert_eq!(peer_now.status, SessionStatus::Hibernated);
+
+    mgr.shutdown().await;
+}

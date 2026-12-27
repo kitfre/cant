@@ -1652,12 +1652,32 @@ impl SessionManager {
             )
             .map_err(|e| e.to_string()),
         };
-        let manager = self.pool.manager().map_err(|e| e.to_string())?;
-        let snapshot = manager.snapshot();
-        let original = caller()?;
-        let repo = original
-            .repo(&snapshot, Path::new(opts.cwd.trim()))
+        let manager = self
+            .pool
+            .ensure_manager()
+            .await
             .map_err(|e| e.to_string())?;
+        let original = caller()?;
+        let requested_path = PathBuf::from(opts.cwd.trim());
+        let repo = {
+            let snapshot = manager.snapshot();
+            match original.repo(&snapshot, &requested_path) {
+                Ok(found) => found.clone(),
+                Err(cant_protocol::pool::PoolError::NotFound)
+                    if original.mounted(&requested_path) && requested_path.is_dir() =>
+                {
+                    let updated = manager
+                        .upsert_repo_detailed(requested_path.clone(), None, None, None, None, None)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    original
+                        .repo(&updated, &requested_path)
+                        .map_err(|e| e.to_string())?
+                        .clone()
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        };
         // Fence the visibility check and the guest-specific diagnostic together.
         // Admission resolves the policy again after asynchronous acquisition.
         {
@@ -1723,7 +1743,7 @@ impl SessionManager {
                 if !original.same_runtime(&c) {
                     return Err("Stale session admission".into());
                 }
-                c.repo(&snapshot, &repo.repo)
+                c.repo(&manager.snapshot(), &repo.repo)
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             })
@@ -3053,6 +3073,54 @@ impl SessionManager {
     ) -> Result<(), String> {
         let pool_waiters = self.stop_session_inner(session_id)?;
         PoolRuntime::wait_settled(pool_waiters, timeout).await
+    }
+
+    /// Gracefully hibernate a strictly `Idle` session (without stopping or
+    /// resetting it) and wait for its pooled workspace lease to settle into
+    /// `ReadyToLand`. Returns `Err(PoolError::Busy)` if the session is running
+    /// or waiting for permission, so callers can safely land an idle bound slot
+    /// while keeping the session alive to auto-reacquire on conflict.
+    pub(crate) async fn hibernate_idle_for_land_settled(
+        &self,
+        session_id: &str,
+    ) -> Result<(), cant_protocol::pool::PoolError> {
+        use cant_protocol::pool::PoolError;
+        let (stop, pool_waiters, updated_summary) = {
+            let _wake = self.gate();
+            let mut inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get_mut(session_id)
+                .ok_or(PoolError::NotFound)?;
+            match entry.summary.status {
+                SessionStatus::Hibernated => {
+                    let waiters = self.pool.close_session_waiters(session_id);
+                    (None, waiters, None)
+                }
+                SessionStatus::Idle
+                    if matches!(entry.runtime.turn, TurnState::Idle)
+                        && entry.pending_permissions.is_empty() =>
+                {
+                    entry.summary.status = SessionStatus::Hibernated;
+                    entry.runtime.generation = entry.runtime.generation.saturating_add(1);
+                    entry.persist(self.store.as_deref());
+                    let summary = self.visible_summary(entry);
+                    let waiters = self.pool.close_session_waiters(session_id);
+                    let stop = entry.runtime.take_live().map(|live| live.stop);
+                    (stop, waiters, Some(summary))
+                }
+                _ => return Err(PoolError::Busy),
+            }
+        };
+        if let Some(stop) = stop {
+            stop.cancel();
+        }
+        if let Some(summary) = updated_summary {
+            self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+        }
+        PoolRuntime::wait_settled(pool_waiters, STOP_SETTLE_TIMEOUT)
+            .await
+            .map_err(|_| PoolError::Busy)
     }
 
     pub(crate) fn delete_channel(

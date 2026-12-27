@@ -1265,3 +1265,79 @@ async fn restore(
     )?;
     checkout(s, target, held).await
 }
+
+pub(super) async fn diff(repo: &Repository, s: &SlotRecord, max_bytes: usize) -> Result<SlotDiff> {
+    let base_ref = s
+        .anchor
+        .as_ref()
+        .map(|a| a.base_ref.clone())
+        .or_else(|| repo.config.base_ref.clone())
+        .unwrap_or_else(|| "HEAD".to_owned());
+    let base_rev = s
+        .anchor
+        .as_ref()
+        .map(|a| a.base_rev.clone())
+        .or_else(|| s.observed.as_ref().map(|o| o.target.clone()));
+    let head_rev = s.observed.as_ref().map(|o| o.head.clone());
+    if matches!(s.state, SlotState::Idle) || !s.path.is_dir() {
+        return Ok(SlotDiff {
+            slot_id: s.id.clone(),
+            base_ref,
+            base_rev,
+            head_rev,
+            stat: String::new(),
+            diff: String::new(),
+            truncated: false,
+        });
+    }
+    let from = base_rev
+        .as_ref()
+        .map(|r| r.0.clone())
+        .unwrap_or_else(|| base_ref.clone());
+    let stat = run(&s.path, Vcs::Git, &["diff", "--no-color", "--stat", &from])
+        .await?
+        .success()?;
+    let raw_diff = run(&s.path, Vcs::Git, &["diff", "--no-color", &from])
+        .await?
+        .success()?;
+    let (diff, truncated) = truncate_utf8_bytes(raw_diff, max_bytes);
+    Ok(SlotDiff {
+        slot_id: s.id.clone(),
+        base_ref,
+        base_rev,
+        head_rev,
+        stat: stat.trim_end().to_owned(),
+        diff,
+        truncated,
+    })
+}
+
+pub(super) async fn remove_slot(repo: &Repository, s: &SlotRecord) -> Result<()> {
+    if repo.config.external_git.is_some() {
+        return Ok(());
+    }
+    ensure(s.path == repo.bucket.join(format!("slot-{}", s.index)))?;
+    if let Some(p) = s.path.to_str() {
+        let _ = run(
+            &repo.source,
+            Vcs::Git,
+            &["worktree", "remove", "--force", p],
+        )
+        .await;
+    }
+    let _ = run(&repo.source, Vcs::Git, &["worktree", "prune"]).await;
+    let _ = run(
+        &repo.source,
+        Vcs::Git,
+        &["update-ref", "--no-deref", "-d", &pin_name(s)],
+    )
+    .await;
+    if s.path.exists() {
+        let path = s.path.clone();
+        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&path))
+            .await
+            .map_err(|_| PoolError::Unsafe)?
+            .map_err(|_| PoolError::Unsafe)?;
+    }
+    Ok(())
+}

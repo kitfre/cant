@@ -26,12 +26,32 @@ pub(crate) const STOP_SETTLE_TIMEOUT: Duration = Duration::from_secs(75);
 pub(crate) type AfterReacquireHook =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
-#[derive(Default)]
 pub(crate) struct PoolRuntime {
     state: Mutex<State>,
     requests: TaskTracker,
     releases: TaskTracker,
     repl: OnceLock<Weak<ReplManager>>,
+    boot_lock: tokio::sync::Mutex<()>,
+    snapshot_tx: watch::Sender<Arc<PoolSnapshot>>,
+}
+
+impl Default for PoolRuntime {
+    fn default() -> Self {
+        let (snapshot_tx, _) = watch::channel(Arc::new(PoolSnapshot {
+            epoch: uuid::Uuid::new_v4().to_string(),
+            rev: 0,
+            repos: Vec::new(),
+            unavailable_repos: Vec::new(),
+        }));
+        Self {
+            state: Mutex::new(State::default()),
+            requests: TaskTracker::new(),
+            releases: TaskTracker::new(),
+            repl: OnceLock::new(),
+            boot_lock: tokio::sync::Mutex::new(()),
+            snapshot_tx,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -43,6 +63,8 @@ struct State {
     external_roots: Vec<PathBuf>,
     mode: SccacheMode,
     manager: Option<WorkspacePoolManager>,
+    boot_cfg: Option<CantConfig>,
+    boot_backend: Option<Arc<dyn PoolBackend>>,
     bindings: HashMap<String, (SlotId, SlotVersion)>,
     active: HashMap<SlotId, Arc<Lease>>,
     // A timed-out drain can leave writer tokens alive after quarantine.
@@ -263,10 +285,12 @@ impl PoolRuntime {
             let mut state = self.state.lock().unwrap();
             state.bindings = bindings;
             state.previous = previous;
+            state.boot_cfg = Some(cfg.clone());
+            state.boot_backend = Some(backend.clone());
         }
         let start = async {
-            let settings = cfg.pool_settings()?;
-            if settings.config.repos.is_empty() {
+            let settings = cfg.pool_settings_resilient()?;
+            if settings.config.repos.is_empty() && settings.unavailable_repos.is_empty() {
                 return Ok(None);
             }
             {
@@ -284,9 +308,14 @@ impl PoolRuntime {
                     .collect();
                 state.mode = settings.config.sccache;
             }
-            WorkspacePoolManager::start(store.clone(), settings, backend)
-                .await
-                .map(Some)
+            WorkspacePoolManager::start_with_watch(
+                store.clone(),
+                settings,
+                backend,
+                Some(self.snapshot_tx.clone()),
+            )
+            .await
+            .map(Some)
         }
         .await;
         match start {
@@ -301,16 +330,107 @@ impl PoolRuntime {
         Ok(())
     }
 
+    /// Lazily start `WorkspacePoolManager` when `pool.repos` started empty on boot,
+    /// so live `UpsertRepo` / auto-enroll works without restarting the daemon.
+    pub(crate) async fn ensure_manager(&self) -> Result<Admission> {
+        {
+            let state = self.state.lock().unwrap();
+            if state.stopped {
+                return Err(PoolError::Busy);
+            }
+            if let Some(manager) = state.manager.clone() {
+                return Ok(Admission {
+                    manager,
+                    _request: self.requests.token(),
+                });
+            }
+            if let Some(err) = state.error {
+                return Err(err);
+            }
+        }
+        let _guard = self.boot_lock.lock().await;
+        let (cfg, backend, store) = {
+            let state = self.state.lock().unwrap();
+            if state.stopped {
+                return Err(PoolError::Busy);
+            }
+            if let Some(manager) = state.manager.clone() {
+                return Ok(Admission {
+                    manager,
+                    _request: self.requests.token(),
+                });
+            }
+            if let Some(err) = state.error {
+                return Err(err);
+            }
+            let cfg = state
+                .boot_cfg
+                .clone()
+                .ok_or(PoolError::PersistenceUnavailable)?;
+            let backend = state
+                .boot_backend
+                .clone()
+                .ok_or(PoolError::PersistenceUnavailable)?;
+            let repl = self
+                .repl
+                .get()
+                .and_then(Weak::upgrade)
+                .ok_or(PoolError::PersistenceUnavailable)?;
+            (cfg, backend, repl.store().clone())
+        };
+        let settings = cfg.pool_settings_resilient()?;
+        let root_clone = settings.root.clone();
+        let mode = settings.config.sccache;
+        let manager = WorkspacePoolManager::start_with_watch(
+            store,
+            settings,
+            backend,
+            Some(self.snapshot_tx.clone()),
+        )
+        .await?;
+        let mut state = self.state.lock().unwrap();
+        if state.stopped {
+            return Err(PoolError::Busy);
+        }
+        state.root = Some(root_clone);
+        state.mode = mode;
+        state.manager = Some(manager.clone());
+        Ok(Admission {
+            manager,
+            _request: self.requests.token(),
+        })
+    }
+
     pub(crate) fn subscribe(&self) -> Result<Latest> {
         let state = self.state.lock().unwrap();
         if state.stopped {
             return Err(PoolError::Busy);
         }
-        state
-            .manager
-            .as_ref()
-            .map(WorkspacePoolManager::subscribe)
-            .ok_or(state.error.unwrap_or(PoolError::NotFound))
+        if let Some(err) = state.error {
+            return Err(err);
+        }
+        if state.manager.is_some() || state.boot_cfg.is_some() {
+            Ok(self.snapshot_tx.subscribe())
+        } else {
+            Err(PoolError::NotFound)
+        }
+    }
+
+    pub(crate) fn snapshot_or_empty(&self) -> Result<PoolSnapshot> {
+        let state = self.state.lock().unwrap();
+        if state.stopped {
+            return Err(PoolError::Busy);
+        }
+        if let Some(err) = state.error {
+            return Err(err);
+        }
+        if let Some(manager) = state.manager.as_ref() {
+            Ok((*manager.snapshot()).clone())
+        } else if state.boot_cfg.is_some() {
+            Ok((**self.snapshot_tx.borrow()).clone())
+        } else {
+            Err(PoolError::NotFound)
+        }
     }
 
     pub(crate) fn manager(&self) -> Result<Admission> {

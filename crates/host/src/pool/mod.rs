@@ -95,6 +95,7 @@ impl std::error::Error for PoolFailure {}
 
 type ExternalClaims = Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>;
 
+#[derive(Clone)]
 pub struct Repository {
     pub id: RepoId,
     pub source: PathBuf,
@@ -168,14 +169,40 @@ pub struct Observed {
 }
 
 impl Observed {
-    fn same_work(&self, other: &Self) -> bool {
-        self.target == other.target
-            && self.head == other.head
+    fn same_slot_work(&self, other: &Self) -> bool {
+        self.head == other.head
             && self.ahead == other.ahead
             && self.dirty == other.dirty
             && self.fingerprint == other.fingerprint
             && self.cursor == other.cursor
     }
+
+    fn same_work(&self, other: &Self) -> bool {
+        self.target == other.target && self.same_slot_work(other)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotDiff {
+    pub slot_id: SlotId,
+    pub base_ref: String,
+    pub base_rev: Option<Revision>,
+    pub head_rev: Option<Revision>,
+    pub stat: String,
+    pub diff: String,
+    pub truncated: bool,
+}
+
+pub(super) fn truncate_utf8_bytes(mut text: String, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    (text, true)
 }
 
 /// A read-only fence for discarding a registered checkout whose lineage cannot
@@ -528,4 +555,32 @@ pub trait PoolBackend: Send + Sync + 'static {
     }
     async fn land(&self, repo: &Repository, journal: &mut Journal) -> Result<Observed>;
     async fn discard(&self, repo: &Repository, journal: &mut Journal) -> Result<Observed>;
+    async fn diff(
+        &self,
+        repo: &Repository,
+        slot: &SlotRecord,
+        _max_bytes: usize,
+    ) -> Result<SlotDiff> {
+        Ok(SlotDiff {
+            slot_id: slot.id.clone(),
+            base_ref: slot
+                .anchor
+                .as_ref()
+                .map(|a| a.base_ref.clone())
+                .or_else(|| repo.config.base_ref.clone())
+                .unwrap_or_default(),
+            base_rev: slot
+                .anchor
+                .as_ref()
+                .map(|a| a.base_rev.clone())
+                .or_else(|| slot.observed.as_ref().map(|o| o.target.clone())),
+            head_rev: slot.observed.as_ref().map(|o| o.head.clone()),
+            stat: String::new(),
+            diff: String::new(),
+            truncated: false,
+        })
+    }
+    async fn remove_slot(&self, _repo: &Repository, _slot: &SlotRecord) -> Result<()> {
+        Ok(())
+    }
 }

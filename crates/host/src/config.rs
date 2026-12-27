@@ -1,7 +1,7 @@
 //! Optional user configuration (`~/.config/cant/config.json` or `$CANT_CONFIG`).
 
 use cant_protocol::pool::PoolError;
-pub use cant_protocol::pool::SccacheMode;
+pub use cant_protocol::pool::{OverlayEntry, OverlayMode, SccacheMode, UnavailableRepo};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -278,22 +278,6 @@ impl ContextConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum OverlayMode {
-    #[default]
-    Copy,
-    Symlink,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OverlayEntry {
-    pub path: PathBuf,
-    #[serde(default)]
-    pub mode: OverlayMode,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExternalGitPoolConfig {
@@ -367,10 +351,17 @@ impl ExternalGitPoolConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct RepoPoolConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub slots: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sccache: Option<SccacheMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlay: Vec<OverlayEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub siblings: BTreeMap<String, PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub run_cmd: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_git: Option<ExternalGitPoolConfig>,
@@ -547,6 +538,9 @@ impl SessionsConfig {
 pub struct PoolSettings {
     pub(crate) root: PathBuf,
     pub(crate) config: PoolConfig,
+    pub(crate) unavailable_repos: Vec<UnavailableRepo>,
+    pub(crate) resilient: bool,
+    pub(crate) config_path: Option<PathBuf>,
 }
 
 fn canonical_dir(path: &Path) -> bool {
@@ -584,8 +578,77 @@ impl PoolConfig {
             .map_err(|_| PoolError::InvalidConfig)
     }
 
-    /// Operator diagnostics only. Keep local paths out of daemon errors.
-    pub fn validate_detailed(&self) -> Result<(), String> {
+    pub fn validate_repo_config(
+        repo: &Path,
+        cfg: &RepoPoolConfig,
+        default_slots: u32,
+    ) -> Result<(), String> {
+        const LIMIT: std::ops::RangeInclusive<u32> = 1..=64;
+        if !canonical_dir(repo) {
+            return Err(format!(
+                "expected an existing canonical repo directory: {}",
+                repo.display()
+            ));
+        }
+        if !LIMIT.contains(&cfg.slots.unwrap_or(default_slots)) {
+            return Err(format!("{}: slots must be in 1..=64", repo.display()));
+        }
+        if cfg.base_ref.as_deref().is_some_and(|s| !valid_base_ref(s)) {
+            return Err(format!(
+                "{}: baseRef must be a literal branch or bookmark",
+                repo.display()
+            ));
+        }
+        if cfg.run_cmd.as_ref().is_some_and(|args| {
+            args.is_empty() || args[0].trim().is_empty() || args.iter().any(|a| a.contains('\0'))
+        }) {
+            return Err(format!(
+                "{}: expected a nonempty runCmd with no NUL bytes",
+                repo.display()
+            ));
+        }
+
+        if let Some(ext) = &cfg.external_git {
+            if !cfg.siblings.is_empty() || !cfg.overlay.is_empty() {
+                return Err(format!(
+                    "{}: externalGit cannot be combined with siblings or overlay",
+                    repo.display()
+                ));
+            }
+            ext.validate(repo)
+                .map_err(|msg| format!("{}: externalGit: {msg}", repo.display()))?;
+        }
+        for (name, target) in &cfg.siblings {
+            if !valid_base_ref(name) || name.contains('/') || name.starts_with("slot-") {
+                return Err(format!("{}: invalid sibling name {name:?}", repo.display()));
+            }
+            if target == repo || !canonical_dir(target) || target.parent() != repo.parent() {
+                return Err(format!(
+                    "{}: sibling {name:?} must target an adjacent directory",
+                    repo.display()
+                ));
+            }
+        }
+        for (i, item) in cfg.overlay.iter().enumerate() {
+            let path = &item.path;
+            if path.to_str().is_none_or(|p| {
+                p.contains(['\\', '\0'])
+                    || p.split('/')
+                        .any(|s| matches!(s, "" | "." | ".." | ".git" | ".jj" | "target"))
+            }) || cfg.overlay[..i]
+                .iter()
+                .any(|other| path.starts_with(&other.path) || other.path.starts_with(path))
+            {
+                return Err(format!(
+                    "{}: invalid or overlapping overlay {path:?}; use relative paths without .., .git, .jj or target",
+                    repo.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_global(&self) -> Result<(), String> {
         const LIMIT: std::ops::RangeInclusive<u32> = 1..=64;
         if !LIMIT.contains(&self.slots) {
             return Err("default slots must be in 1..=64".into());
@@ -605,72 +668,45 @@ impl PoolConfig {
         {
             return Err("pool configuration exceeds 128 KiB".into());
         }
-        for (repo, cfg) in &self.repos {
-            if !canonical_dir(repo) {
-                return Err(format!(
-                    "expected an existing canonical repo directory: {}",
-                    repo.display()
-                ));
-            }
-            if !LIMIT.contains(&cfg.slots.unwrap_or(self.slots)) {
-                return Err(format!("{}: slots must be in 1..=64", repo.display()));
-            }
-            if cfg.base_ref.as_deref().is_some_and(|s| !valid_base_ref(s)) {
-                return Err(format!(
-                    "{}: baseRef must be a literal branch or bookmark",
-                    repo.display()
-                ));
-            }
-            if cfg.run_cmd.as_ref().is_some_and(|args| {
-                args.is_empty()
-                    || args[0].trim().is_empty()
-                    || args.iter().any(|a| a.contains('\0'))
-            }) {
-                return Err(format!(
-                    "{}: expected a nonempty runCmd with no NUL bytes",
-                    repo.display()
-                ));
-            }
+        Ok(())
+    }
 
-            if let Some(ext) = &cfg.external_git {
-                if !cfg.siblings.is_empty() || !cfg.overlay.is_empty() {
-                    return Err(format!(
-                        "{}: externalGit cannot be combined with siblings or overlay",
-                        repo.display()
-                    ));
+    /// Operator diagnostics only. Keep local paths out of daemon errors.
+    pub fn validate_detailed(&self) -> Result<(), String> {
+        self.validate_global()?;
+        for (repo, cfg) in &self.repos {
+            Self::validate_repo_config(repo, cfg, self.slots)?;
+        }
+        Ok(())
+    }
+
+    /// Partition `self.repos` into valid runnable repos and per-repo unavailable entries.
+    pub fn partition_repos(&self) -> Result<(PoolConfig, Vec<UnavailableRepo>), PoolError> {
+        self.validate_global()
+            .map_err(|_| PoolError::InvalidConfig)?;
+        let mut valid = BTreeMap::new();
+        let mut unavailable = Vec::new();
+        for (repo, cfg) in &self.repos {
+            match Self::validate_repo_config(repo, cfg, self.slots) {
+                Ok(()) => {
+                    valid.insert(repo.clone(), cfg.clone());
                 }
-                ext.validate(repo)
-                    .map_err(|msg| format!("{}: externalGit: {msg}", repo.display()))?;
-            }
-            for (name, target) in &cfg.siblings {
-                if !valid_base_ref(name) || name.contains('/') || name.starts_with("slot-") {
-                    return Err(format!("{}: invalid sibling name {name:?}", repo.display()));
-                }
-                if target == repo || !canonical_dir(target) || target.parent() != repo.parent() {
-                    return Err(format!(
-                        "{}: sibling {name:?} must target an adjacent directory",
-                        repo.display()
-                    ));
-                }
-            }
-            for (i, item) in cfg.overlay.iter().enumerate() {
-                let path = &item.path;
-                if path.to_str().is_none_or(|p| {
-                    p.contains(['\\', '\0'])
-                        || p.split('/')
-                            .any(|s| matches!(s, "" | "." | ".." | ".git" | ".jj" | "target"))
-                }) || cfg.overlay[..i]
-                    .iter()
-                    .any(|other| path.starts_with(&other.path) || other.path.starts_with(path))
-                {
-                    return Err(format!(
-                        "{}: invalid or overlapping overlay {path:?}; use relative paths without .., .git, .jj or target",
-                        repo.display()
-                    ));
+                Err(reason) => {
+                    unavailable.push(UnavailableRepo {
+                        repo: repo.clone(),
+                        reason,
+                    });
                 }
             }
         }
-        Ok(())
+        Ok((
+            PoolConfig {
+                slots: self.slots,
+                sccache: self.sccache,
+                repos: valid,
+            },
+            unavailable,
+        ))
     }
 }
 
@@ -1215,6 +1251,48 @@ impl CantConfig {
         Ok(PoolSettings {
             root: self.validated_pool_root()?,
             config: self.pool.clone(),
+            unavailable_repos: Vec::new(),
+            resilient: false,
+            config_path: self.loaded_from.clone().or_else(Self::config_path),
+        })
+    }
+
+    /// Resilient variant for live daemon boot: validates global pool invariants
+    /// strictly, but isolates invalid/missing per-repo entries into
+    /// `unavailable_repos` instead of bricking healthy repositories.
+    pub fn pool_settings_resilient(&self) -> Result<PoolSettings, PoolError> {
+        if self.has_parse_error(ConfigSection::Pool) {
+            return Err(PoolError::InvalidConfig);
+        }
+        let (mut config, mut unavailable_repos) = self.pool.partition_repos()?;
+        let root = self.resolve_and_validate_pool_root(&PoolConfig {
+            slots: config.slots,
+            sccache: config.sccache,
+            repos: BTreeMap::new(),
+        })?;
+        let mut separate_repos = BTreeMap::new();
+        for (repo, repo_cfg) in std::mem::take(&mut config.repos) {
+            let sep_ok = check_separate(&root, &repo).is_ok()
+                && repo_cfg
+                    .siblings
+                    .values()
+                    .all(|sib| check_separate(&root, sib).is_ok());
+            if sep_ok {
+                separate_repos.insert(repo, repo_cfg);
+            } else {
+                unavailable_repos.push(UnavailableRepo {
+                    repo,
+                    reason: "repository or sibling overlaps the workspace pool root".into(),
+                });
+            }
+        }
+        config.repos = separate_repos;
+        Ok(PoolSettings {
+            root,
+            config,
+            unavailable_repos,
+            resilient: true,
+            config_path: self.loaded_from.clone().or_else(Self::config_path),
         })
     }
 
@@ -1224,6 +1302,10 @@ impl CantConfig {
             return Err(PoolError::InvalidConfig);
         }
         self.pool.validate()?;
+        self.resolve_and_validate_pool_root(&self.pool)
+    }
+
+    fn resolve_and_validate_pool_root(&self, pool: &PoolConfig) -> Result<PathBuf, PoolError> {
         let root = std::env::var_os("CANT_POOL_DIR")
             .map(PathBuf::from)
             .or_else(|| self.pool_dir.clone())
@@ -1238,14 +1320,14 @@ impl CantConfig {
         // A transient override must not mask an unsafe persisted path when editing.
         if let Some(stored) = &self.pool_dir {
             if stored.as_os_str() != root.as_os_str() {
-                self.validate_pool_root(stored)?;
+                self.validate_pool_root_for(stored, pool)?;
             }
         }
-        self.validate_pool_root(&root)?;
+        self.validate_pool_root_for(&root, pool)?;
         Ok(root)
     }
 
-    fn validate_pool_root(&self, root: &Path) -> Result<(), PoolError> {
+    fn validate_pool_root_for(&self, root: &Path, pool: &PoolConfig) -> Result<(), PoolError> {
         if serde_json::to_vec(root)
             .map_err(|_| PoolError::InvalidConfig)?
             .len()
@@ -1275,13 +1357,82 @@ impl CantConfig {
                 check_separate(root, resolved.parent().ok_or(PoolError::Unsafe)?)?;
             }
         }
-        for (repo, cfg) in &self.pool.repos {
+        for (repo, cfg) in &pool.repos {
             check_separate(root, repo)?;
             for sibling in cfg.siblings.values() {
                 check_separate(root, sibling)?;
             }
         }
         Ok(())
+    }
+
+    /// Atomically persist a single `pool.repos[repo]` upsert or removal into `path`,
+    /// preserving all other sections and unknown keys in `config.json`.
+    pub fn persist_pool_repo_change(
+        path: &Path,
+        repo: &Path,
+        entry: Option<&RepoPoolConfig>,
+    ) -> Result<(), String> {
+        let mut root: serde_json::Map<String, serde_json::Value> = if path.exists() {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| format!("reading config {}: {e}", path.display()))?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("parsing config {}: {e}", path.display()))?;
+            parsed
+                .as_object()
+                .cloned()
+                .ok_or_else(|| format!("config {} must be a JSON object", path.display()))?
+        } else {
+            serde_json::Map::new()
+        };
+
+        let key = repo
+            .to_str()
+            .ok_or_else(|| "repository path must be valid UTF-8".to_owned())?
+            .to_owned();
+        let pool_val = root
+            .entry("pool".to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let pool_obj = pool_val
+            .as_object_mut()
+            .ok_or_else(|| "config.pool must be a JSON object".to_owned())?;
+        let repos_val = pool_obj
+            .entry("repos".to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let repos_obj = repos_val
+            .as_object_mut()
+            .ok_or_else(|| "config.pool.repos must be a JSON object".to_owned())?;
+
+        match entry {
+            Some(cfg) => {
+                let serialized = serde_json::to_value(cfg)
+                    .map_err(|e| format!("serializing repo pool config: {e}"))?;
+                repos_obj.insert(key, serialized);
+            }
+            None => {
+                repos_obj.remove(&key);
+            }
+        }
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("creating config dir {}: {e}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+            .map_err(|e| format!("serializing Cant config: {e}"))?;
+        let nonce = uuid::Uuid::new_v4().simple();
+        let tmp = path.with_extension(format!("json.tmp.{nonce}"));
+        std::fs::write(&tmp, format!("{body}\n"))
+            .map_err(|e| format!("writing temp config {}: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("committing config {}: {e}", path.display())
+        })
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {

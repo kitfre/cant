@@ -4509,3 +4509,331 @@ async fn jj_clean_merged_slot_stays_idle_across_restart_and_first_refresh() {
     assert_eq!(get(p, "target/warm"), "kept");
     pool.shutdown().await.unwrap();
 }
+
+fn external() -> Claimant {
+    Claimant::External {
+        client: "test".into(),
+        run_id: uuid::Uuid::new_v4().to_string(),
+        ttl_ms: 60_000,
+    }
+}
+
+#[tokio::test]
+async fn resilient_boot_skips_missing_repo_and_prunes_idle_orphans_while_preserving_unlanded() {
+    let (mut f, r) = init("git");
+    // Create a second repo whose idle slot will become an orphan, and a third whose ready slot stays preserved.
+    let idle_orphan_repo = f.dir.path().join("orphan-idle");
+    fs::create_dir(&idle_orphan_repo).unwrap();
+    cmd(&idle_orphan_repo, "git init -b main");
+    cmd(&idle_orphan_repo, "git config user.name test");
+    cmd(&idle_orphan_repo, "git config user.email test@example.com");
+    put(&idle_orphan_repo, "a.txt", "1\n");
+    cmd(&idle_orphan_repo, "git add a.txt");
+    cmd(&idle_orphan_repo, "git commit -m init");
+    let idle_orphan_canon = idle_orphan_repo.canonicalize().unwrap();
+
+    let dirty_orphan_repo = f.dir.path().join("orphan-dirty");
+    fs::create_dir(&dirty_orphan_repo).unwrap();
+    cmd(&dirty_orphan_repo, "git init -b main");
+    cmd(&dirty_orphan_repo, "git config user.name test");
+    cmd(&dirty_orphan_repo, "git config user.email test@example.com");
+    put(&dirty_orphan_repo, "b.txt", "1\n");
+    cmd(&dirty_orphan_repo, "git add b.txt");
+    cmd(&dirty_orphan_repo, "git commit -m init");
+    let dirty_orphan_canon = dirty_orphan_repo.canonicalize().unwrap();
+
+    f.config
+        .pool
+        .repos
+        .insert(idle_orphan_canon.clone(), RepoPoolConfig::default());
+    f.config
+        .pool
+        .repos
+        .insert(dirty_orphan_canon.clone(), RepoPoolConfig::default());
+    let pool = start(&f).await;
+
+    // Allocate an idle slot in idle_orphan_repo (acquire then release with 0 commits -> Idle).
+    let idle_repo_id = pool
+        .snapshot()
+        .repos
+        .iter()
+        .find(|x| x.repo == idle_orphan_canon)
+        .unwrap()
+        .id
+        .clone();
+    let g_idle = pool
+        .acquire(Acquire {
+            repo: idle_repo_id,
+            claimant: external(),
+            task: "noop".into(),
+            base_ref: None,
+        })
+        .await
+        .unwrap();
+    let s_idle = release(&pool, &g_idle).await.unwrap();
+    assert_eq!(s_idle.state, SlotState::Idle);
+
+    // Allocate a ReadyToLand slot in dirty_orphan_repo (1 unlanded commit).
+    let dirty_repo_id = pool
+        .snapshot()
+        .repos
+        .iter()
+        .find(|x| x.repo == dirty_orphan_canon)
+        .unwrap()
+        .id
+        .clone();
+    let g_dirty = pool
+        .acquire(Acquire {
+            repo: dirty_repo_id,
+            claimant: external(),
+            task: "unlanded".into(),
+            base_ref: None,
+        })
+        .await
+        .unwrap();
+    put(&g_dirty.path, "work.txt", "keep me\n");
+    cmd(&g_dirty.path, "git add work.txt");
+    cmd(&g_dirty.path, "git commit -m work");
+    let s_dirty = release(&pool, &g_dirty).await.unwrap();
+    assert!(matches!(s_dirty.state, SlotState::ReadyToLand { .. }));
+
+    pool.shutdown().await.unwrap();
+
+    // Now remove both orphan repos from config and add a non-existent path.
+    f.config.pool.repos.remove(&idle_orphan_canon);
+    f.config.pool.repos.remove(&dirty_orphan_canon);
+    let missing_path = f.dir.path().join("deleted-repo");
+    f.config
+        .pool
+        .repos
+        .insert(missing_path.clone(), RepoPoolConfig::default());
+
+    let resilient = f.config.pool_settings_resilient().unwrap();
+    let pool = WorkspacePoolManager::start(f.store.clone(), resilient, Arc::new(VcsBackend))
+        .await
+        .unwrap();
+    let snap = pool.snapshot();
+    // Healthy repo still boots and works cleanly!
+    assert_eq!(snap.repos.len(), 1);
+    assert_eq!(snap.repos[0].repo, r);
+    // Missing repo + non-idle orphan repo are reported in unavailable_repos; idle orphan was pruned!
+    assert!(
+        snap.unavailable_repos
+            .iter()
+            .any(|u| u.repo == missing_path),
+        "expected missing_path in unavailable_repos: {:?}",
+        snap.unavailable_repos
+    );
+    assert!(
+        snap.unavailable_repos
+            .iter()
+            .any(|u| u.repo == dirty_orphan_canon),
+        "expected unlanded orphan in unavailable_repos: {:?}",
+        snap.unavailable_repos
+    );
+    assert!(
+        !snap
+            .unavailable_repos
+            .iter()
+            .any(|u| u.repo == idle_orphan_canon),
+        "idle orphan should be cleanly pruned: {:?}",
+        snap.unavailable_repos
+    );
+    // Healthy repo acquires cleanly.
+    let g = grant(&pool).await.unwrap();
+    let _ = release(&pool, &g).await.unwrap();
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_repo_crud_slot_edit_diff_remove_and_sequential_parallel_land() {
+    for kind in ["git", "no-colocate"] {
+        if kind == "no-colocate" && !jj_available() {
+            continue;
+        }
+        let (mut f, r) = init(kind);
+        let cfg_dir = f.dir.path().join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.json");
+        f.config.loaded_from = Some(cfg_path.clone());
+        f.config.pool.repos.clear();
+        f.config.save_to(&cfg_path).unwrap();
+
+        let settings = f.config.pool_settings_resilient().unwrap();
+        let pool = WorkspacePoolManager::start(f.store.clone(), settings, Arc::new(VcsBackend))
+            .await
+            .unwrap();
+        assert!(pool.snapshot().repos.is_empty());
+
+        // 1. Live UpsertRepo enrolls repo without restart and persists to config.json.
+        let snap = pool
+            .upsert_repo_detailed(r.clone(), Some(3), None, Some(SccacheMode::Off), None, None)
+            .await
+            .unwrap();
+        assert_eq!(snap.repos.len(), 1);
+        assert_eq!(snap.repos[0].limit, 3);
+        assert_eq!(snap.repos[0].sccache, Some(SccacheMode::Off));
+        let repo_id = snap.repos[0].id.clone();
+
+        // Live edit of repo settings (slots 3 -> 4).
+        let snap = pool
+            .upsert_repo_detailed(r.clone(), Some(4), None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(snap.repos[0].limit, 4);
+        let reloaded = CantConfig::load_from(&cfg_path);
+        assert_eq!(reloaded.pool.repos[&r].slots, Some(4));
+
+        // 2. Acquire two parallel slots and commit non-overlapping changes in each.
+        let g1 = pool
+            .acquire(Acquire {
+                repo: repo_id.clone(),
+                claimant: external(),
+                task: "slot one".into(),
+                base_ref: None,
+            })
+            .await
+            .unwrap();
+        let g2 = pool
+            .acquire(Acquire {
+                repo: repo_id.clone(),
+                claimant: external(),
+                task: "slot two".into(),
+                base_ref: None,
+            })
+            .await
+            .unwrap();
+
+        put(&g1.path, "one.txt", "hello one\n");
+        put(&g2.path, "two.txt", "hello two\n");
+        if kind == "git" {
+            cmd(&g1.path, "git add one.txt");
+            cmd(&g1.path, "git commit -m one");
+            cmd(&g2.path, "git add two.txt");
+            cmd(&g2.path, "git commit -m two");
+        } else {
+            cmd(&g1.path, "jj commit -m one");
+            cmd(&g2.path, "jj commit -m two");
+        }
+
+        // 3. Diff peek works while Leased without mutating version, and respects maxBytes.
+        let v1_before = pool.snapshot().repos[0]
+            .slots
+            .iter()
+            .find(|s| s.id == g1.slot_id)
+            .unwrap()
+            .version;
+        let diff_full = pool
+            .diff_slot_detailed(g1.slot_id.clone(), None)
+            .await
+            .unwrap();
+        assert!(
+            diff_full.stat.contains("one.txt"),
+            "stat={}",
+            diff_full.stat
+        );
+        assert!(
+            diff_full.diff.contains("hello one"),
+            "diff={}",
+            diff_full.diff
+        );
+        assert!(!diff_full.truncated);
+
+        // 4. EditSlot updates task label at reviewed version and rejects stale version.
+        let edited = pool
+            .edit_slot_detailed(
+                g1.slot_id.clone(),
+                v1_before,
+                Some("renamed task".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.version, SlotVersion(v1_before.0 + 1));
+        assert!(matches!(&edited.state, SlotState::Leased { task, .. } if task == "renamed task"));
+        assert_eq!(
+            pool.edit_slot_detailed(g1.slot_id.clone(), v1_before, Some("stale".into()), None)
+                .await
+                .unwrap_err()
+                .code,
+            PoolError::Changed
+        );
+
+        // 5. Operator admin release without leaseId transitions both to ReadyToLand.
+        let s1 = pool
+            .release_admin(g1.slot_id.clone(), WriterStatus::Quiescent)
+            .await
+            .unwrap();
+        let s2 = pool
+            .release_admin(g2.slot_id.clone(), WriterStatus::Quiescent)
+            .await
+            .unwrap();
+        let h1 = ready(&s1);
+        let h2 = ready(&s2);
+
+        // 6. Land slot-1, then IMMEDIATELY land slot-2 at its pre-slot-1 version (seamless restack!).
+        let landed1 = pool
+            .cleanup_external_detailed(g1.slot_id.clone(), s1.version, Some((h1, None)))
+            .await
+            .unwrap();
+        assert_eq!(landed1.state, SlotState::Idle);
+
+        let landed2 = pool
+            .cleanup_external_detailed(g2.slot_id.clone(), s2.version, Some((h2, None)))
+            .await
+            .unwrap();
+        assert_eq!(landed2.state, SlotState::Idle);
+        if kind == "git" {
+            assert_eq!(get(&r, "one.txt"), "hello one\n");
+            assert_eq!(get(&r, "two.txt"), "hello two\n");
+        } else {
+            assert_eq!(cmd(&r, "jj file show -r trunk one.txt"), "hello one");
+            assert_eq!(cmd(&r, "jj file show -r trunk two.txt"), "hello two");
+        }
+
+        // 7. RemoveSlot deletes idle slot checkout from disk + local.db.
+        let p2 = g2.path.clone();
+        assert!(p2.exists());
+        let after_rm_slot = pool
+            .remove_slot_detailed(g2.slot_id.clone(), landed2.version, true)
+            .await
+            .unwrap();
+        assert!(
+            !p2.exists(),
+            "removed slot directory must be deleted from disk"
+        );
+        assert_eq!(after_rm_slot.repos[0].slots.len(), 1);
+
+        // 8. RemoveRepo refuses when a slot is Leased, then succeeds with prune_disk when all idle.
+        let g_busy = pool
+            .acquire(Acquire {
+                repo: repo_id.clone(),
+                claimant: external(),
+                task: "busy check".into(),
+                base_ref: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            pool.remove_repo_detailed(r.clone(), true)
+                .await
+                .unwrap_err()
+                .code,
+            PoolError::Busy
+        );
+        let _ = pool
+            .release_admin(g_busy.slot_id.clone(), WriterStatus::Quiescent)
+            .await
+            .unwrap();
+        let p1 = g1.path.clone();
+        let after_rm_repo = pool.remove_repo_detailed(r.clone(), true).await.unwrap();
+        assert!(after_rm_repo.repos.is_empty());
+        assert!(
+            !p1.exists(),
+            "prune_disk must delete remaining idle slot checkouts"
+        );
+        assert!(!CantConfig::load_from(&cfg_path).pool.repos.contains_key(&r));
+
+        pool.shutdown().await.unwrap();
+    }
+}

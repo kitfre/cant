@@ -1412,3 +1412,96 @@ pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observe
     snapshotting(repo, s, &held, &["new", &id(t)]).await?;
     repo.observe(s, &anchor(s)?.base_ref, Some(&held)).await
 }
+
+pub(super) async fn diff(repo: &Repository, s: &SlotRecord, max_bytes: usize) -> Result<SlotDiff> {
+    let base_ref = s
+        .anchor
+        .as_ref()
+        .map(|a| a.base_ref.clone())
+        .or_else(|| repo.config.base_ref.clone())
+        .unwrap_or_else(|| "trunk".to_owned());
+    let base_rev = s
+        .anchor
+        .as_ref()
+        .map(|a| a.base_rev.clone())
+        .or_else(|| s.observed.as_ref().map(|o| o.target.clone()));
+    let head_rev = s.observed.as_ref().map(|o| o.head.clone());
+    if matches!(s.state, SlotState::Idle) || !s.path.is_dir() {
+        return Ok(SlotDiff {
+            slot_id: s.id.clone(),
+            base_ref,
+            base_rev,
+            head_rev,
+            stat: String::new(),
+            diff: String::new(),
+            truncated: false,
+        });
+    }
+    let from = base_rev
+        .as_ref()
+        .map(id)
+        .unwrap_or_else(|| format!("exact:{base_ref}"));
+    let stat = run(
+        &s.path,
+        Vcs::Jj,
+        &[
+            "--ignore-working-copy",
+            "--no-pager",
+            "--color=never",
+            "diff",
+            "--from",
+            &from,
+            "--to",
+            "@",
+            "--stat",
+        ],
+    )
+    .await?
+    .success()?;
+    let raw_diff = run(
+        &s.path,
+        Vcs::Jj,
+        &[
+            "--ignore-working-copy",
+            "--no-pager",
+            "--color=never",
+            "diff",
+            "--from",
+            &from,
+            "--to",
+            "@",
+            "--git",
+        ],
+    )
+    .await?
+    .success()?;
+    let (diff, truncated) = truncate_utf8_bytes(raw_diff, max_bytes);
+    Ok(SlotDiff {
+        slot_id: s.id.clone(),
+        base_ref,
+        base_rev,
+        head_rev,
+        stat: stat.trim_end().to_owned(),
+        diff,
+        truncated,
+    })
+}
+
+pub(super) async fn remove_slot(repo: &Repository, s: &SlotRecord) -> Result<()> {
+    ensure(s.path == repo.bucket.join(format!("slot-{}", s.index)))?;
+    let ws = workspace(repo, s);
+    let _ = run(
+        &repo.source,
+        Vcs::Jj,
+        &["--ignore-working-copy", "workspace", "forget", &ws],
+    )
+    .await;
+    if s.path.exists() {
+        let path = s.path.clone();
+        tokio::task::spawn_blocking(move || fs::remove_dir_all(&path))
+            .await
+            .map_err(|_| PoolError::Unsafe)?
+            .map_err(|_| PoolError::Unsafe)?;
+    }
+    Ok(())
+}

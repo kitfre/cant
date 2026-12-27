@@ -674,4 +674,21 @@ impl PoolBackend for VcsBackend {
             Vcs::Jj => jj::discard(repo, slot).await,
         }
     }
+    async fn diff(
+        &self,
+        repo: &Repository,
+        slot: &SlotRecord,
+        max_bytes: usize,
+    ) -> Result<SlotDiff> {
+        match repo.vcs {
+            Vcs::Git => git::diff(repo, slot, max_bytes).await,
+            Vcs::Jj => jj::diff(repo, slot, max_bytes).await,
+        }
+    }
+    async fn remove_slot(&self, repo: &Repository, slot: &SlotRecord) -> Result<()> {
+        match repo.vcs {
+            Vcs::Git => git::remove_slot(repo, slot).await,
+            Vcs::Jj => jj::remove_slot(repo, slot).await,
+        }
+    }
 }

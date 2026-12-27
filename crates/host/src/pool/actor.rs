@@ -34,7 +34,7 @@ pub(super) struct Actor {
 }
 
 fn ttl(ms: u64) -> Result<Duration> {
-    if !(1..=3_600_000).contains(&ms) {
+    if !(1..=86_400_000).contains(&ms) {
         return Err(PoolError::InvalidRequest);
     }
     Ok(Duration::from_millis(ms))
@@ -807,7 +807,14 @@ impl Actor {
             }
             Action::Release(id, lease, _) => {
                 let slot = &self.slots[self.locate(id)?];
-                slot.check(lease)?;
+                match lease {
+                    Some(lease) => slot.check(lease)?,
+                    None => {
+                        if !matches!(slot.state.owner(), Some(LeaseOwner::External { .. })) {
+                            return Err(PoolError::StaleLease);
+                        }
+                    }
+                }
                 if !matches!(slot.state, SlotState::Leased { .. }) {
                     return Err(PoolError::StaleLease);
                 }
@@ -821,6 +828,13 @@ impl Actor {
                         if slot.pending.is_some()
                             || !slot.anchor.as_ref().is_some_and(|a| a.bound_session)
                             || !matches!(slot.owner_task().0, LeaseOwner::Session {session_id,..} if session_id == *expected)
+                        {
+                            return Err(PoolError::StaleLease);
+                        }
+                    }
+                    command::Credential::AdminExternal => {
+                        if slot.pending.is_some()
+                            || !matches!(slot.owner_task().0, LeaseOwner::External { .. })
                         {
                             return Err(PoolError::StaleLease);
                         }
@@ -889,6 +903,11 @@ impl Actor {
                 }
                 (id, Operation::Refresh)
             }
+            Action::UpdateConfig { .. }
+            | Action::DrainForRemove { .. }
+            | Action::EditSlot { .. }
+            | Action::RemoveSlot { .. }
+            | Action::Diff { .. } => unreachable!("handled before reserve"),
         };
         Ok((self.slots[self.locate(id)?].clone(), op))
     }
@@ -998,109 +1017,278 @@ impl Actor {
             let backend = self.backend.clone();
             let repo = self.repo.clone();
             let root = self.root.clone();
-            let needs_base = match (&action, &repo.config.external_git) {
-                (Action::Acquire(_), _) | (Action::Reset(..), None) => true,
-                (Action::Reset(id, _), Some(ext)) => {
-                    ext.discard_cmd.is_none()
-                        && self.slots.iter().any(|s| {
-                            &s.id == id
-                                && !s.returning()
-                                && s.verify(&root, &repo, backend.as_ref()).is_ok()
-                        })
-                }
-                _ => false,
-            };
-            // A returned placeholder has no checkout to inspect or journal.
-            if let Action::Refresh(id, expected) = &action {
-                if let Some(slot) = self
-                    .slots
-                    .iter()
-                    .find(|s| &s.id == id && s.state == SlotState::Idle && s.anchor.is_none())
-                {
-                    let result = if expected.is_some_and(|version| version != slot.version) {
-                        Err(PoolFailure::new(PoolError::Changed))
-                    } else {
-                        Ok(Reply::Updated(slot.summary()))
-                    };
-                    let _ = reply.send(result);
+            match action {
+                Action::UpdateConfig {
+                    config,
+                    limit,
+                    sccache,
+                } => {
+                    let mut updated = (*self.repo).clone();
+                    updated.config = config;
+                    updated.limit = limit;
+                    updated.sccache = sccache;
+                    self.repo = Arc::new(updated);
+                    self.publish(&tx);
+                    let _ = reply.send(Ok(Reply::RepoUpdated));
                     continue;
                 }
-            }
-            if matches!(action, Action::Acquire(_))
-                && !self.slots.iter().any(|s| {
-                    s.index <= self.repo.limit
-                        && matches!(s.state, SlotState::Idle)
-                        && s.pending.is_none()
-                })
-            {
-                self.reclaim_clean_merged_slots(&mut renewals, &tx).await?;
-            }
-            let base = if needs_base {
-                if reply.is_closed() {
-                    continue;
-                }
-                let store = self.store.clone();
-                let preflight = async {
-                    root.verify()?;
-                    let requested = if let Action::Acquire(args) = &action {
-                        if let Claimant::Session {
-                            session_id,
-                            bind_cwd: true,
-                            ..
-                        } = &args.claimant
-                        {
-                            if store.pool_binding(session_id.clone()).await?.is_some() {
-                                return Err(PoolError::StaleLease);
-                            }
-                        }
-                        args.base_ref.as_deref()
-                    } else {
-                        None
-                    }
-                    .or(repo.config.base_ref.as_deref());
-                    let base = backend.preflight(&repo, requested).await?;
-                    if !crate::config::valid_base_ref(&base.name)
-                        || requested.is_some_and(|name| name != base.name)
-                        || base.rev.0.is_empty()
-                        || base.rev.0.len() > 256
-                    {
-                        return Err(PoolError::Unsafe);
-                    }
-                    Ok(base)
-                };
-                match self.during(preflight, &mut renewals, &tx).await {
-                    Ok(Ok(_)) if reply.is_closed() => continue,
-                    Ok(Ok(base)) => Some(base),
-                    Ok(Err(err)) => {
-                        let _ = reply.send(Err(PoolFailure::from(err)));
+                Action::DrainForRemove { prune_disk } => {
+                    if self.slots.iter().any(|s| {
+                        s.busy || s.pending.is_some() || !matches!(s.state, SlotState::Idle)
+                    }) {
+                        let _ = reply.send(Err(PoolFailure::new(PoolError::Busy)));
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    if prune_disk {
+                        let mut err = None;
+                        for slot in &self.slots {
+                            if let Err(e) = backend.remove_slot(&repo, slot).await {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                        if let Some(e) = err {
+                            let _ = reply.send(Err(PoolFailure::from(e)));
+                            continue;
+                        }
+                    }
+                    if let Err(e) = self.store.pool_delete_repo(repo.id.0.clone()).await {
+                        let _ = reply.send(Err(PoolFailure::from(e)));
+                        continue;
+                    }
+                    self.slots.clear();
+                    let _ = reply.send(Ok(Reply::RepoRemoved));
+                    break;
                 }
-            } else {
-                None
-            };
-            let i = match self.reserve(&action, base.as_ref(), &tx).await {
-                Ok(i) => i,
-                Err(err) => {
-                    let _ = reply.send(Err(PoolFailure::from(err)));
+                Action::Diff { slot_id, max_bytes } => {
+                    let slot_clone = match self.locate(&slot_id) {
+                        Ok(i) => self.slots[i].clone(),
+                        Err(e) => {
+                            let _ = reply.send(Err(PoolFailure::from(e)));
+                            continue;
+                        }
+                    };
+                    let work = async { backend.diff(&repo, &slot_clone, max_bytes).await };
+                    match self.during(work, &mut renewals, &tx).await {
+                        Ok(Ok(diff)) => {
+                            let _ = reply.send(Ok(Reply::Diff(diff)));
+                        }
+                        Ok(Err(e)) => {
+                            let _ = reply.send(Err(PoolFailure::from(e)));
+                        }
+                        Err(e) => return Err(e),
+                    }
                     continue;
                 }
-            };
-            let mut journal = Journal {
-                store: self.store.clone(),
-                slot: self.slots[i].clone(),
-                failure_detail: None,
-            };
-            let worker = journal.perform(&repo, backend.as_ref(), &root, action, base);
-            let outcome = self.during(worker, &mut renewals, &tx).await?;
-            let failure_detail = journal.take_failure_detail();
-            let outcome = outcome.map_err(|code| PoolFailure {
-                code,
-                detail: failure_detail,
-            });
-            self.finish(i, journal.slot, outcome, reply, &mut renewals, &tx)
-                .await?;
+                Action::EditSlot {
+                    slot_id,
+                    expected_version,
+                    task,
+                    base_ref,
+                } => {
+                    let result: Result<SlotSummary> = async {
+                        let idx = self.locate(&slot_id)?;
+                        {
+                            let slot = &self.slots[idx];
+                            if slot.busy {
+                                return Err(PoolError::Busy);
+                            }
+                            if slot.version != expected_version {
+                                return Err(PoolError::Changed);
+                            }
+                            if slot.quarantined() || slot.pending.is_some() {
+                                return Err(PoolError::RecoveryRequired);
+                            }
+                            match &slot.state {
+                                SlotState::Idle => return Err(PoolError::Changed),
+                                SlotState::Dirty { .. } if base_ref.is_some() => {
+                                    return Err(PoolError::Changed);
+                                }
+                                _ => {}
+                            }
+                        }
+                        let new_base = if let Some(ref br) = base_ref {
+                            let rev = backend
+                                .resolve_ref(&repo, br)
+                                .await?
+                                .ok_or(PoolError::NotFound)?;
+                            Some((br.clone(), rev))
+                        } else {
+                            None
+                        };
+                        let mut slot = self.slots[idx].clone();
+                        if let Some(new_task) = task {
+                            match &mut slot.state {
+                                SlotState::Leased { task, .. }
+                                | SlotState::ReadyToLand { task, .. }
+                                | SlotState::Dirty { task, .. } => *task = new_task,
+                                SlotState::Idle => return Err(PoolError::Changed),
+                            }
+                        }
+                        if let Some((new_ref, _new_rev)) = new_base {
+                            if let Some(anchor) = slot.anchor.as_mut() {
+                                anchor.base_ref = new_ref.clone();
+                            }
+                            match &mut slot.state {
+                                SlotState::Leased { base_ref, .. }
+                                | SlotState::ReadyToLand { base_ref, .. } => {
+                                    *base_ref = new_ref;
+                                }
+                                _ => return Err(PoolError::Changed),
+                            }
+                            if slot.anchor.is_some() {
+                                let obs = backend.inspect(&repo, &slot).await?;
+                                slot.observe(obs);
+                            }
+                        }
+                        slot.commit(&repo, &self.store, None).await?;
+                        let summary = slot.summary();
+                        self.slots[idx] = slot;
+                        self.publish(&tx);
+                        Ok(summary)
+                    }
+                    .await;
+                    let _ = reply.send(result.map(Reply::Updated).map_err(PoolFailure::from));
+                    continue;
+                }
+                Action::RemoveSlot {
+                    slot_id,
+                    expected_version,
+                } => {
+                    let result: Result<()> = async {
+                        let idx = self.locate(&slot_id)?;
+                        let slot = self.slots[idx].clone();
+                        if slot.busy {
+                            return Err(PoolError::Busy);
+                        }
+                        if slot.version != expected_version
+                            || !matches!(slot.state, SlotState::Idle)
+                        {
+                            return Err(PoolError::Changed);
+                        }
+                        if slot.quarantined() || slot.pending.is_some() {
+                            return Err(PoolError::RecoveryRequired);
+                        }
+                        root.verify()?;
+                        backend.remove_slot(&repo, &slot).await?;
+                        self.store.pool_delete_slot(slot_id).await?;
+                        self.slots.remove(idx);
+                        self.publish(&tx);
+                        Ok(())
+                    }
+                    .await;
+                    let _ = reply.send(
+                        result
+                            .map(|()| Reply::SlotRemoved)
+                            .map_err(PoolFailure::from),
+                    );
+                    continue;
+                }
+                action => {
+                    let needs_base = match (&action, &repo.config.external_git) {
+                        (Action::Acquire(_), _) | (Action::Reset(..), None) => true,
+                        (Action::Reset(id, _), Some(ext)) => {
+                            ext.discard_cmd.is_none()
+                                && self.slots.iter().any(|s| {
+                                    &s.id == id
+                                        && !s.returning()
+                                        && s.verify(&root, &repo, backend.as_ref()).is_ok()
+                                })
+                        }
+                        _ => false,
+                    };
+                    // A returned placeholder has no checkout to inspect or journal.
+                    if let Action::Refresh(id, expected) = &action {
+                        if let Some(slot) = self.slots.iter().find(|s| {
+                            &s.id == id && s.state == SlotState::Idle && s.anchor.is_none()
+                        }) {
+                            let result = if expected.is_some_and(|version| version != slot.version)
+                            {
+                                Err(PoolFailure::new(PoolError::Changed))
+                            } else {
+                                Ok(Reply::Updated(slot.summary()))
+                            };
+                            let _ = reply.send(result);
+                            continue;
+                        }
+                    }
+                    if matches!(action, Action::Acquire(_))
+                        && !self.slots.iter().any(|s| {
+                            s.index <= self.repo.limit
+                                && matches!(s.state, SlotState::Idle)
+                                && s.pending.is_none()
+                        })
+                    {
+                        self.reclaim_clean_merged_slots(&mut renewals, &tx).await?;
+                    }
+                    let base = if needs_base {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        let store = self.store.clone();
+                        let preflight = async {
+                            root.verify()?;
+                            let requested = if let Action::Acquire(args) = &action {
+                                if let Claimant::Session {
+                                    session_id,
+                                    bind_cwd: true,
+                                    ..
+                                } = &args.claimant
+                                {
+                                    if store.pool_binding(session_id.clone()).await?.is_some() {
+                                        return Err(PoolError::StaleLease);
+                                    }
+                                }
+                                args.base_ref.as_deref()
+                            } else {
+                                None
+                            }
+                            .or(repo.config.base_ref.as_deref());
+                            let base = backend.preflight(&repo, requested).await?;
+                            if !crate::config::valid_base_ref(&base.name)
+                                || requested.is_some_and(|name| name != base.name)
+                                || base.rev.0.is_empty()
+                                || base.rev.0.len() > 256
+                            {
+                                return Err(PoolError::Unsafe);
+                            }
+                            Ok(base)
+                        };
+                        match self.during(preflight, &mut renewals, &tx).await {
+                            Ok(Ok(_)) if reply.is_closed() => continue,
+                            Ok(Ok(base)) => Some(base),
+                            Ok(Err(err)) => {
+                                let _ = reply.send(Err(PoolFailure::from(err)));
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        None
+                    };
+                    let i = match self.reserve(&action, base.as_ref(), &tx).await {
+                        Ok(i) => i,
+                        Err(err) => {
+                            let _ = reply.send(Err(PoolFailure::from(err)));
+                            continue;
+                        }
+                    };
+                    let mut journal = Journal {
+                        store: self.store.clone(),
+                        slot: self.slots[i].clone(),
+                        failure_detail: None,
+                    };
+                    let worker = journal.perform(&repo, backend.as_ref(), &root, action, base);
+                    let outcome = self.during(worker, &mut renewals, &tx).await?;
+                    let failure_detail = journal.take_failure_detail();
+                    let outcome = outcome.map_err(|code| PoolFailure {
+                        code,
+                        detail: failure_detail,
+                    });
+                    self.finish(i, journal.slot, outcome, reply, &mut renewals, &tx)
+                        .await?;
+                }
+            }
         }
         Ok(())
     }
@@ -1620,6 +1808,7 @@ impl Journal {
             };
             let was_idle = matches!(self.slot.state, SlotState::Idle);
             let was_idle_move = jj::idle_move(&self.slot, &obs);
+            let prev_obs = self.slot.observed.clone();
             let changed = self.slot.record_inspection(obs);
             if matches!(action, Action::Release(..) | Action::Refresh(..)) {
                 if !was_idle
@@ -1657,7 +1846,15 @@ impl Journal {
                 }
                 return Ok(None);
             }
-            if changed && !matches!(action, Action::Reacquire(..)) {
+            // Sequential parallel lands: when a sibling advanced `base_ref`
+            // (`target`) while this slot's own commits/tree stayed untouched,
+            // proceed directly into the existing jj rebase / git replay path.
+            let target_only_advance = matches!(action, Action::Land(..))
+                && prev_obs
+                    .as_ref()
+                    .zip(self.slot.observed.as_ref())
+                    .is_some_and(|(old, cur)| old.same_slot_work(cur) && cur.dirty.is_none());
+            if changed && !matches!(action, Action::Reacquire(..)) && !target_only_advance {
                 return Err(PoolError::Changed);
             }
         }

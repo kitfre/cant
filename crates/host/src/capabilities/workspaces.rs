@@ -81,16 +81,42 @@ impl Caller {
             Self::Member { room, .. } => room == id,
         }
     }
-    fn mounted(&self, repo: &Path) -> bool {
+    pub(crate) fn mounted(&self, repo: &Path) -> bool {
         match self {
             Self::Admin => true,
-            Self::Member { mounts, .. } => mounts.iter().any(|m| m == repo),
+            Self::Member { mounts, .. } => {
+                let canon = std::fs::canonicalize(repo).ok();
+                mounts
+                    .iter()
+                    .any(|m| m == repo || canon.as_ref().is_some_and(|c| m == c))
+            }
         }
     }
+    fn can_manage_repo(&self, repo: &Path) -> bool {
+        match self {
+            Self::Admin => true,
+            Self::Member { steward: true, .. } => self.mounted(repo),
+            _ => false,
+        }
+    }
+    fn can_edit_slot(&self, slot: &SlotSummary) -> bool {
+        self.cleanup(slot)
+            || matches!(
+                (self, slot.state.owner()),
+                (
+                    Self::Member { sid, .. },
+                    Some(LeaseOwner::Session { session_id, .. })
+                ) if session_id == sid
+            )
+    }
     pub(crate) fn repo<'a>(&self, snap: &'a PoolSnapshot, path: &Path) -> Result<&'a RepoSummary> {
+        let canon = std::fs::canonicalize(path).ok();
         snap.repos
             .iter()
-            .find(|r| r.repo == path && self.mounted(path))
+            .find(|r| {
+                (r.repo == path || canon.as_ref().is_some_and(|c| r.repo == *c))
+                    && self.mounted(&r.repo)
+            })
             .ok_or(PoolError::NotFound)
     }
     fn visible(&self, slot: &SlotSummary) -> bool {
@@ -113,6 +139,24 @@ impl Caller {
     }
 }
 
+fn filter_snapshot(
+    caller: &Caller,
+    mut snapshot: PoolSnapshot,
+    repo: Option<&Path>,
+) -> PoolSnapshot {
+    snapshot.repos.retain_mut(|r| {
+        let keep = caller.mounted(&r.repo) && repo.is_none_or(|p| r.repo == p);
+        if keep {
+            r.slots.retain(|s| caller.visible(s));
+        }
+        keep
+    });
+    snapshot
+        .unavailable_repos
+        .retain(|u| caller.mounted(&u.repo) && repo.is_none_or(|p| u.repo == p));
+    snapshot
+}
+
 pub(crate) async fn dispatch(
     sessions: &SessionManager,
     comms: &CommsHub,
@@ -123,25 +167,44 @@ pub(crate) async fn dispatch(
     if matches!(request, PoolRequest::Acquire { .. }) {
         drop(sessions.admit().map_err(|_| PoolError::Busy)?);
     }
-    let manager = runtime.manager()?;
-    let snapshot = manager.snapshot();
-    let find = |slot: &SlotId| {
-        snapshot
-            .repos
-            .iter()
-            .filter(|r| caller.mounted(&r.repo))
-            .flat_map(|r| &r.slots)
-            .find(|s| s.id == *slot && caller.visible(s))
-            .ok_or(PoolError::NotFound)
-    };
-    let slot = match request {
+    match request {
         PoolRequest::List { repo } => {
-            let mut snapshot = (*snapshot).clone();
-            snapshot.repos.retain_mut(|r| {
-                r.slots.retain(|s| caller.visible(s));
-                caller.mounted(&r.repo) && repo.as_ref().is_none_or(|p| *p == r.repo)
-            });
-            return Ok(PoolReply::Snapshot { snapshot });
+            let snapshot = runtime.snapshot_or_empty()?;
+            Ok(PoolReply::Snapshot {
+                snapshot: filter_snapshot(&caller, snapshot, repo.as_deref()),
+            })
+        }
+        PoolRequest::UpsertRepo {
+            repo,
+            slots,
+            base_ref,
+            sccache,
+            overlay,
+            run_cmd,
+        } => {
+            if !caller.can_manage_repo(&repo) {
+                return Err(PoolFailure::new(PoolError::Unsafe));
+            }
+            if run_cmd.is_some() && !matches!(caller, Caller::Admin) {
+                return Err(PoolFailure::new(PoolError::Unsafe));
+            }
+            let manager = runtime.ensure_manager().await?;
+            let snapshot = manager
+                .upsert_repo_detailed(repo, slots, base_ref, sccache, overlay, run_cmd)
+                .await?;
+            Ok(PoolReply::Snapshot {
+                snapshot: filter_snapshot(&caller, snapshot, None),
+            })
+        }
+        PoolRequest::RemoveRepo { repo, prune_disk } => {
+            if !caller.can_manage_repo(&repo) {
+                return Err(PoolFailure::new(PoolError::Unsafe));
+            }
+            let manager = runtime.manager()?;
+            let snapshot = manager.remove_repo_detailed(repo, prune_disk).await?;
+            Ok(PoolReply::Snapshot {
+                snapshot: filter_snapshot(&caller, snapshot, None),
+            })
         }
         PoolRequest::Acquire {
             repo,
@@ -151,7 +214,18 @@ pub(crate) async fn dispatch(
             run_id,
             ttl_ms,
         } => {
-            let source = caller.repo(&snapshot, &repo)?;
+            let manager = runtime.ensure_manager().await?;
+            let snapshot = manager.snapshot();
+            let source = match caller.repo(&snapshot, &repo) {
+                Ok(found) => found.clone(),
+                Err(PoolError::NotFound) if caller.mounted(&repo) && repo.is_dir() => {
+                    let updated = manager
+                        .upsert_repo_detailed(repo.clone(), None, None, None, None, None)
+                        .await?;
+                    caller.repo(&updated, &repo)?.clone()
+                }
+                Err(e) => return Err(PoolFailure::from(e)),
+            };
             let claimant = match &caller {
                 Caller::Admin => Claimant::External {
                     client: client.unwrap_or_else(|| "local".into()),
@@ -206,133 +280,289 @@ pub(crate) async fn dispatch(
                 }
                 return Err(PoolError::Busy.into());
             }
-            return Ok(PoolReply::Granted { grant });
+            Ok(PoolReply::Granted { grant })
         }
-        PoolRequest::Renew {
-            slot_id,
-            lease_id,
-            ttl_ms,
-        } => {
-            if !matches!(caller, Caller::Admin) {
-                return Err(PoolError::Unsafe.into());
-            }
-            manager.renew(slot_id, lease_id, ttl_ms).await?
-        }
-        PoolRequest::Release { slot_id, lease_id } => match &caller {
-            Caller::Admin => {
-                if !matches!(
-                    find(&slot_id)?.state.owner(),
-                    Some(LeaseOwner::External { .. })
-                ) {
-                    return Err(PoolError::StaleLease.into());
+        other => {
+            let manager = runtime.manager()?;
+            let snapshot = manager.snapshot();
+            let find = |slot: &SlotId| {
+                snapshot
+                    .repos
+                    .iter()
+                    .filter(|r| caller.mounted(&r.repo))
+                    .flat_map(|r| &r.slots)
+                    .find(|s| s.id == *slot && caller.visible(s))
+                    .ok_or(PoolError::NotFound)
+            };
+            let slot = match other {
+                PoolRequest::List { .. }
+                | PoolRequest::Acquire { .. }
+                | PoolRequest::UpsertRepo { .. }
+                | PoolRequest::RemoveRepo { .. } => unreachable!(),
+                PoolRequest::Renew {
+                    slot_id,
+                    lease_id,
+                    ttl_ms,
+                } => {
+                    if !matches!(caller, Caller::Admin) {
+                        return Err(PoolError::Unsafe.into());
+                    }
+                    manager.renew(slot_id, lease_id, ttl_ms).await?
                 }
-                // External release is an explicit attestation: all writers exited.
-                manager
-                    .release(slot_id, lease_id, WriterStatus::Quiescent)
-                    .await?
-            }
-            Caller::Member { sid, .. } => {
-                drop(manager);
-                runtime.release(sid, &slot_id, &lease_id).await?
-            }
-        },
-        PoolRequest::Reset {
-            slot_id,
-            expected_version,
-            confirmed,
-        } => {
-            if !confirmed {
-                return Err(PoolFailure::new(PoolError::InvalidRequest));
-            }
-            let slot = find(&slot_id)?;
-            if !caller.cleanup(slot) {
-                return Err(PoolFailure::new(PoolError::Unsafe));
-            }
-            drop(manager);
-            runtime
-                .reset_detailed(sessions, slot_id, expected_version, confirmed)
-                .await?
-        }
-        PoolRequest::Refresh { slot_id } => {
-            let slot = find(&slot_id)?;
-            if !caller.cleanup(slot)
-                && !matches!((&caller,slot.state.owner()),(Caller::Member{sid,..},Some(LeaseOwner::Session{session_id,..})) if session_id==sid)
-            {
-                return Err(PoolFailure::new(PoolError::Unsafe));
-            }
-            manager.refresh_at_detailed(slot_id, slot.version).await?
-        }
-        PoolRequest::Discard { confirm: false, .. } => {
-            return Err(PoolFailure::new(PoolError::InvalidRequest));
-        }
-        PoolRequest::Land {
-            slot_id,
-            lease_id,
-            session_id,
-            expected_version: version,
-            target_ref,
-        } => {
-            let slot = find(&slot_id)?;
-            let head = slot
-                .head_rev
-                .clone()
-                .ok_or_else(|| PoolFailure::new(PoolError::Changed))?;
-            match (lease_id, session_id) {
-                (Some(id), None) => {
-                    let lease = match &caller {
-                        Caller::Admin => id,
-                        Caller::Member { sid, .. } => runtime.credential(sid, &slot_id, &id)?,
-                    };
-                    let fence = Fence {
-                        slot: slot_id,
-                        lease,
-                        version,
-                    };
-                    manager.land_to_detailed(fence, head, target_ref).await?
-                }
-                (None, Some(sid)) if caller.cleanup(slot) => {
-                    manager
-                        .cleanup_bound_detailed(slot_id, sid, version, Some((head, target_ref)))
+                PoolRequest::Release { slot_id, lease_id } => match &caller {
+                    Caller::Admin => {
+                        if !matches!(
+                            find(&slot_id)?.state.owner(),
+                            Some(LeaseOwner::External { .. })
+                        ) {
+                            return Err(PoolError::StaleLease.into());
+                        }
+                        // External release is an explicit attestation: all writers exited.
+                        match lease_id {
+                            Some(id) => {
+                                manager
+                                    .release(slot_id, id, WriterStatus::Quiescent)
+                                    .await?
+                            }
+                            None => {
+                                manager
+                                    .release_admin(slot_id, WriterStatus::Quiescent)
+                                    .await?
+                            }
+                        }
+                    }
+                    Caller::Member { sid, .. } => {
+                        let id = lease_id.ok_or(PoolError::InvalidRequest)?;
+                        drop(manager);
+                        runtime.release(sid, &slot_id, &id).await?
+                    }
+                },
+                PoolRequest::Reset {
+                    slot_id,
+                    expected_version,
+                    confirmed,
+                } => {
+                    if !confirmed {
+                        return Err(PoolFailure::new(PoolError::InvalidRequest));
+                    }
+                    let slot = find(&slot_id)?;
+                    if !caller.cleanup(slot) {
+                        return Err(PoolFailure::new(PoolError::Unsafe));
+                    }
+                    drop(manager);
+                    runtime
+                        .reset_detailed(sessions, slot_id, expected_version, confirmed)
                         .await?
                 }
-                _ => return Err(PoolFailure::new(PoolError::InvalidRequest)),
-            }
-        }
-        PoolRequest::Discard {
-            slot_id,
-            lease_id,
-            session_id,
-            expected_version: version,
-            ..
-        } => {
-            let slot = find(&slot_id)?;
-            match (lease_id, session_id) {
-                (Some(id), None) => {
-                    let lease = match &caller {
-                        Caller::Admin => id,
-                        Caller::Member { sid, .. } => runtime.credential(sid, &slot_id, &id)?,
-                    };
-                    let fence = Fence {
-                        slot: slot_id,
-                        lease,
-                        version,
-                    };
-                    manager.discard_detailed(fence, true).await?
+                PoolRequest::Refresh { slot_id } => {
+                    let slot = find(&slot_id)?;
+                    if !caller.cleanup(slot)
+                        && !matches!((&caller,slot.state.owner()),(Caller::Member{sid,..},Some(LeaseOwner::Session{session_id,..})) if session_id==sid)
+                    {
+                        return Err(PoolFailure::new(PoolError::Unsafe));
+                    }
+                    manager.refresh_at_detailed(slot_id, slot.version).await?
                 }
-                (None, Some(sid)) if caller.cleanup(slot) => {
+                PoolRequest::EditSlot {
+                    slot_id,
+                    expected_version,
+                    task,
+                    base_ref,
+                } => {
+                    let slot = find(&slot_id)?;
+                    if !caller.can_edit_slot(slot) {
+                        return Err(PoolFailure::new(PoolError::Unsafe));
+                    }
                     manager
-                        .cleanup_bound_detailed(slot_id, sid, version, None)
+                        .edit_slot_detailed(slot_id, expected_version, task, base_ref)
                         .await?
                 }
-                _ => return Err(PoolFailure::new(PoolError::InvalidRequest)),
-            }
+                PoolRequest::RemoveSlot {
+                    slot_id,
+                    expected_version,
+                    confirm,
+                } => {
+                    let slot = find(&slot_id)?;
+                    if !caller.cleanup(slot) {
+                        return Err(PoolFailure::new(PoolError::Unsafe));
+                    }
+                    let updated = manager
+                        .remove_slot_detailed(slot_id, expected_version, confirm)
+                        .await?;
+                    return Ok(PoolReply::Snapshot {
+                        snapshot: filter_snapshot(&caller, updated, None),
+                    });
+                }
+                PoolRequest::Diff { slot_id, max_bytes } => {
+                    let _ = find(&slot_id)?;
+                    let diff = manager.diff_slot_detailed(slot_id, max_bytes).await?;
+                    return Ok(PoolReply::Diff {
+                        slot_id: diff.slot_id,
+                        base_ref: diff.base_ref,
+                        base_rev: diff.base_rev,
+                        head_rev: diff.head_rev,
+                        stat: diff.stat,
+                        diff: diff.diff,
+                        truncated: diff.truncated,
+                    });
+                }
+                PoolRequest::Discard { confirm: false, .. } => {
+                    return Err(PoolFailure::new(PoolError::InvalidRequest));
+                }
+                PoolRequest::Land {
+                    slot_id,
+                    lease_id,
+                    session_id,
+                    expected_version: version,
+                    target_ref,
+                } => {
+                    let slot = find(&slot_id)?;
+                    match (lease_id, session_id) {
+                        (Some(id), None) => {
+                            let head = slot
+                                .head_rev
+                                .clone()
+                                .ok_or_else(|| PoolFailure::new(PoolError::Changed))?;
+                            let lease = match &caller {
+                                Caller::Admin => id,
+                                Caller::Member { sid, .. } => {
+                                    runtime.credential(sid, &slot_id, &id)?
+                                }
+                            };
+                            let fence = Fence {
+                                slot: slot_id,
+                                lease,
+                                version,
+                            };
+                            manager.land_to_detailed(fence, head, target_ref).await?
+                        }
+                        (None, Some(sid)) if caller.cleanup(slot) => {
+                            let leased_to_sid = matches!(
+                                &slot.state,
+                                SlotState::Leased {
+                                    owner: LeaseOwner::Session { session_id, .. },
+                                    ..
+                                } if session_id == &sid
+                            );
+                            if leased_to_sid {
+                                if slot.version != version {
+                                    return Err(PoolFailure::new(PoolError::Changed));
+                                }
+                                drop(manager);
+                                sessions.hibernate_idle_for_land_settled(&sid).await?;
+                                let manager = runtime.manager()?;
+                                let fresh_snap = manager.snapshot();
+                                let settled = fresh_snap
+                                    .repos
+                                    .iter()
+                                    .flat_map(|r| &r.slots)
+                                    .find(|s| s.id == slot_id)
+                                    .ok_or_else(|| PoolFailure::new(PoolError::NotFound))?;
+                                let (settled_ver, settled_head) = match &settled.state {
+                                    SlotState::ReadyToLand { head_rev, .. } => {
+                                        (settled.version, head_rev.clone())
+                                    }
+                                    _ => return Err(PoolFailure::new(PoolError::Changed)),
+                                };
+                                manager
+                                    .cleanup_bound_detailed(
+                                        slot_id,
+                                        sid,
+                                        settled_ver,
+                                        Some((settled_head, target_ref)),
+                                    )
+                                    .await?
+                            } else {
+                                let head = slot
+                                    .head_rev
+                                    .clone()
+                                    .ok_or_else(|| PoolFailure::new(PoolError::Changed))?;
+                                manager
+                                    .cleanup_bound_detailed(
+                                        slot_id,
+                                        sid,
+                                        version,
+                                        Some((head, target_ref)),
+                                    )
+                                    .await?
+                            }
+                        }
+                        (None, None)
+                            if matches!(caller, Caller::Admin)
+                                && matches!(
+                                    slot.state.owner(),
+                                    Some(LeaseOwner::External { .. })
+                                ) =>
+                        {
+                            let head = slot
+                                .head_rev
+                                .clone()
+                                .ok_or_else(|| PoolFailure::new(PoolError::Changed))?;
+                            manager
+                                .cleanup_external_detailed(
+                                    slot_id,
+                                    version,
+                                    Some((head, target_ref)),
+                                )
+                                .await?
+                        }
+                        _ => return Err(PoolFailure::new(PoolError::InvalidRequest)),
+                    }
+                }
+                PoolRequest::Discard {
+                    slot_id,
+                    lease_id,
+                    session_id,
+                    expected_version: version,
+                    ..
+                } => {
+                    let slot = find(&slot_id)?;
+                    match (lease_id, session_id) {
+                        (Some(id), None) => {
+                            let lease = match &caller {
+                                Caller::Admin => id,
+                                Caller::Member { sid, .. } => {
+                                    runtime.credential(sid, &slot_id, &id)?
+                                }
+                            };
+                            let fence = Fence {
+                                slot: slot_id,
+                                lease,
+                                version,
+                            };
+                            manager.discard_detailed(fence, true).await?
+                        }
+                        (None, Some(sid)) if caller.cleanup(slot) => {
+                            manager
+                                .cleanup_bound_detailed(slot_id, sid, version, None)
+                                .await?
+                        }
+                        (None, None)
+                            if matches!(caller, Caller::Admin)
+                                && matches!(
+                                    slot.state.owner(),
+                                    Some(LeaseOwner::External { .. })
+                                ) =>
+                        {
+                            manager
+                                .cleanup_external_detailed(slot_id, version, None)
+                                .await?
+                        }
+                        _ => return Err(PoolFailure::new(PoolError::InvalidRequest)),
+                    }
+                }
+            };
+            runtime.prune_idle_alias(&slot);
+            Ok(PoolReply::Updated { slot })
         }
-    };
-    runtime.prune_idle_alias(&slot);
-    Ok(PoolReply::Updated { slot })
+    }
 }
 
-struct WorkspaceOp(CapabilityMeta);
+struct WorkspaceOp {
+    meta: CapabilityMeta,
+    wire_op: &'static str,
+}
+
 #[async_trait::async_trait]
 impl Capability for WorkspaceOp {
     fn delivery_rollback(
@@ -340,7 +570,7 @@ impl Capability for WorkspaceOp {
         ctx: &CallContext,
         result: &Value,
     ) -> Option<crate::capability::DeliveryRollback> {
-        if self.0.api_path[1] != "acquire" {
+        if self.wire_op != "acquire" {
             return None;
         }
         let grant: LeaseGrant = serde_json::from_value(result.clone()).ok()?;
@@ -349,7 +579,7 @@ impl Capability for WorkspaceOp {
         Some(Box::new(move || runtime.undelivered(&sid, grant)))
     }
     fn meta(&self) -> &CapabilityMeta {
-        &self.0
+        &self.meta
     }
     async fn call(
         &self,
@@ -361,7 +591,7 @@ impl Capability for WorkspaceOp {
             .map_err(|e| error(PoolFailure::from(e)))?;
         args.as_object_mut()
             .ok_or_else(|| error(PoolFailure::new(PoolError::InvalidRequest)))?
-            .insert("op".into(), json!(self.0.api_path[1]));
+            .insert("op".into(), json!(self.wire_op));
         let request = serde_json::from_value(args)
             .map_err(|_| error(PoolFailure::new(PoolError::InvalidRequest)))?;
         let reply = dispatch(&ctx.sessions, &ctx.comms, caller, request)
@@ -371,6 +601,23 @@ impl Capability for WorkspaceOp {
             PoolReply::Snapshot { snapshot } => json!(snapshot),
             PoolReply::Granted { grant } => json!(grant),
             PoolReply::Updated { slot } => json!(slot),
+            PoolReply::Diff {
+                slot_id,
+                base_ref,
+                base_rev,
+                head_rev,
+                stat,
+                diff,
+                truncated,
+            } => json!({
+                "slotId": slot_id,
+                "baseRef": base_ref,
+                "baseRev": base_rev,
+                "headRev": head_rev,
+                "stat": stat,
+                "diff": diff,
+                "truncated": truncated,
+            }),
             PoolReply::Failed { code, message } => {
                 return Err(CapabilityError::exec(
                     "WorkspaceError",
@@ -386,15 +633,17 @@ impl Capability for WorkspaceOp {
 }
 
 pub fn register(catalog: &CapabilityCatalog) {
-    for (op, desc, fields, required) in [
-        ("list", "List visible pooled workspaces.", "repo", ""),
+    for (api_name, wire_op, desc, fields, required) in [
+        ("list", "list", "List visible pooled workspaces.", "repo", ""),
         (
             "acquire",
-            "Lease a configured source repository without rebinding this session.",
+            "acquire",
+            "Lease a source repository (auto-enrolling valid mounted git/jj repos) without rebinding this session.",
             "repo task baseRef client runId ttlMs",
             "repo",
         ),
         (
+            "renew",
             "renew",
             "Renew an external workspace lease.",
             "slotId leaseId ttlMs",
@@ -402,17 +651,20 @@ pub fn register(catalog: &CapabilityCatalog) {
         ),
         (
             "release",
+            "release",
             "Release a lease after stopping all external writers.",
             "slotId leaseId",
-            "slotId leaseId",
+            "slotId",
         ),
         (
             "land",
-            "Land a released version onto baseRef or an optional local targetRef using leaseId or authorized bound sessionId.",
+            "land",
+            "Land a reviewed slot onto baseRef (auto-restacking when baseRef moved, or auto-hibernating an idle bound session) or an optional local targetRef.",
             "slotId leaseId sessionId expectedVersion targetRef",
             "slotId expectedVersion",
         ),
         (
+            "discard",
             "discard",
             "Discard a released version with explicit confirmation.",
             "slotId leaseId sessionId expectedVersion confirm",
@@ -420,44 +672,96 @@ pub fn register(catalog: &CapabilityCatalog) {
         ),
         (
             "reset",
+            "reset",
             "Reclaim a released dirty, quarantined, or ready slot as idle at current baseRef with explicit confirmation.",
             "slotId expectedVersion confirm",
             "slotId expectedVersion confirm",
         ),
         (
             "refresh",
+            "refresh",
             "Reinspect an unleased workspace without resetting it.",
             "slotId",
+            "slotId",
+        ),
+        (
+            "upsertRepo",
+            "upsert_repo",
+            "Enroll or update a repository's live workspace pool configuration without restarting Cant.",
+            "repo slots baseRef sccache overlay runCmd",
+            "repo",
+        ),
+        (
+            "removeRepo",
+            "remove_repo",
+            "Unenroll a repository from the live workspace pool when all of its slots are idle.",
+            "repo pruneDisk",
+            "repo",
+        ),
+        (
+            "editSlot",
+            "edit_slot",
+            "Edit a non-idle slot's task label and/or baseRef at its reviewed version.",
+            "slotId expectedVersion task baseRef",
+            "slotId expectedVersion",
+        ),
+        (
+            "removeSlot",
+            "remove_slot",
+            "Permanently remove an idle slot checkout from disk and local pool state.",
+            "slotId expectedVersion confirm",
+            "slotId expectedVersion confirm",
+        ),
+        (
+            "diff",
+            "diff",
+            "Read a bounded stat + unified diff for a workspace slot without mutating its state.",
+            "slotId maxBytes",
             "slotId",
         ),
     ] {
         let properties: Map<String, Value> = fields
             .split_whitespace()
             .map(|name| {
-                let kind = match name {
-                    "expectedVersion" | "ttlMs" => "integer",
-                    "confirm" => "boolean",
-                    _ => "string",
+                let schema = match name {
+                    "expectedVersion" | "ttlMs" | "slots" | "maxBytes" => {
+                        json!({"type": "integer"})
+                    }
+                    "confirm" | "pruneDisk" => json!({"type": "boolean"}),
+                    "overlay" => json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["path"],
+                            "properties": {
+                                "path": {"type": "string"},
+                                "mode": {"type": "string", "enum": ["copy", "symlink"]}
+                            }
+                        }
+                    }),
+                    "runCmd" => json!({"type": "array", "items": {"type": "string"}}),
+                    _ => json!({"type": "string"}),
                 };
-                (name.into(), json!({"type":kind}))
+                (name.into(), schema)
             })
             .collect();
         let required: Vec<_> = required.split_whitespace().collect();
         let positional = required.first().copied();
-        let result_schema = match op {
-            "list" => pool_snapshot_schema(),
+        let result_schema = match wire_op {
+            "list" | "upsert_repo" | "remove_repo" | "remove_slot" => pool_snapshot_schema(),
             "acquire" => lease_grant_schema(),
+            "diff" => slot_diff_schema(),
             _ => slot_summary_schema(),
         };
         let meta = CapabilityMeta {
-            tool_name: format!("__cant_workspaces_{op}"),
-            api_path: vec!["workspaces".into(), op.into()],
+            tool_name: format!("__cant_workspaces_{wire_op}"),
+            api_path: vec!["workspaces".into(), api_name.into()],
             description: desc.into(),
             params_schema: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
             result_schema,
             arguments: Arguments::positional(positional.as_slice()),
         };
-        catalog.register(Arc::new(WorkspaceOp(meta)));
+        catalog.register(Arc::new(WorkspaceOp { meta, wire_op }));
     }
 }
 
@@ -538,7 +842,34 @@ fn pool_snapshot_schema() -> Value {
                         "slots": { "type": "array", "items": slot_summary_schema() }
                     }
                 }
+            },
+            "unavailableRepos": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["repo", "reason"],
+                    "properties": {
+                        "repo": { "type": "string" },
+                        "reason": { "type": "string" }
+                    }
+                }
             }
+        }
+    })
+}
+
+fn slot_diff_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["slotId", "baseRef", "baseRev", "headRev", "stat", "diff", "truncated"],
+        "properties": {
+            "slotId": { "type": "string" },
+            "baseRef": { "type": "string" },
+            "baseRev": { "type": ["string", "null"] },
+            "headRev": { "type": ["string", "null"] },
+            "stat": { "type": "string" },
+            "diff": { "type": "string" },
+            "truncated": { "type": "boolean" }
         }
     })
 }
@@ -615,7 +946,9 @@ fn slot_schemas_match_pool_replies() {
         busy: false,
         sccache: SccacheStatus::Off,
     });
-    for op in ["renew", "release", "refresh", "land", "discard", "reset"] {
+    for op in [
+        "renew", "release", "refresh", "land", "discard", "reset", "editSlot",
+    ] {
         for slot in &slots {
             result(op).check(&json!(slot)).unwrap();
         }
@@ -640,9 +973,25 @@ fn slot_schemas_match_pool_replies() {
             run_cmd: None,
             slots: slots.into(),
         }],
+        unavailable_repos: vec![UnavailableRepo {
+            repo: "/workspace/missing".into(),
+            reason: "directory not found".into(),
+        }],
     };
     let mut wire = json!(snapshot);
-    result("list").check(&wire).unwrap();
+    for op in ["list", "upsertRepo", "removeRepo", "removeSlot"] {
+        result(op).check(&wire).unwrap();
+    }
     wire["repos"][0]["slots"][1]["state"]["kind"] = json!("idle");
     assert!(result("list").check(&wire).is_err());
+    let diff_reply = json!({
+        "slotId": "slot-demo",
+        "baseRef": "trunk",
+        "baseRev": "abc",
+        "headRev": "def",
+        "stat": "1 file changed",
+        "diff": "+hi\n",
+        "truncated": false
+    });
+    result("diff").check(&diff_reply).unwrap();
 }

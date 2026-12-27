@@ -362,6 +362,66 @@ impl StateStore {
         })
         .await
     }
+
+    pub(crate) async fn pool_delete_slot(&self, slot_id: SlotId) -> Result<(), PoolError> {
+        self.pool(move |conn| {
+            durable(conn, |tx| {
+                tx.execute(
+                    "DELETE FROM local.pool_bindings WHERE slot_id = ?1",
+                    [&slot_id.0],
+                )
+                .map_err(unavailable)?;
+                tx.execute(
+                    "DELETE FROM local.pool_slots WHERE slot_id = ?1",
+                    [&slot_id.0],
+                )
+                .map_err(unavailable)?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn pool_delete_repo(&self, repo_id: String) -> Result<(), PoolError> {
+        self.pool(move |conn| {
+            durable(conn, |tx| {
+                tx.execute(
+                    "DELETE FROM local.pool_bindings
+                     WHERE slot_id IN (SELECT slot_id FROM local.pool_slots WHERE repo_key = ?1)",
+                    [&repo_id],
+                )
+                .map_err(unavailable)?;
+                tx.execute(
+                    "DELETE FROM local.pool_slots WHERE repo_key = ?1",
+                    [&repo_id],
+                )
+                .map_err(unavailable)?;
+                tx.execute(
+                    "DELETE FROM meta WHERE key = 'pool_source:' || ?1",
+                    [&repo_id],
+                )
+                .map_err(unavailable)?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn pool_source_lookup(
+        &self,
+        repo_id: String,
+    ) -> Result<Option<String>, PoolError> {
+        self.pool(move |conn| {
+            conn.query_row(
+                "SELECT value FROM meta WHERE key = 'pool_source:' || ?1",
+                [repo_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(unavailable)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
