@@ -37,7 +37,7 @@ cant-janet-vm = { path = "../janet-vm" }
 cant-lang-janet = { path = "../lang-janet" }
 cant-lang-monty = { path = "../lang-monty" }
 cant-lang-psychoscript = { path = "../lang-psychoscript" }
-cant-protocol = { path = "../protocol" }
+cant-protocol = { path = "../protocol", features = ["schema"] }
 clap = { workspace = true }
 libc = { workspace = true }
 monty = "=1.7.0"

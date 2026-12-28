@@ -44,6 +44,7 @@ pub struct ModuleSource {
 pub const MAX_PRELUDE_SOURCE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PreludeExport {
     pub name: String,
     pub signature: String,
@@ -53,6 +54,7 @@ pub struct PreludeExport {
 
 /// Host-validated source and metadata, in deterministic installation order by name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MountedPrelude {
     pub name: String,
     #[serde(default = "crate::daemon::default_language")]
@@ -125,6 +127,7 @@ pub struct RunnerIdentity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ReplOrigin {
     User,
@@ -329,6 +332,7 @@ pub enum ChildMessage {
 /// Lifetime consumption of one persistent runner workspace against its own caps.
 /// Runners report it after every completed submission; it resets with the workspace.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerUsage {
     pub evaluations: u64,
@@ -338,6 +342,7 @@ pub struct RunnerUsage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetKind {
     Evaluations,

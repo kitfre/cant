@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 pub const SUPPORTED_GUEST_LANGUAGES: &[&str] = &["janet", "monty", "psychoscript"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum ReplRequest {
     Eval {
@@ -58,6 +59,7 @@ pub enum ReplRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceKey {
     pub session_id: String,
@@ -153,6 +155,7 @@ fn default_worker_driver() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalCapabilitySpec {
     pub tool_name: String,
@@ -167,6 +170,7 @@ pub struct ExternalCapabilitySpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalWorkerSpec {
     pub name: String,
@@ -189,6 +193,7 @@ pub struct ExternalWorkerSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceSummary {
     pub session_id: String,
@@ -210,6 +215,7 @@ pub struct WorkspaceSummary {
 
 /// Why a persistent REPL workspace was discarded for a fresh generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RestartReason {
     BudgetEvaluations,
@@ -257,6 +263,7 @@ impl From<BudgetKind> for RestartReason {
 
 /// Durable REPL workspace restart counts by reason.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ReplRestartTotals {
     pub total: u64,
@@ -287,6 +294,7 @@ impl ReplRestartTotals {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ReplToolResponse {
     pub text: String,
@@ -304,6 +312,7 @@ pub struct ReplToolResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RejectedCapability {
     pub tool_name: String,

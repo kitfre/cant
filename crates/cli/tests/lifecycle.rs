@@ -2890,3 +2890,37 @@ fn cli_force_restart_interrupts_active_drain_under_supervisor() {
     cli(&socket, "shutdown");
     let _ = second.wait();
 }
+
+#[test]
+fn protocol_schema_cli_is_offline_and_matches_checked_in_snapshot() {
+    let dir = TestDir::new("protocol-schema");
+    let socket = dir.0.join("cant.sock");
+    let out = cli_command(&socket)
+        .args(["protocol", "schema"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cant protocol schema failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !socket.exists(),
+        "cant protocol schema must stay completely offline without starting a daemon"
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let checked_in = include_str!("../../../docs/protocol/v2.schema.json");
+    assert_eq!(stdout, checked_in);
+
+    let compact = cli_command(&socket)
+        .args(["protocol", "schema", "--compact"])
+        .output()
+        .unwrap();
+    assert!(compact.status.success());
+    assert!(!socket.exists());
+    let compact_str = String::from_utf8(compact.stdout).unwrap();
+    assert_eq!(compact_str.lines().count(), 1);
+    let parsed_pretty: Value = serde_json::from_str(&stdout).unwrap();
+    let parsed_compact: Value = serde_json::from_str(&compact_str).unwrap();
+    assert_eq!(parsed_pretty, parsed_compact);
+}

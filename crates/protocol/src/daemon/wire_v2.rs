@@ -8,6 +8,17 @@ use serde_json::Value;
 /// Protocol v2 version constant advertised by `GET /v2/health`.
 pub const PROTOCOL_V2: u8 = 2;
 
+/// Unconditional WebSocket-only `DaemonRequest` wire tags (also mirrored in `DaemonRequest::is_ws_only`).
+pub const WS_ONLY_REQUEST_TAGS: &[&str] = &[
+    "attach_adapter",
+    "attach_managed_v1",
+    "update_capabilities",
+    "update_managed_capabilities_v1",
+];
+
+/// Ephemeral streaming `DaemonEvent` wire tags (also mirrored in `DaemonEvent::is_ephemeral`).
+pub const EPHEMERAL_EVENT_TAGS: &[&str] = &["job_output", "session_delta"];
+
 impl DaemonRequest {
     /// Requests whose lifecycle is bound to a persistent `/v2/ws` connection and
     /// therefore rejected on stateless `POST /v2/rpc`.
@@ -35,6 +46,7 @@ impl DaemonEvent {
 
 /// Response body returned by `GET /v2/health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HealthResponse {
     pub protocol: u8,
     pub version: String,
@@ -50,6 +62,7 @@ pub struct HealthResponse {
 
 /// Reason a client must re-fetch snapshots before resuming live tailing on `/v2/ws`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ResyncReason {
     EpochChanged,
@@ -59,6 +72,7 @@ pub enum ResyncReason {
 
 /// Client → Server UTF-8 JSON Text frames on `GET /v2/ws`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum WsClientFrame {
@@ -100,6 +114,7 @@ pub enum WsClientFrame {
 
 /// Server → Client UTF-8 JSON Text frames on `GET /v2/ws`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum WsServerFrame {

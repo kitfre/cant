@@ -160,6 +160,9 @@ enum Commands {
     /// Generate SDK files and browse built-in bindings offline
     #[command(subcommand)]
     Sdk(SdkCommand),
+    /// Inspect or emit the canonical Protocol v2 wire schema offline
+    #[command(subcommand)]
+    Protocol(ProtocolCommand),
     /// Work with skill documents offline
     #[command(subcommand)]
     Skills(SkillCommand),
@@ -410,6 +413,16 @@ enum SdkCommand {
 }
 
 #[derive(Subcommand)]
+enum ProtocolCommand {
+    /// Emit the canonical Protocol v2 JSON Schema (Draft 2020-12) offline
+    Schema {
+        /// Emit compact single-line JSON instead of pretty-printed JSON
+        #[arg(long)]
+        compact: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SkillCommand {
     /// Render SKILL.md from stdin offline; --language here does not select a runtime
     Render {
@@ -601,6 +614,19 @@ async fn run(cli: Cli) -> Result<(), String> {
             let output = match command {
                 SdkCommand::Catalog { language, markdown } => sdk::catalog(language, markdown)?,
                 SdkCommand::Stubs => cant_lang_monty::sdk::builtin_stub()?,
+            };
+            io::stdout()
+                .write_all(output.as_bytes())
+                .map_err(|e| e.to_string())
+        }
+        Commands::Protocol(ProtocolCommand::Schema { compact }) => {
+            let output = if compact {
+                let mut s = serde_json::to_string(&cant_protocol::schema::protocol_v2_schema())
+                    .map_err(|e| e.to_string())?;
+                s.push('\n');
+                s
+            } else {
+                cant_protocol::schema::protocol_v2_schema_json()
             };
             io::stdout()
                 .write_all(output.as_bytes())
@@ -2105,6 +2131,18 @@ mod tests {
                 .unwrap()
                 .command,
             Commands::Sdk(SdkCommand::Stubs)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["cant", "protocol", "schema"])
+                .unwrap()
+                .command,
+            Commands::Protocol(ProtocolCommand::Schema { compact: false })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["cant", "protocol", "schema", "--compact"])
+                .unwrap()
+                .command,
+            Commands::Protocol(ProtocolCommand::Schema { compact: true })
         ));
     }
 

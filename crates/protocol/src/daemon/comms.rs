@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum HarnessKind {
     Pi,
@@ -16,6 +17,7 @@ pub enum HarnessKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum PeerReachability {
     Push,
@@ -28,6 +30,7 @@ pub enum PeerReachability {
 pub use PeerReachability as TransportHint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum UnmanagedDelivery {
     Woken,
@@ -36,6 +39,7 @@ pub enum UnmanagedDelivery {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum NotAddressedReason {
     NotMentioned,
@@ -44,6 +48,7 @@ pub enum NotAddressedReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum DeferReason {
     AwaitingAdmission,
@@ -54,6 +59,7 @@ pub enum DeferReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum FailReason {
     Stopped,
@@ -63,6 +69,7 @@ pub enum FailReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TurnDisposition {
     Persisted,
@@ -80,6 +87,7 @@ pub enum TurnDisposition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum DeliveryOutcome {
     Unmanaged(UnmanagedDelivery),
@@ -87,6 +95,7 @@ pub enum DeliveryOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum DeliveryStatus {
     Pushed,
@@ -115,6 +124,7 @@ impl DeliveryOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeliveryReport {
     pub peer: String,
@@ -126,6 +136,7 @@ pub struct DeliveryReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PeerSummary {
     pub id: String,
@@ -144,6 +155,7 @@ pub struct PeerSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ChannelKind {
     Direct,
@@ -152,6 +164,7 @@ pub enum ChannelKind {
 
 /// Room admission policy. Direct threads are always member-only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelVisibility {
     #[default]
@@ -163,6 +176,7 @@ pub enum ChannelVisibility {
 /// text appeared. Concurrent replies sharing an anchor use start order. Never
 /// use this position as a delivery, unread or history cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ReplyPosition {
     pub after_seq: u64,
@@ -171,6 +185,7 @@ pub struct ReplyPosition {
 
 /// Server-stamped source at send time, independent of subsequent room changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MessageOrigin {
     pub channel_id: String,
@@ -181,6 +196,7 @@ pub struct MessageOrigin {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +214,7 @@ pub struct ChannelMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelNotice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,6 +236,7 @@ pub struct ChannelNotice {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelWorkspace {
     pub path: String,
@@ -229,6 +247,7 @@ pub struct ChannelWorkspace {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ChannelWorkspaceInput {
     pub path: String,
@@ -244,6 +263,7 @@ pub fn deserialize_group_patch<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RoomPrompts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,6 +300,7 @@ impl RoomPrompts {
 
 /// Observed interactive process launch. Not a credential or part of the workspace key.
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct ReplLaunchId(pub String);
 
@@ -291,6 +312,7 @@ impl std::fmt::Debug for ReplLaunchId {
 
 /// Backends selectable on an opt-in mixed host, not daemon primary languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     Janet,
@@ -319,7 +341,47 @@ pub enum BackendChange {
     },
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for BackendChange {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("BackendChange")
+    }
+
+    fn json_schema(gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let backend_ref = gen.subschema_for::<Backend>();
+        schemars::json_schema!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "guest"],
+                    "properties": {
+                        "kind": { "type": "string", "const": "default" },
+                        "guest": backend_ref
+                    }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "guest"],
+                    "properties": {
+                        "kind": { "type": "string", "const": "channel" },
+                        "guest": {
+                            "description": "Explicit null means inherit; an omitted choice is not confirmation.",
+                            "anyOf": [
+                                backend_ref,
+                                { "type": "null" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BackendPin {
     pub session_id: String,
     /// May predate mixed support or refer to an unavailable guest.
@@ -327,6 +389,7 @@ pub struct BackendPin {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BackendSettings {
     pub channel_id: Option<String>,
     pub revision: String,
@@ -342,6 +405,7 @@ pub struct BackendSettings {
 /// Only backend switches preserve the base while replacing the nonce.
 /// Clients must return the entire observation; the daemon resolves the provider.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct ReplRouteEpoch(pub String);
 
@@ -357,6 +421,7 @@ fn observed_epoch<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ReplRoomRoute {
     pub channel_id: String,
@@ -364,6 +429,7 @@ pub struct ReplRoomRoute {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelSummary {
     pub id: String,
@@ -410,6 +476,7 @@ pub struct ChannelSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RoomBindingKind {
     Value {
@@ -426,6 +493,7 @@ pub enum RoomBindingKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RoomBinding {
     pub key: String,
@@ -442,6 +510,7 @@ pub struct RoomBinding {
 
 /// Exact Room Env binding identity, not the room's current revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RoomBindingRevision {
     pub key: String,
@@ -449,6 +518,7 @@ pub struct RoomBindingRevision {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RoomChangeOp {
     Added,
@@ -457,6 +527,7 @@ pub enum RoomChangeOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RoomEnvChange {
     pub rev: u64,
@@ -473,6 +544,7 @@ pub struct RoomEnvChange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct RoomEnvSnapshot {
     pub channel_id: String,
@@ -487,6 +559,7 @@ pub struct RoomEnvSnapshot {
 
 /// Metadata for a single retained revision of a room document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DocumentMeta {
     pub id: String,
     pub title: String,
@@ -497,6 +570,7 @@ pub struct DocumentMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum DocumentRequest {
     List,
@@ -527,6 +601,7 @@ pub enum DocumentRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum DocumentReply {
     List { entries: Vec<DocumentMeta> },
@@ -537,6 +612,7 @@ pub enum DocumentReply {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum AdapterScope {
     #[default]
@@ -545,6 +621,7 @@ pub enum AdapterScope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SearchMessageHit {
     pub channel_id: String,

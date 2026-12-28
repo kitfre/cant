@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonRequest {
     MountPrelude {
@@ -243,6 +244,7 @@ pub enum DaemonRequest {
             skip_serializing_if = "Option::is_none",
             deserialize_with = "deserialize_group_patch"
         )]
+        #[cfg_attr(feature = "schema", schemars(extend("x-nullable-patch" = true)))]
         group: Option<Option<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
@@ -570,6 +572,7 @@ pub(super) fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum DaemonEvent {
     ClientSignal {
@@ -681,6 +684,7 @@ pub enum DaemonEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
     RestartScheduled {

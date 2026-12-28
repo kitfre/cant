@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// Explicit registration and override targets. Workbench built-ins come from SessionStart only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SkillScope {
     Workspace(String),
@@ -11,6 +12,7 @@ pub enum SkillScope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SkillOrigin {
     Room,
@@ -39,6 +41,7 @@ impl SkillOrigin {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SkillDeliveryMode {
     /// Explicitly staged by Cant via validated snapshot (e.g. Pi `--skill`).
@@ -57,6 +60,7 @@ pub enum SkillDeliveryMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DriverSkillDelivery {
     pub driver: String,
     pub mode: SkillDeliveryMode,
@@ -66,6 +70,7 @@ pub struct DriverSkillDelivery {
 pub const MAX_SKILL_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SkillRequest {
     Add {
@@ -99,6 +104,7 @@ pub enum SkillRequest {
 
 /// One row per distinct document, including withheld conflicts. Never its body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SkillCatalogEntry {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

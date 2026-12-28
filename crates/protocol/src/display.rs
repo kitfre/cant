@@ -38,7 +38,88 @@ pub struct Node {
     pub name: Option<[usize; 2]>,
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for Display {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Display")
+    }
+
+    fn json_schema(gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let node_ref = gen.subschema_for::<Node>();
+        schemars::json_schema!({
+            "type": "object",
+            "description": "`start..end` selects the entire preview in the carrier, in UTF-8 bytes.",
+            "additionalProperties": false,
+            "required": ["format", "start", "end", "nodes"],
+            "properties": {
+                "format": {
+                    "type": "string",
+                    "const": FORMAT
+                },
+                "start": {
+                    "type": "integer",
+                    "format": "uint",
+                    "minimum": 0
+                },
+                "end": {
+                    "type": "integer",
+                    "format": "uint",
+                    "minimum": 0
+                },
+                "nodes": {
+                    "type": "array",
+                    "items": node_ref,
+                    "minItems": 1,
+                    "maxItems": MAX_NODES
+                }
+            }
+        })
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for Node {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DisplayNode")
+    }
+
+    fn json_schema(gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let kind_ref = gen.subschema_for::<Kind>();
+        let span = schemars::json_schema!({
+            "type": "array",
+            "prefixItems": [
+                { "type": "integer", "format": "uint", "minimum": 0 },
+                { "type": "integer", "format": "uint", "minimum": 0 }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+        });
+        schemars::json_schema!({
+            "type": "object",
+            "description": "Preorder. All ranges are half-open UTF-8 byte offsets relative to the slot. Optional fields must be omitted when absent (never null).",
+            "additionalProperties": false,
+            "required": ["kind", "span"],
+            "properties": {
+                "kind": kind_ref,
+                "span": span,
+                "count": {
+                    "type": "integer",
+                    "format": "uint",
+                    "minimum": 0
+                },
+                "label": span,
+                "name": span
+            }
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "DisplayKind")
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Record,
