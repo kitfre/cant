@@ -1,0 +1,341 @@
+namespace cant_client
+
+pub const V2_MAX_BYTES: u64 = 16 * 1024 * 1024
+
+pub enum CantEndpoint { Unix(str), Http { host: str, port: u16, base_path: str } }
+pub struct HttpResponse { status: u16, body: std.bytes.Bytes }
+pub enum WsFrame { Text(std.bytes.Bytes), Closed }
+
+pub fn v2_idempotency_key() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    try { std.Uuid.v4()?.text() } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "Cant idempotency key"),
+    }
+}
+
+priv fn v2_invalid(reason: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: "Cant: $reason" }
+}
+
+// Keep brackets in the serialized IPv6 host for both Host and SocketAddr.
+pub fn v2_address(host: str, port: u16) -> std.sys.SocketAddr fails { std.sys.IoError } {
+    let ip = if host == "localhost" { "127.0.0.1" } else { host }
+    std.sys.SocketAddr.parse("$ip:$port") ?? fail v2_invalid("expected localhost or IP address")
+}
+
+pub fn CantEndpoint.parse_url(raw: str) -> CantEndpoint fails { std.sys.IoError } {
+    let url = std.url.parse(raw) ?? fail v2_invalid("invalid URL")
+    if url.scheme != "http" || !url.userinfo.is_empty() || url.query.is_some() || url.fragment.is_some() {
+        fail v2_invalid("expected HTTP base URL without credentials, query or fragment")
+    }
+    let port = url.port ?? 80
+    if port == 0 { fail v2_invalid("invalid port") }
+    let _ = v2_address(url.host, port)?
+    let base_path = url.path.strip_suffix("/") ?? url.path.clone()
+    CantEndpoint.Http { host: move url.host, port, base_path }
+}
+
+pub fn CantEndpoint.host_header(endpoint: CantEndpoint) -> str {
+    match endpoint {
+        .Unix(_) => "localhost",
+        .Http { host, port, .. } => "$host:$port",
+    }
+}
+
+pub fn CantEndpoint.path(endpoint: CantEndpoint, absolute: str) -> str {
+    match endpoint {
+        .Unix(_) => absolute.clone(),
+        .Http { base_path, .. } => "$base_path$absolute",
+    }
+}
+
+// Unix.connect is blocking; the timeout bounds TCP connect and response reads.
+pub fn CantEndpoint.connect(endpoint: CantEndpoint, timeout_ns: u64) -> std.os.Fd
+    needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    match endpoint {
+        .Unix(path) => std.sys.Unix.connect(path)?,
+        .Http { host, port, .. } => {
+            let timeout = std.os.Timespec {
+                sec: (timeout_ns / 1_000_000_000).to_i64(), nsec: (timeout_ns % 1_000_000_000).to_i64(),
+            }
+            std.sys.Net.connect(v2_address(host, port)?, .Some(timeout))?
+        },
+    }
+}
+
+priv fn v2_visible_ascii(s: str) -> bool {
+    for c in s.chars() { if c < 33 || c > 126 { return false } }
+    !s.is_empty()
+}
+
+priv fn v2_start(method: str, host: str, path: str) -> str fails { std.sys.IoError } {
+    if !v2_visible_ascii(host) || !path.starts_with("/") || !v2_visible_ascii(path) { fail v2_invalid("invalid host or path") }
+    "$method $path HTTP/1.1\r\nHost: $host\r\n"
+}
+
+priv struct V2Head {
+    status: u16, length: Option<u64> = .None,
+    websocket: bool = false, upgrade: bool = false, accept: Option<str> = .None,
+}
+
+priv fn v2_has_token(value: str, token: str) -> bool {
+    for part in value.split(",") { if std.text.ascii_lower_str(part.trim()) == token { return true } }
+    false
+}
+
+priv fn v2_decimal(value: str) -> u64 fails { std.sys.IoError } {
+    // parse_u64 accepts a leading '+', which HTTP does not.
+    if value.starts_with("+") { fail v2_invalid("expected decimal digits") }
+    std.num.parse_u64(value) ?? fail v2_invalid("invalid decimal number")
+}
+
+priv fn v2_parse_head(raw: str) -> V2Head fails { std.sys.IoError } {
+    let lines = raw.split("\r\n")
+    let status = lines[0].strip_prefix("HTTP/1.1 ") ?? fail v2_invalid("invalid HTTP response")
+    let code = status.split(" ")[0]
+    if code.len() != 3 { fail v2_invalid("invalid HTTP status") }
+    let head = V2Head { status: v2_decimal(code)?.to_u16() }
+    if head.status < 100 || head.status > 599 { fail v2_invalid("invalid HTTP status") }
+    for i in 1..lines.len() {
+        let pair = lines[i].split_once(":") ?? fail v2_invalid("invalid HTTP field")
+        if !v2_visible_ascii(pair.before) { fail v2_invalid("invalid HTTP field name") }
+        let name = std.text.ascii_lower_str(pair.before)
+        let value = pair.after.trim_bytes { c => c == ' ' || c == '\t' }
+        match name {
+            "transfer-encoding" => fail v2_invalid("unsupported Transfer-Encoding"),
+            "content-length" => {
+                if head.length.is_some() { fail v2_invalid("duplicate Content-Length") }
+                head.length = .Some(v2_decimal(value)?)
+            },
+            "upgrade" => head.websocket = head.websocket || v2_has_token(value, "websocket"),
+            "connection" => head.upgrade = head.upgrade || v2_has_token(value, "upgrade"),
+            "sec-websocket-accept" => {
+                if head.accept.is_some() { fail v2_invalid("duplicate Sec-WebSocket-Accept") }
+                head.accept = .Some(move value)
+            },
+            _ => {},
+        }
+    }
+    move head
+}
+
+// A single deadline per response. Zero timeout still polls once, so a UI
+// readiness callback can drain buffered or immediately readable messages.
+priv fn v2_read(fd: std.os.Fd, mut pending: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let wait = deadline.saturating_sub(std.sys.Clock.now())
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poll, mut events, .Some(wait))? == 0 {
+        fail std.sys.IoError { kind: .TimedOut, path: "Cant" }
+    }
+    std.sys.Net.recv(fd, mut pending)? != 0
+}
+
+priv fn v2_read_head(fd: std.os.Fd, mut pending: std.bytes.Bytes, deadline: u64) -> V2Head
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let start = 0u64
+    loop {
+        let end = std.bytes.find(pending, start, pending.len(), "\r\n\r\n")
+        if end > 65536 { fail v2_invalid("HTTP header too large") }
+        if end < pending.len() {
+            let raw = pending.to_str_range(0, end) ?? fail v2_invalid("invalid HTTP header")
+            pending.consume(end + 4)
+            return v2_parse_head(raw)?
+        }
+        start = pending.len().saturating_sub(3)
+        if !v2_read(fd, mut pending, deadline)? { fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant HTTP header" } }
+    }
+}
+
+priv fn v2_response(fd: std.os.Fd, timeout_ns: u64) -> HttpResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    let body = std.bytes.Bytes.new()
+    let head = v2_read_head(fd, mut body, deadline)?
+    let length = head.length ?? fail v2_invalid("missing Content-Length")
+    if length > V2_MAX_BYTES { fail v2_invalid("HTTP response too large") }
+    while body.len() < length {
+        if !v2_read(fd, mut body, deadline)? { fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant HTTP body" } }
+    }
+    body.resize(length, 0)
+    HttpResponse { status: head.status, body: move body }
+}
+
+pub fn v2_http_get(fd: std.os.Fd, host: str, path: str, timeout_ns: u64) -> HttpResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let request = v2_start("GET", host, path)?
+    request.push("Connection: close\r\n\r\n")
+    std.sys.Net.send(fd, request)?
+    v2_response(fd, timeout_ns)?
+}
+
+pub fn v2_http_post_json(fd: std.os.Fd, host: str, path: str, body_bytes: [u8], idempotency_key: Option<str>, timeout_ns: u64)
+    -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if body_bytes.len > V2_MAX_BYTES { fail v2_invalid("HTTP request too large") }
+    let request = v2_start("POST", host, path)?
+    request.push("Content-Type: application/json\r\nContent-Length: ${body_bytes.len}\r\n")
+    if idempotency_key is .Some(key) {
+        if key.len() > 128 || !v2_visible_ascii(key) { fail v2_invalid("invalid Idempotency-Key") }
+        request.push("Idempotency-Key: $key\r\n")
+    }
+    request.push("Connection: close\r\n\r\n")
+    std.sys.Net.send(fd, request)?
+    std.sys.Net.send(fd, body_bytes)?
+    v2_response(fd, timeout_ns)?
+}
+
+priv fn v2_random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.sys.IoError } {
+    try { std.sys.Random.bytes(n)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "Cant WebSocket key"),
+    }
+}
+
+pub fn v2_ws_handshake(fd: std.os.Fd, host: str, path: str, mut pending: std.bytes.Bytes, timeout_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let request = v2_start("GET", host, path)?
+    let key = std.enc.base64_str(v2_random(16)?, .Standard)
+    request.push("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    std.sys.Net.send(fd, request)?
+    let head = v2_read_head(fd, mut pending, std.sys.Clock.now().saturating_add(timeout_ns))?
+    let challenge = "${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let expected = std.enc.base64_str(std.crypto.sha1(challenge), .Standard)
+    if head.status != 101 || !head.websocket || !head.upgrade || (head.accept ?? "") != expected {
+        fail v2_invalid("WebSocket upgrade rejected")
+    }
+}
+
+priv fn v2_ws_header(mut out: std.bytes.Bytes, flags: u8, mask: u8, length: u64) {
+    out.push_byte(flags)
+    if length < 126 { out.push_byte(mask | length.to_u8()) }
+    else if length <= 65535 { out.push_byte(mask | 126); out.push_u16_be(length.to_u16()) }
+    else { out.push_byte(mask | 127); out.push_u64_be(length) }
+}
+
+priv fn v2_ws_send(fd: std.os.Fd, opcode: u8, payload: [u8])
+    needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    if payload.len > V2_MAX_BYTES || (opcode >= 8 && payload.len > 125) { fail v2_invalid("WebSocket payload too large") }
+    let key = v2_random(4)?
+    let frame = std.bytes.Bytes.with_capacity(14 + payload.len)
+    v2_ws_header(mut frame, 0x80 | opcode, 0x80, payload.len)
+    frame.push_bytes(key)
+    for i in 0..payload.len { frame.push_byte(payload[i] ^ key[i % 4]) }
+    std.sys.Net.send(fd, frame)?
+}
+
+pub fn v2_ws_send_text(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    std.bytes.validate_utf8(payload) ?? fail v2_invalid("invalid WebSocket text")
+    v2_ws_send(fd, 1, payload)?
+}
+
+pub fn v2_ws_send_pong(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    v2_ws_send(fd, 10, payload)?
+}
+
+pub fn v2_ws_send_close(fd: std.os.Fd) needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    v2_ws_send(fd, 8, "")?
+}
+
+priv fn v2_fill(fd: std.os.Fd, mut pending: std.bytes.Bytes, deadline: u64, count: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    while pending.len() < count {
+        if !v2_read(fd, mut pending, deadline)? { return false }
+    }
+    true
+}
+
+// On a read timeout put unfinished text back as a single non-final fragment.
+// A retry sees the same stream, minus control frames already handled.
+pub fn v2_ws_recv(fd: std.os.Fd, mut pending: std.bytes.Bytes, timeout_ns: u64, max_bytes: u64) -> WsFrame
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    let limit = std.num.min(max_bytes, V2_MAX_BYTES)
+    let text = std.bytes.Bytes.new()
+    let fragmented = false
+    errdefer {
+        if fragmented {
+            let saved = std.bytes.Bytes.new()
+            v2_ws_header(mut saved, 1, 0, text.len())
+            saved.push_bytes(text)
+            saved.push_bytes(pending)
+            pending = move saved
+        }
+    }
+    loop {
+        if !v2_fill(fd, mut pending, deadline, 2)? { return .Closed }
+        let flags = pending.view_of()[0]
+        let size = pending.view_of()[1]
+        let fin = (flags & 0x80) != 0
+        let opcode = flags & 15
+        if (flags & 0x70) != 0 || size >= 128 { fail v2_invalid("reserved bits or masked server frame") }
+        if opcode >= 8 && (!fin || size > 125) { fail v2_invalid("invalid WebSocket control frame") }
+        if opcode < 8 && opcode != (if fragmented { 0 } else { 1 }) { fail v2_invalid("unexpected WebSocket data frame") }
+        let start = if size == 126 { 4u64 } else if size == 127 { 10u64 } else { 2u64 }
+        if !v2_fill(fd, mut pending, deadline, start)? { return .Closed }
+        let length = if size == 126 { std.bytes.load_u16_be(pending, 2).to_u64() }
+            else if size == 127 { std.bytes.load_u64_be(pending, 2) } else { size.to_u64() }
+        if (size == 126 && length < 126) || (size == 127 && length <= 65535) { fail v2_invalid("noncanonical WebSocket length") }
+        if opcode < 8 && length > limit - text.len() { fail v2_invalid("WebSocket message too large") }
+        let end = start + length
+        if !v2_fill(fd, mut pending, deadline, end)? { return .Closed }
+        let payload = pending.view_range(start, end)
+        match opcode {
+            0 | 1 => {
+                text.push_bytes(payload)
+                fragmented = !fin
+            },
+            8 => {
+                if length == 1 { fail v2_invalid("invalid WebSocket close") }
+                if length > 2 { std.bytes.validate_utf8(payload[2..]) ?? fail v2_invalid("invalid WebSocket close reason") }
+                pending.consume(end)
+                // Acknowledge the peer's Close even if it already hung up.
+                let _ = v2_ws_send_close(fd) ?? ()
+                return .Closed
+            },
+            9 => v2_ws_send_pong(fd, payload)?,
+            10 => {},
+            _ => fail v2_invalid("unknown WebSocket opcode"),
+        }
+        pending.consume(end)
+        if opcode < 8 && fin {
+            std.bytes.validate_utf8(text) ?? fail v2_invalid("invalid WebSocket text")
+            return .Text(move text)
+        }
+    }
+}
+
+pub fn cant_endpoint(address: str) -> CantEndpoint fails { std.sys.IoError } {
+    if address.contains("://") { return CantEndpoint.parse_url(address)? }
+    .Unix(address.clone())
+}
+
+// One JSON document per RPC. Subscriptions own separate, persistent sockets.
+pub service Cant {
+    fn health(socket: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError };
+    fn exchange(socket: str, body: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError };
+}
+
+pub layer Cant.Live: Cant needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn health(socket: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+        let endpoint = cant_endpoint(socket)?
+        let fd = endpoint.connect(timeout_ns)?
+        defer std.sys.Net.close_quiet(move fd)
+        let reply = v2_http_get(fd, endpoint.host_header(), endpoint.path(ENDPOINT_HEALTH), timeout_ns)?
+        if reply.status != 200 { fail v2_invalid("health HTTP ${reply.status}") }
+        move reply.body
+    }
+
+    fn exchange(socket: str, body: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+        let endpoint = cant_endpoint(socket)?
+        let fd = endpoint.connect(timeout_ns)?
+        defer std.sys.Net.close_quiet(move fd)
+        let key = v2_idempotency_key()?
+        let reply = v2_http_post_json(fd, endpoint.host_header(), endpoint.path(ENDPOINT_RPC), body, .Some(key), timeout_ns)?
+        // Domain and protocol errors use the same typed DaemonResponse.
+        match reply.status {
+            200 | 400 | 409 | 413 => move reply.body,
+            _ => fail v2_invalid("RPC HTTP ${reply.status}"),
+        }
+    }
+}

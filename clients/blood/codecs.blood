@@ -1,0 +1,80 @@
+namespace cant_client
+
+// An Option<Option<str>> loses the distinction between missing and null on decode.
+// Only private generated chunks store JSON text. The public request is fully typed.
+@derive(Eq)
+pub enum StringPatch { Keep, Clear, Set(str) }
+
+fn StringPatch.encode(patch: StringPatch) -> str {
+    match patch {
+        .Keep => "",
+        .Clear => "null",
+        .Set(value) => std.json.encode(value),
+    }
+}
+
+fn StringPatch.decode(raw: str) -> StringPatch fails { std.json.Bad } {
+    if raw.is_empty() { return .Keep }
+    match std.json.decode<Option<str>>(raw)? {
+        .None => .Clear,
+        .Some(value) => .Set(value.clone()),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct DisplayRange { start: u64, end: u64 }
+
+// Blood arrays do not implement Json. Read exactly two offsets, without allocating a Vec.
+priv fn expect(bytes: [u8], mut at: u64, token: std.json.Token, expected: str) fails { std.json.Bad } {
+    let start = at
+    let found = std.json.lex(bytes, mut at)
+    if found != token { fail std.json.Bad { at: start, expected: expected.clone(), found } }
+}
+
+impl std.Json for DisplayRange {
+    fn to_json(x: DisplayRange, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json(x.start, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(x.end, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> DisplayRange fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DisplayRange fails { std.json.Bad } {
+        if depth >= std.json.MAX_DEPTH { fail std.json.Bad { at, expected: "shallower array", found: .OpenList } }
+        expect(bytes, mut at, .OpenList, "[")?
+        let start: u64 = std.Json.from_json_at(bytes, mut at, depth + 1)?
+        expect(bytes, mut at, .Comma, ",")?
+        let end: u64 = std.Json.from_json_at(bytes, mut at, depth + 1)?
+        expect(bytes, mut at, .CloseList, "]")?
+        DisplayRange { start, end }
+    }
+    fn absent() -> DisplayRange fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "[start,end]", found: .Missing }
+    }
+}
+
+// Serde external newtype variants are single-key objects, with an unwrapped payload.
+fn external_tag(bytes: [u8], mut at: u64, depth: u64) -> str fails { std.json.Bad } {
+    if depth >= std.json.MAX_DEPTH { fail std.json.Bad { at, expected: "shallower object", found: .Open } }
+    expect(bytes, mut at, .Open, "{")?
+    let tag: str = std.Json.from_json_at(bytes, mut at, depth + 1)?
+    expect(bytes, mut at, .Colon, ":")?
+    move tag
+}
+
+fn external_payload<T: std.Json>(bytes: [u8], mut at: u64, depth: u64) -> T fails { std.json.Bad } {
+    let value: T = std.Json.from_json_at(bytes, mut at, depth + 1)?
+    expect(bytes, mut at, .Close, "}")?
+    move value
+}
+
+fn write_external<T: std.Json>(tag: str, value: T, mut out: [u8], mut at: u64) {
+    std.json.put(mut out, mut at, "{")
+    std.Json.to_json(tag, mut out, mut at)
+    std.json.put(mut out, mut at, ":")
+    std.Json.to_json(value, mut out, mut at)
+    std.json.put(mut out, mut at, "}")
+}

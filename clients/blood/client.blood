@@ -1,0 +1,185 @@
+namespace cant_client
+
+/// A Unix socket path or HTTP base URL and the session used by scoped RPCs.
+/// Git consumers grant .Env, .Net, .Clock and .Random and provide { std.sys.Host, Cant.Live }.
+pub struct Client { socket: str, session: str }
+
+// A fetched package cannot query the machine directly. An unnamed Unix pair
+// reports our effective uid through the caller's Unix service instead.
+priv fn local_uid() -> u32 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move a)
+    defer std.sys.Net.close_quiet(move b)
+    std.sys.Unix.peer(a)?.uid()
+}
+
+pub fn local_client() -> Client needs { std.sys.Env, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let path = std.sys.Env.var("CANT_URL") ?? ""
+    if path.trim().is_empty() { path = std.sys.Env.var("CANT_SOCKET") ?? "" }
+    if path.trim().is_empty() {
+        let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+        path = if runtime.trim().is_empty() {
+            let uid = local_uid()?
+            let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            "$tmp/cant-$uid.sock"
+        } else { "$runtime/cant.sock" }
+    }
+    let session = std.sys.Env.var("CANT_SESSION_ID") ?? "cant-client"
+    Client { socket: move path, session: move session }
+}
+
+pub fn Client.endpoint(client: Client) -> CantEndpoint fails { std.sys.IoError } {
+    cant_endpoint(client.socket)?
+}
+
+pub enum ClientError {
+    Io(std.sys.IoError), Malformed, Unexpected(str), Daemon(str),
+}
+
+const RPC_TIMEOUT_NS: u64 = 5_000_000_000
+const SLOW_TIMEOUT_NS: u64 = 30_000_000_000
+
+fn decode<T: std.Json>(body: std.bytes.Bytes) -> T fails { ClientError } {
+    std.json.decode_bytes<T>(body) ?? fail .Malformed
+}
+
+pub fn Client.health(client: Client, timeout_ns: u64 = RPC_TIMEOUT_NS) -> HealthResponse
+    needs { Cant } fails { ClientError } {
+    let body = try { Cant.health(client.socket, timeout_ns)? } catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }),
+    }
+    decode<HealthResponse>(body)?
+}
+
+// Raw RPC preserves DaemonResponse.Error. Convenience calls lift it into ClientError.
+pub fn Client.exchange(client: Client, request: DaemonRequest, timeout_ns: u64 = RPC_TIMEOUT_NS) -> DaemonResponse
+    needs { Cant } fails { ClientError } {
+    let body = try { Cant.exchange(client.socket, std.json.encode(request), timeout_ns)? } catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }),
+    }
+    decode<DaemonResponse>(body)?
+}
+
+fn Client.rpc(client: Client, request: DaemonRequest, timeout_ns: u64 = RPC_TIMEOUT_NS) -> DaemonResponse
+    needs { Cant } fails { ClientError } {
+    let reply = client.exchange(request, timeout_ns)?
+    if reply is .Error { message } { fail .Daemon(message.clone()) }
+    move reply
+}
+
+pub fn Client.status(client: Client) -> DaemonStatusSnapshot needs { Cant } fails { ClientError } {
+    let .Status { status } = client.rpc(.Status)? else { fail .Unexpected("status") }
+    move status
+}
+
+pub fn Client.channels(client: Client, include_closed: bool = false) -> Vec<ChannelSummary>
+    needs { Cant } fails { ClientError } {
+    let reply = client.rpc(.ListChannels { session_id: .Some(client.session.clone()), include_closed })?
+    let .Channels { channels } = move reply else { fail .Unexpected("channels") }
+    move channels
+}
+
+pub fn Client.sessions(client: Client) -> Vec<SessionSummary> needs { Cant } fails { ClientError } {
+    let .Sessions { sessions, .. } = client.rpc(.ListSessions)? else { fail .Unexpected("sessions") }
+    move sessions
+}
+
+// Request builders are pure so a worker can use its own dialer or send them over WebSocket.
+pub fn Client.read_channel_request(client: Client, channel: str, limit: u64 = 50) -> DaemonRequest {
+    .ChannelRead { channel: channel.clone(), session_id: .Some(client.session.clone()), limit }
+}
+
+pub fn Client.send_channel_request(client: Client, target: str, body: str) -> DaemonRequest {
+    .ChannelSend { target: target.clone(), session_id: .Some(client.session.clone()), body: body.clone() }
+}
+
+pub fn Client.read_channel(client: Client, channel: str, limit: u64 = 50) -> (ChannelSummary, Vec<ChannelMessage>)
+    needs { Cant } fails { ClientError } {
+    let reply = client.rpc(client.read_channel_request(channel, limit))?
+    let .ChannelMessages { channel: summary, messages } = move reply else { fail .Unexpected("channel_messages") }
+    (move summary, move messages)
+}
+
+pub fn Client.send_channel(client: Client, target: str, body: str) -> ChannelMessage
+    needs { Cant } fails { ClientError } {
+    let reply = client.rpc(client.send_channel_request(target, body))?
+    let .ChannelSent { message, .. } = move reply else { fail .Unexpected("channel_sent") }
+    move message
+}
+
+pub fn Client.start_session(client: Client, driver: str, cwd: str, channel: Option<str> = .None) -> SessionSummary
+    needs { Cant } fails { ClientError } {
+    let reply = client.rpc(.SessionStart { driver: driver.clone(), cwd: cwd.clone(), channel: channel.clone() }, SLOW_TIMEOUT_NS)?
+    let .SessionStarted { session } = move reply else { fail .Unexpected("session_started") }
+    move session
+}
+
+pub fn Client.start_session_pooled(client: Client, driver: str, cwd: str, workspace: WorkspaceOptions,
+    channel: Option<str> = .None) -> SessionSummary needs { Cant } fails { ClientError } {
+    let reply = client.rpc(.SessionStartPooled {
+        driver: driver.clone(), cwd: cwd.clone(), channel: channel.clone(), workspace: workspace.clone(),
+    }, SLOW_TIMEOUT_NS)?
+    let .SessionStarted { session } = move reply else { fail .Unexpected("session_started") }
+    move session
+}
+
+pub fn Client.workspace_pool(client: Client, request: PoolRequest) -> PoolReply needs { Cant } fails { ClientError } {
+    let response = client.rpc(.WorkspacePool { request: request.clone() }, SLOW_TIMEOUT_NS)?
+    let .WorkspacePool { reply } = move response else { fail .Unexpected("workspace_pool") }
+    move reply
+}
+
+pub fn Client.skills(client: Client, scope: SkillScope, cwd: str) -> Vec<SkillCatalogEntry>
+    needs { Cant } fails { ClientError } {
+    let response = client.rpc(.Skills {
+        session_id: client.session.clone(), request: .List { scope: scope.clone(), cwd: cwd.clone() },
+    })?
+    let .SkillCatalog { entries } = move response else { fail .Unexpected("skill_catalog") }
+    move entries
+}
+
+pub fn Client.documents(client: Client, channel: str, request: DocumentRequest) -> DocumentReply
+    needs { Cant } fails { ClientError } {
+    let response = client.rpc(.RoomDocument {
+        channel_id: channel.clone(), session_id: client.session.clone(), request: request.clone(),
+    })?
+    let .RoomDocument { reply, .. } = move response else { fail .Unexpected("room_document") }
+    move reply
+}
+
+pub fn Client.models(client: Client, refresh: bool = false) -> Vec<CatalogModel> needs { Cant } fails { ClientError } {
+    let .ModelsList { models } = client.rpc(.ModelsList { refresh }, SLOW_TIMEOUT_NS)? else { fail .Unexpected("models_list") }
+    move models
+}
+
+pub linear struct Subscription { fd: std.os.Fd, pending: std.bytes.Bytes }
+
+pub fn Client.subscribe(client: Client, frame: WsClientFrame, timeout_ns: u64 = RPC_TIMEOUT_NS) -> Subscription
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let endpoint = client.endpoint()?
+    let fd = endpoint.connect(timeout_ns)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let pending = std.bytes.Bytes.new()
+    v2_ws_handshake(fd, endpoint.host_header(), endpoint.path(ENDPOINT_WS), mut pending, timeout_ns)?
+    v2_ws_send_text(fd, std.json.encode(frame))?
+    Subscription { fd: move fd, pending: move pending }
+}
+
+pub fn Subscription.send(sub: Subscription, frame: WsClientFrame)
+    needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    v2_ws_send_text(sub.fd, std.json.encode(frame))?
+}
+
+pub fn Subscription.receive(mut sub: Subscription, timeout_ns: u64) -> Option<WsServerFrame>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.json.Bad } {
+    let frame = v2_ws_recv(sub.fd, mut sub.pending, timeout_ns, V2_MAX_BYTES)?
+    match frame {
+        .Closed => .None,
+        .Text(bytes) => .Some(std.json.decode_bytes<WsServerFrame>(bytes)?),
+    }
+}
+
+pub fn Subscription.close(move sub: Subscription) needs { std.sys.Net } {
+    let Subscription { fd, .. } = move sub
+    std.sys.Net.close_quiet(move fd)
+}

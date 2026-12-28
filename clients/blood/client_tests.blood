@@ -1,0 +1,255 @@
+namespace cant_client
+
+fn round_trip<T: std.Json>(value: T) -> str fails { std.json.Bad } {
+    let text = std.json.encode(value)
+    let decoded = std.json.decode<T>(text)?
+    assert std.json.encode(decoded) == text
+    move text
+}
+
+test "group patch keeps clears and sets" {
+    let keep = round_trip(DaemonRequest.ChannelUpdate { channel: "demo" })?
+    assert !keep.contains("group")
+    let clear = round_trip(DaemonRequest.ChannelUpdate { channel: "demo", group: .Clear })?
+    assert clear.contains("\"group\":null")
+    let set = round_trip(DaemonRequest.ChannelUpdate { channel: "demo", group: .Set("x") })?
+    assert set.contains("\"group\":\"x\"")
+}
+
+test "group patch rejects non-string values" {
+    let bad = try std.json.decode<DaemonRequest>("{\"channel\":\"demo\",\"group\":false,\"type\":\"channel_update\"}")
+    assert bad is .Err(_)
+}
+
+test "required nullable backend guest" {
+    let inherit = round_trip(BackendChange.Channel { guest: .None })?
+    assert inherit == "{\"kind\":\"channel\",\"guest\":null}"
+    let set = round_trip(BackendChange.Channel { guest: .Some(.Janet) })?
+    assert set.contains("\"guest\":\"janet\"")
+    let missing = try std.json.decode<BackendChange>("{\"kind\":\"channel\"}")
+    assert missing is .Err(_)
+}
+
+test "shared binding metadata on both flattened variants" {
+    let value = round_trip(RoomBinding.Value {
+        key: "demo/data", owner_handle: "demo", owner_session_id: "demo", rev: 1, updated_ms: 20,
+        shape: "bool", value: .Bool(true), doc: .Some("A flag"),
+    })?
+    assert value.contains("\"ownerSessionId\":\"demo\"")
+    assert value.contains("\"value\":true")
+    let function = round_trip(RoomBinding.Fn {
+        key: "demo/identity", owner_handle: "demo", owner_session_id: "demo", rev: 2, updated_ms: 30,
+        shape: "fn", source: "(fn [x] x)", params: ["x"],
+    })?
+    assert function.contains("\"kind\":\"fn\"")
+    assert function.contains("\"language\":\"janet\"")
+}
+
+test "display offsets are pairs and absent fields are never null" {
+    let text = round_trip(DisplayNode { kind: .Text, span: DisplayRange { start: 2, end: 5 } })?
+    assert text == "{\"kind\":\"text\",\"span\":[2,5]}"
+    let bad = try std.json.decode<DisplayRange>("[0,1,2]")
+    assert bad is .Err(_)
+}
+
+test "external newtype enums have unwrapped payloads" {
+    assert round_trip(SkillScope.Room("demo"))? == "{\"room\":\"demo\"}"
+    assert round_trip(SkillScope.Workspace("/workspace/demo"))? == "{\"workspace\":\"/workspace/demo\"}"
+    assert round_trip(DeliveryOutcome.Managed(.Enqueued))? == "{\"managed\":{\"kind\":\"enqueued\"}}"
+    assert round_trip(DeliveryOutcome.Unmanaged(.Pushed))? == "{\"unmanaged\":\"pushed\"}"
+    let both = try std.json.decode<SkillScope>("{\"room\":\"demo\",\"workspace\":\"demo\"}")
+    assert both is .Err(_)
+}
+
+test "transparent ids documented units and keyword fields" {
+    assert round_trip(ReplLaunchId { value: "launch" })? == "\"launch\""
+    assert round_trip(ReplRouteEpoch { value: "route" })? == "\"route\""
+    assert round_trip(ContextUsageSource.Estimated)? == "\"estimated\""
+    let restore = round_trip(DocumentRequest.Restore { id: "note", expected: 2, r#from: 1 })?
+    assert restore.contains("\"from\":1")
+}
+
+fn demo_snapshot() -> PoolSnapshot {
+    PoolSnapshot {
+        epoch: "epoch", rev: 7, repos: [],
+        unavailable_repos: [UnavailableRepo { repo: "/workspace/demo", reason: "offline" }],
+    }
+}
+
+test "all pool operations" {
+    let requests: Vec<PoolRequest> = [
+        .List {}, .Acquire { repo: "demo", ttl_ms: .Some(1000) },
+        .Renew { slot_id: "slot", lease_id: "example", ttl_ms: 1000 }, .Release { slot_id: "slot" },
+        .Land { slot_id: "slot", expected_version: 2 }, .Discard { slot_id: "slot", expected_version: 2, confirm: true },
+        .Reset { slot_id: "slot", expected_version: 2, confirmed: true }, .Refresh { slot_id: "slot" },
+        .UpsertRepo { repo: "demo", slots: .Some(2) }, .RemoveRepo { repo: "demo" },
+        .EditSlot { slot_id: "slot", expected_version: 2, task: .Some("demo") },
+        .RemoveSlot { slot_id: "slot", expected_version: 2, confirm: true }, .Diff { slot_id: "slot", max_bytes: .Some(1024) },
+    ]
+    for request in requests { assert round_trip(request)?.contains("\"op\":") }
+}
+
+test "all pool replies" {
+    let replies: Vec<PoolReply> = [
+        .Snapshot { snapshot: demo_snapshot() },
+        .Granted { grant: LeaseGrant { slot_id: "slot", lease_id: "example", path: "/workspace/demo", base_rev: "base", env: Map.new() } },
+        .Updated { slot: SlotSummary { id: "slot", path: "/workspace/demo", version: 3, busy: false, sccache: .Off, state: .Idle } },
+        .Diff { slot_id: "slot", base_ref: "main", stat: "", diff: "", truncated: false },
+        .Failed { code: .Busy, message: "occupied" },
+    ]
+    for reply in replies { assert round_trip(reply)?.contains("\"kind\":") }
+    assert round_trip(demo_snapshot())?.contains("\"unavailableRepos\":[")
+}
+
+fn demo_health() -> HealthResponse {
+    HealthResponse {
+        protocol: PROTOCOL_V2, version: "demo", pid: 1, epoch: "epoch", earliest_seq: 1, latest_seq: 7,
+        languages: ["janet"], drivers: ["demo"],
+    }
+}
+
+test "health and RPC roots include flattened REPL replies" {
+    assert round_trip(demo_health())?.contains("\"protocol\":2")
+    let pooled = round_trip(DaemonRequest.SessionStartPooled {
+        cwd: "/workspace/demo", driver: "demo", workspace: WorkspaceOptions { base_ref: .Some("main") },
+    })?
+    assert pooled.contains("\"type\":\"session_start_pooled\"")
+    assert pooled.contains("\"workspace\":{\"baseRef\":\"main\",\"task\":null}")
+    let response = round_trip(DaemonResponse.Repl { payload: ReplToolResponse {
+        workspace_id: "demo", generation: 1, status: "ok", is_error: false, text: "done",
+    } })?
+    assert !response.contains("payload")
+    assert response.contains("\"workspaceId\":\"demo\"")
+    assert round_trip(DaemonResponse.Ok)? == "{\"type\":\"ok\"}"
+}
+
+test "websocket sync defaults event and request envelopes" {
+    let sync = std.json.decode<WsClientFrame>("{\"kind\":\"sync\"}")?
+    assert round_trip(sync)?.contains("\"include_channels\":true")
+    let event = DaemonEvent.WorkspacePoolUpdated { snapshot: demo_snapshot() }
+    assert round_trip(event)?.contains("\"event\":\"workspace_pool_updated\"")
+    assert round_trip(WsServerFrame.Event { event: move event, seq: .Some(7) })?.contains("\"seq\":7")
+    assert round_trip(WsClientFrame.Request { id: "q", request: .Ping })?.contains("\"type\":\"ping\"")
+    assert round_trip(WsServerFrame.Response { id: "q", response: .Ok })?.contains("\"type\":\"ok\"")
+}
+
+fn json_bytes<T: std.Json>(value: T) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(std.json.encode(value))
+    move bytes
+}
+
+layer Cant.Scripted: Cant {
+    fn health(socket: str, timeout_ns: u64) -> std.bytes.Bytes {
+        json_bytes(demo_health())
+    }
+    fn exchange(socket: str, body: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+        let request = std.json.decode<DaemonRequest>(body) ?? fail v2_invalid("invalid test request")
+        let response: DaemonResponse = match request {
+            .ListChannels { session_id: .Some(id), include_closed: false } if id == "demo" => .Channels { channels: [] },
+            .ListSessions => .Sessions { sessions: [] },
+            .ModelsList { refresh: true } => .ModelsList { models: [] },
+            .WorkspacePool { request: .List { .. } } => .WorkspacePool { reply: .Snapshot { snapshot: demo_snapshot() } },
+            .Skills { request: .List { scope: .Room(id), .. }, .. } if id == "room" => .SkillCatalog { entries: [] },
+            .Status => .Ok,
+            _ => .Error { message: "denied" },
+        }
+        json_bytes(response)
+    }
+}
+
+test "typed calls and failures with scripted transport" {
+    provide { Cant.Scripted } {
+        let client = Client { socket: "/workspace/demo/cant.sock", session: "demo" }
+        assert client.health()?.protocol == PROTOCOL_V2
+        assert client.channels()?.is_empty()
+        assert client.sessions()?.is_empty()
+        assert client.models(true)?.is_empty()
+        assert client.skills(.Room("room"), "/workspace/demo")?.is_empty()
+        assert client.workspace_pool(.List {})? is .Snapshot { .. }
+        assert client.exchange(.Ping)? is .Error { .. }
+        let unexpected = try client.status()
+        assert unexpected is .Err(.Unexpected("status"))
+        let denied = try client.send_channel("demo", "hello")
+        assert denied is .Err(.Daemon("denied"))
+    }
+}
+
+test "URL bases retain IPv6 brackets and reject credentials and query" {
+    let endpoint = CantEndpoint.parse_url("http://[::1]:7420/api/")?
+    assert endpoint.host_header() == "[::1]:7420"
+    assert endpoint.path(ENDPOINT_RPC) == "/api/v2/rpc"
+    assert CantEndpoint.parse_url("http://localhost")?.path(ENDPOINT_HEALTH) == "/v2/health"
+    for raw in ["https://localhost", "http://localhost:0", "http://user@localhost", "http://localhost/?q=1"] {
+        let result = try CantEndpoint.parse_url(raw)
+        assert result is .Err(_)
+    }
+}
+
+test "bounded fragmented websocket text and invalid server mask" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move fd)
+        defer std.sys.Net.close_quiet(move peer)
+        let pending = std.bytes.Bytes.new()
+        let fragments: Vec<u8> = [1, 2, 'h', 'e', 0x80, 3, 'l', 'l', 'o']
+        std.sys.Net.send(peer, fragments)?
+        let .Text(text) = v2_ws_recv(fd, mut pending, 1_000_000_000, 5)? else { fail v2_invalid("expected text") }
+        assert text.to_str()? == "hello"
+        assert pending.is_empty()
+        pending.push_byte(0x81)
+        pending.push_byte(0x80)
+        let masked = try v2_ws_recv(fd, mut pending, 0, 5)
+        assert masked is .Err(_)
+    }
+}
+
+test "client text frames use a mask and extended lengths" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move fd)
+        defer std.sys.Net.close_quiet(move peer)
+        let payload = std.bytes.Bytes.new()
+        payload.resize(126, 42)
+        v2_ws_send_text(fd, payload)?
+        let bytes = std.bytes.Bytes.new()
+        while bytes.len() < 134 {
+            if std.sys.Net.recv(peer, mut bytes)? == 0 { fail v2_invalid("short frame") }
+        }
+        let frame = bytes.view_of()
+        assert frame[0] == 0x81 && frame[1] == 0xfe && frame[2] == 0 && frame[3] == 126
+        for i in 0..126 { assert (frame[8 + i] ^ frame[4 + i % 4]) == 42 }
+    }
+}
+
+test "HTTP response framing over a Unix stream" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move fd)
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")?
+        let reply = v2_http_get(fd, "localhost", ENDPOINT_HEALTH, 1_000_000_000)?
+        assert reply.status == 200 && reply.body.to_str()? == "{}"
+        let request = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut request)?
+        assert request.to_str()?.starts_with("GET /v2/health HTTP/1.1\r\n")
+    }
+}
+
+test "client resolves local socket and explicit endpoint overrides" {
+    provide { std.sys.Env.Test, std.sys.Net.Live, std.sys.Unix.Live } {
+        std.sys.Env.TestControl.set("TMPDIR", "/workspace/demo")
+        let fallback = local_client()?
+        assert fallback.socket.starts_with("/workspace/demo/cant-") && fallback.socket.ends_with(".sock")
+        std.sys.Env.TestControl.set("XDG_RUNTIME_DIR", "/workspace/demo/run")
+        assert local_client()?.socket == "/workspace/demo/run/cant.sock"
+        std.sys.Env.TestControl.set("CANT_SOCKET", "/workspace/demo/custom.sock")
+        assert local_client()?.socket == "/workspace/demo/custom.sock"
+        std.sys.Env.TestControl.set("CANT_URL", "http://localhost:7420")
+        std.sys.Env.TestControl.set("CANT_SESSION_ID", "demo")
+        let client = local_client()?
+        assert client.endpoint()? is .Http { port: 7420, .. }
+        assert client.session == "demo"
+        assert !client.send_channel_request("demo", "hello").is_ws_only()
+    }
+}
