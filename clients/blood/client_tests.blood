@@ -108,6 +108,17 @@ fn demo_health() -> HealthResponse {
     }
 }
 
+test "RPC flags omit false unless the schema specifies a default" {
+    assert round_trip(DaemonRequest.ChannelOpen {})? == "{\"type\":\"channel_open\"}"
+    let ephemeral = round_trip(DaemonRequest.ChannelOpen { ephemeral: true })?
+    assert ephemeral == "{\"type\":\"channel_open\",\"ephemeral\":true}"
+    let drain = round_trip(DaemonRequest.DrainShutdown { drain_ms: 20, restart: true })?
+    assert drain.contains("\"restart\":true") && !drain.contains("force")
+    let pong = round_trip(DaemonResponse.Pong { version: "demo", pid: 1, languages: [], drivers: [] })?
+    assert !pong.contains("supervised")
+    assert round_trip(demo_health())?.contains("\"supervised\":false")
+}
+
 test "health and RPC roots include flattened REPL replies" {
     assert round_trip(demo_health())?.contains("\"protocol\":2")
     let pooled = round_trip(DaemonRequest.SessionStartPooled {
