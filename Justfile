@@ -23,7 +23,10 @@ test *args:
 skills-check:
     python3 scripts/skills.py --check
 
-ci: fmt-check lint test skills-check
+blood-client-check:
+    python3 scripts/gen-blood-client.py --check
+
+ci: fmt-check lint test skills-check blood-client-check
 
 # Requires Bun. Build all runners and exercise the registered guests on private daemons.
 guest-check:
