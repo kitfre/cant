@@ -1,7 +1,7 @@
 //! Protocol v2 HTTP health and RFC 6455 WebSocket frame envelopes.
 
 use super::rpc::default_true;
-use super::{DaemonEvent, DaemonRequest, DaemonResponse, ExternalWorkerSpec};
+use super::{AgentRole, Backend, DaemonEvent, DaemonRequest, DaemonResponse, ExternalWorkerSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -159,6 +159,14 @@ pub enum WsServerFrame {
         used_tokens: u64,
         effective_window: u64,
         threshold: u8,
+    },
+    GuestPolicyV1 {
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<String>,
+        role: AgentRole,
+        driver: String,
+        available: Vec<Backend>,
     },
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]

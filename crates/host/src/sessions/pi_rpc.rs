@@ -535,6 +535,7 @@ impl PiRpcProcess {
             stop_reason: "end_turn".to_string(),
             cancelled_sent: false,
             last_exact: None,
+            turn_usage: crate::usage_log::TurnTokenUsage::default(),
             thoughts: ThoughtBurstTracker::new(turn_seq),
         };
 
@@ -604,6 +605,7 @@ impl PiRpcProcess {
                             let final_text = state.assistant_text;
                             let final_stop_reason = state.stop_reason;
                             let final_error = state.turn_error;
+                            let final_usage = state.turn_usage;
                             if self.supports_session_stats {
                                 match self.query_session_stats(turn_seq, state.last_exact, stop, &mut on_event).await {
                                     PiStatsContextOutcome::Usage(usage) => {
@@ -614,6 +616,9 @@ impl PiRpcProcess {
                                     }
                                     PiStatsContextOutcome::Ignore => {}
                                 }
+                            }
+                            if final_usage.has_activity() {
+                                on_event(SessionEvent::TurnTokenUsage(final_usage));
                             }
                             on_event(SessionEvent::TurnComplete {
                                 assistant_text: final_text,
@@ -724,6 +729,9 @@ impl PiRpcProcess {
                         on_event,
                     ) {
                         state.last_exact = None;
+                    }
+                    if let Some(billed) = parse_pi_turn_token_usage(&msg["usage"]) {
+                        state.turn_usage.saturating_add_assign(billed);
                     }
                     if !matches!(msg["stopReason"].as_str(), Some("aborted" | "error")) {
                         if let Some(w) =
@@ -1106,6 +1114,7 @@ struct PiTurnState {
     stop_reason: String,
     cancelled_sent: bool,
     last_exact: Option<PiExact>,
+    turn_usage: crate::usage_log::TurnTokenUsage,
     thoughts: ThoughtBurstTracker,
 }
 
@@ -1181,6 +1190,73 @@ pub(super) enum PiStatsContextOutcome {
 
 /// Active context tokens from a single Pi assistant `message_end` usage block.
 /// Matches Pi's `calculateContextTokens`: `totalTokens || input + output + cacheRead + cacheWrite`.
+pub(super) fn parse_pi_turn_token_usage(usage: &Value) -> Option<crate::usage_log::TurnTokenUsage> {
+    if !usage.is_object() {
+        return None;
+    }
+    let input = json_u64_field(usage, &["input", "inputTokens", "input_tokens"]).unwrap_or(0);
+    let output = json_u64_field(usage, &["output", "outputTokens", "output_tokens"]).unwrap_or(0);
+    let thinking = json_u64_field(
+        usage,
+        &[
+            "thinking",
+            "thinkingTokens",
+            "thinking_tokens",
+            "reasoning",
+            "reasoningTokens",
+            "reasoning_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let cache_read = json_u64_field(
+        usage,
+        &[
+            "cacheRead",
+            "cache_read",
+            "cacheReadTokens",
+            "cache_read_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let cache_write = json_u64_field(
+        usage,
+        &[
+            "cacheWrite",
+            "cache_write",
+            "cacheWriteTokens",
+            "cache_write_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let total = json_u64_field(usage, &["totalTokens", "total_tokens"])
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| {
+            input
+                .saturating_add(output)
+                .saturating_add(thinking)
+                .saturating_add(cache_read)
+                .saturating_add(cache_write)
+        });
+    let cost_usd = usage
+        .get("cost")
+        .and_then(|c| {
+            c.get("total")
+                .and_then(Value::as_f64)
+                .or_else(|| c.as_f64())
+        })
+        .filter(|c| c.is_finite() && *c >= 0.0);
+    let parsed = crate::usage_log::TurnTokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        thinking_tokens: thinking,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        total_tokens: total,
+        cost_usd,
+    };
+    parsed.has_activity().then_some(parsed)
+}
+
 pub(super) fn parse_pi_message_usage_tokens(usage: &Value) -> Option<u64> {
     if !usage.is_object() {
         return None;
@@ -1514,5 +1590,38 @@ mod tests {
         );
         pi.shutdown().await;
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn pi_turn_token_usage_sums_multi_step_assistant_messages() {
+        let mut total = crate::usage_log::TurnTokenUsage::default();
+        let step1 = parse_pi_turn_token_usage(&json!({
+            "input": 1000,
+            "output": 150,
+            "cacheRead": 400,
+            "cacheWrite": 50,
+            "totalTokens": 1600,
+            "cost": { "total": 0.002 }
+        }))
+        .unwrap();
+        let step2 = parse_pi_turn_token_usage(&json!({
+            "input": 1200,
+            "output": 250,
+            "thinking": 80,
+            "cacheRead": 600,
+            "cacheWrite": 0,
+            "totalTokens": 2130,
+            "cost": { "total": 0.003 }
+        }))
+        .unwrap();
+        total.saturating_add_assign(step1);
+        total.saturating_add_assign(step2);
+        assert_eq!(total.input_tokens, 2200);
+        assert_eq!(total.output_tokens, 400);
+        assert_eq!(total.thinking_tokens, 80);
+        assert_eq!(total.cache_read_tokens, 1000);
+        assert_eq!(total.cache_write_tokens, 50);
+        assert_eq!(total.total_tokens, 3730);
+        assert!((total.cost_usd.unwrap() - 0.005).abs() < 1e-9);
     }
 }

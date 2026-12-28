@@ -6,7 +6,7 @@ use crate::capability::{
     CapabilityMeta,
 };
 use async_trait::async_trait;
-use cant_protocol::daemon::AgentRole;
+use cant_protocol::daemon::{AgentRole, Backend};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -45,6 +45,19 @@ impl Capability for SessionsStart {
             Some(r) if r.eq_ignore_ascii_case("steward") => AgentRole::Steward,
             _ => AgentRole::Peer,
         };
+        let guest = match opt_str(&args, "guest") {
+            Some(raw) => Some(
+                serde_json::from_value::<Backend>(Value::String(raw.to_string())).map_err(
+                    |_| {
+                        CapabilityError::invalid_args(
+                            "sessions/start",
+                            "guest must be 'janet' or 'psychoscript'",
+                        )
+                    },
+                )?,
+            ),
+            None => None,
+        };
         let opts = StartSessionOpts {
             workbench_skills: None,
             driver,
@@ -55,6 +68,7 @@ impl Capability for SessionsStart {
             parent_session_id: (!ctx.session_id.trim().is_empty()).then(|| ctx.session_id.clone()),
             system_prompt: opt_str(&args, "systemPrompt").map(ToString::to_string),
             role,
+            guest,
         };
         let summary = if let Some(workspace) = args.get("workspace") {
             if crate::capability::is_path_disabled(
@@ -75,6 +89,7 @@ impl Capability for SessionsStart {
         } else {
             ctx.sessions
                 .start_with_admission(opts, SessionAdmission::Agent)
+                .await
         }
         .map_err(|e| CapabilityError::exec("SessionError", e))?;
         serde_json::to_value(summary)
@@ -558,7 +573,8 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string", "description": "Optional channel ID or #room name to bind this session to (omit for headless worker)." },
                     "handle": { "type": "string", "description": "Optional peer handle." },
                     "systemPrompt": { "type": "string", "description": "Optional persona or task instructions prepended to the session." },
-                    "role": { "type": "string", "description": "Optional role ('peer' or 'steward')." }
+                    "role": { "type": "string", "description": "Optional role ('peer' or 'steward')." },
+                    "guest": { "type": "string", "enum": ["janet", "psychoscript"], "description": "Optional explicit REPL guest backend override ('janet' or 'psychoscript')." }
                 }
             }),
             result_schema: session_summary_schema(),

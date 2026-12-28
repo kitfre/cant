@@ -757,6 +757,7 @@ pub(crate) async fn dispatch_rpc<'a>(
             system_prompt,
             role,
             workbench_skills,
+            guest,
         } => match manager
             .sessions()
             .start_session(crate::sessions::StartSessionOpts {
@@ -769,6 +770,7 @@ pub(crate) async fn dispatch_rpc<'a>(
                 parent_session_id,
                 system_prompt,
                 role,
+                guest,
             })
             .await
         {
@@ -786,6 +788,7 @@ pub(crate) async fn dispatch_rpc<'a>(
             system_prompt,
             role,
             workbench_skills,
+            guest,
         } => match manager
             .sessions()
             .start_pooled(
@@ -799,6 +802,7 @@ pub(crate) async fn dispatch_rpc<'a>(
                     parent_session_id,
                     system_prompt,
                     role,
+                    guest,
                 },
                 workspace,
                 crate::comms::SessionAdmission::LocalAdmin,

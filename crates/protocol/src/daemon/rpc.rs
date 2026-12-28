@@ -333,6 +333,9 @@ pub enum DaemonRequest {
         /// Trusted workbench snapshot for this room. Omit to reuse, send [] to clear.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workbench_skills: Option<Vec<String>>,
+        /// Optional explicit REPL guest backend override for this session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest: Option<Backend>,
     },
     SessionStartPooled {
         workspace: crate::pool::WorkspaceOptions,
@@ -353,6 +356,9 @@ pub enum DaemonRequest {
         /// Trusted workbench snapshot for this room. Omit to reuse, send [] to clear.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workbench_skills: Option<Vec<String>>,
+        /// Optional explicit REPL guest backend override for this session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest: Option<Backend>,
     },
     WorkspacePool {
         request: crate::pool::PoolRequest,
@@ -479,6 +485,9 @@ pub enum DaemonRequest {
         /// Request the daemon-wide early rotation callback on this connection.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rotation_policy_v1: bool,
+        /// Request the daemon-wide new-session guest policy callback on this connection.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        guest_policy_v1: bool,
         #[serde(default)]
         private_room_aware: bool,
         adapter_id: String,
@@ -898,6 +907,9 @@ pub enum DaemonResponse {
         /// Present only if this connection owns the callback.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rotation_policy_v1: bool,
+        /// Present only if this connection owns the guest policy callback.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        guest_policy_v1: bool,
         adapter_id: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rejected_capabilities: Vec<RejectedCapability>,

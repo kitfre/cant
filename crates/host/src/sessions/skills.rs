@@ -3130,6 +3130,7 @@ mod tests {
         opts.channel = Some(room.id.clone());
         assert!(mgr
             .start_with_admission(opts.clone(), SessionAdmission::Agent)
+            .await
             .unwrap_err()
             .contains("local workbench"));
         assert!(mgr
@@ -3298,6 +3299,7 @@ exec sleep 30
                     },
                     SessionAdmission::Agent,
                 )
+                .await
                 .unwrap();
             wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
             assert_eq!(staged(&peer.id), expected);

@@ -311,6 +311,8 @@ pub enum SessionEvent {
     ContextUsage(Option<cant_protocol::daemon::ContextUsage>),
     /// The harness reported an automatic context compaction event (e.g. Pi `auto_compaction_end`).
     HarnessAutoCompacted,
+    /// Per-turn billed token/cost totals reported by the harness (never cumulative context window).
+    TurnTokenUsage(crate::usage_log::TurnTokenUsage),
     TurnComplete {
         assistant_text: String,
         stop_reason: String,

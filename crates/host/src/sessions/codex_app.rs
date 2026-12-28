@@ -47,6 +47,8 @@ pub struct CodexAppProcess {
     thread_id: Option<String>,
     next_rpc_id: u64,
     last_context_window: Option<u64>,
+    last_logged_total: Option<crate::usage_log::TurnTokenUsage>,
+    resumed_natively: bool,
     observed_model: Option<String>,
 }
 
@@ -110,6 +112,8 @@ impl CodexAppProcess {
             thread_id: None,
             next_rpc_id: 1,
             last_context_window: None,
+            last_logged_total: None,
+            resumed_natively: false,
             observed_model: None,
         })
     }
@@ -268,6 +272,20 @@ impl CodexAppProcess {
                 }
                 self.observed_model = observed_model.clone();
                 self.thread_id = Some(tid.clone());
+                self.resumed_natively = true;
+                for msg in &early {
+                    if msg["method"].as_str() == Some("thread/tokenUsage/updated") {
+                        let p = &msg["params"];
+                        let same_thread =
+                            p["threadId"].as_str().or_else(|| p["thread_id"].as_str())
+                                == Some(tid.as_str());
+                        if same_thread {
+                            if let Some(tot) = parse_codex_cumulative_usage(p) {
+                                self.last_logged_total = Some(tot);
+                            }
+                        }
+                    }
+                }
                 return Ok(InitOutcome {
                     driver_handle: Some(DriverSessionHandle::Codex { thread_id: tid }),
                     resumed_natively: true,
@@ -364,6 +382,7 @@ impl CodexAppProcess {
         let mut final_fallback: Option<String> = None;
         let mut cancelled_sent = false;
         let mut thoughts = ThoughtBurstTracker::new(turn_seq);
+        let mut latest_total: Option<crate::usage_log::TurnTokenUsage> = None;
 
         loop {
             let msg = if let Some(queued) = early.pop_front() {
@@ -504,6 +523,16 @@ impl CodexAppProcess {
                             if let Some(act) = thoughts.finalize() {
                                 on_event(act);
                             }
+                            if let Some(tot) = latest_total.take() {
+                                let delta = crate::usage_log::TurnTokenUsage::delta_from_cumulative(
+                                    self.last_logged_total,
+                                    tot,
+                                );
+                                self.last_logged_total = Some(tot);
+                                if delta.has_activity() {
+                                    on_event(SessionEvent::TurnTokenUsage(delta));
+                                }
+                            }
                             let err = turn_error(&params["error"], "Codex turn error");
                             on_event(SessionEvent::TurnComplete {
                                 assistant_text,
@@ -528,6 +557,20 @@ impl CodexAppProcess {
                                     extract_codex_params_model(params),
                                     &mut on_event,
                                 );
+                                if let Some(tot) = parse_codex_cumulative_usage(params) {
+                                    if self.resumed_natively && self.last_logged_total.is_none() {
+                                        let baseline = parse_codex_last_usage(params)
+                                            .map(|last| {
+                                                crate::usage_log::TurnTokenUsage::delta_from_cumulative(
+                                                    Some(last),
+                                                    tot,
+                                                )
+                                            })
+                                            .unwrap_or(tot);
+                                        self.last_logged_total = Some(baseline);
+                                    }
+                                    latest_total = Some(tot);
+                                }
                                 if let Some(mut usage) = parse_codex_token_usage(
                                     params,
                                     &mut self.last_context_window,
@@ -547,6 +590,16 @@ impl CodexAppProcess {
                             }
                             if let Some(act) = thoughts.finalize() {
                                 on_event(act);
+                            }
+                            if let Some(tot) = latest_total.take() {
+                                let delta = crate::usage_log::TurnTokenUsage::delta_from_cumulative(
+                                    self.last_logged_total,
+                                    tot,
+                                );
+                                self.last_logged_total = Some(tot);
+                                if delta.has_activity() {
+                                    on_event(SessionEvent::TurnTokenUsage(delta));
+                                }
                             }
                             if let Some(items) = turn["items"].as_array() {
                                 for item in items {
@@ -616,6 +669,69 @@ fn extract_codex_context_window(res: &Value) -> Option<u64> {
             )
         })
         .filter(|&w| w > 0)
+}
+
+fn parse_codex_usage_breakdown(obj: &Value) -> Option<crate::usage_log::TurnTokenUsage> {
+    if !obj.is_object() {
+        return None;
+    }
+    let input = json_u64_field(obj, &["inputTokens", "input_tokens"]).unwrap_or(0);
+    let output = json_u64_field(obj, &["outputTokens", "output_tokens"]).unwrap_or(0);
+    let thinking = json_u64_field(
+        obj,
+        &[
+            "reasoningOutputTokens",
+            "reasoning_output_tokens",
+            "thinkingTokens",
+            "thinking_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let cache_read = json_u64_field(
+        obj,
+        &[
+            "cachedInputTokens",
+            "cached_input_tokens",
+            "cacheReadTokens",
+            "cache_read_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let total = json_u64_field(obj, &["totalTokens", "total_tokens"])
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| input.saturating_add(output));
+    let parsed = crate::usage_log::TurnTokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        thinking_tokens: thinking,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: 0,
+        total_tokens: total,
+        cost_usd: None,
+    };
+    parsed.has_activity().then_some(parsed)
+}
+
+pub(super) fn parse_codex_cumulative_usage(
+    params: &Value,
+) -> Option<crate::usage_log::TurnTokenUsage> {
+    let token_usage = params
+        .get("tokenUsage")
+        .or_else(|| params.get("token_usage"))?;
+    let total_obj = token_usage
+        .get("total")
+        .or_else(|| token_usage.get("total_token_usage"))?;
+    parse_codex_usage_breakdown(total_obj)
+}
+
+fn parse_codex_last_usage(params: &Value) -> Option<crate::usage_log::TurnTokenUsage> {
+    let token_usage = params
+        .get("tokenUsage")
+        .or_else(|| params.get("token_usage"))?;
+    let last_obj = token_usage
+        .get("last")
+        .or_else(|| token_usage.get("last_token_usage"))?;
+    parse_codex_usage_breakdown(last_obj)
 }
 
 /// Parse Codex `thread/tokenUsage/updated` notifications into active context-window occupancy.
@@ -877,5 +993,65 @@ fn parse_codex_item_activity(item: &Value, active: bool) -> Option<SessionEvent>
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage_log::TurnTokenUsage;
+
+    #[test]
+    fn codex_cumulative_and_resumed_baseline_deltas() {
+        let resumed_first = json!({
+            "tokenUsage": {
+                "total": {
+                    "inputTokens": 11200,
+                    "outputTokens": 1300,
+                    "reasoningOutputTokens": 200,
+                    "cachedInputTokens": 6500,
+                    "totalTokens": 12500
+                },
+                "last": {
+                    "inputTokens": 1200,
+                    "outputTokens": 300,
+                    "reasoningOutputTokens": 50,
+                    "cachedInputTokens": 500,
+                    "totalTokens": 1500
+                }
+            }
+        });
+        let tot1 = parse_codex_cumulative_usage(&resumed_first).unwrap();
+        let last1 = parse_codex_last_usage(&resumed_first).unwrap();
+        let baseline = TurnTokenUsage::delta_from_cumulative(Some(last1), tot1);
+        assert_eq!(baseline.total_tokens, 11000);
+        assert_eq!(baseline.input_tokens, 10000);
+
+        // Second step in the same resumed turn adds another 2000 total tokens.
+        let resumed_second = json!({
+            "tokenUsage": {
+                "total": {
+                    "inputTokens": 12800,
+                    "outputTokens": 1700,
+                    "reasoningOutputTokens": 260,
+                    "cachedInputTokens": 7500,
+                    "totalTokens": 14500
+                },
+                "last": {
+                    "inputTokens": 1600,
+                    "outputTokens": 400,
+                    "reasoningOutputTokens": 60,
+                    "cachedInputTokens": 1000,
+                    "totalTokens": 2000
+                }
+            }
+        });
+        let tot2 = parse_codex_cumulative_usage(&resumed_second).unwrap();
+        let turn_delta = TurnTokenUsage::delta_from_cumulative(Some(baseline), tot2);
+        assert_eq!(turn_delta.input_tokens, 2800);
+        assert_eq!(turn_delta.output_tokens, 700);
+        assert_eq!(turn_delta.thinking_tokens, 110);
+        assert_eq!(turn_delta.cache_read_tokens, 1500);
+        assert_eq!(turn_delta.total_tokens, 3500);
     }
 }

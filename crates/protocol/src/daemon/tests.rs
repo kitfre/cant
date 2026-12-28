@@ -909,3 +909,148 @@ fn channel_set_workbench_skills_round_trips_and_requires_documents() {
     });
     assert!(serde_json::from_value::<DaemonRequest>(missing_docs).is_err());
 }
+
+#[test]
+fn guest_override_and_guest_policy_v1_round_trip() {
+    use super::{
+        AdapterScope, AgentRole, Backend, DaemonRequest, DaemonResponse, WorkspaceOptions,
+        WsServerFrame,
+    };
+    use serde_json::json;
+
+    let start_none = DaemonRequest::SessionStart {
+        driver: "pi".into(),
+        cwd: "/workspace/demo".into(),
+        channel: None,
+        handle: None,
+        model: None,
+        role: AgentRole::Peer,
+        system_prompt: None,
+        parent_session_id: None,
+        workbench_skills: None,
+        guest: None,
+    };
+    let wire_none = serde_json::to_value(&start_none).unwrap();
+    assert!(wire_none.get("guest").is_none());
+    let start_ps = DaemonRequest::SessionStart {
+        driver: "pi".into(),
+        cwd: "/workspace/demo".into(),
+        channel: None,
+        handle: None,
+        model: None,
+        role: AgentRole::Peer,
+        system_prompt: None,
+        parent_session_id: None,
+        workbench_skills: None,
+        guest: Some(Backend::PsychoScript),
+    };
+    let wire_ps = serde_json::to_value(&start_ps).unwrap();
+    assert_eq!(wire_ps["guest"], "psychoscript");
+    let parsed_start: DaemonRequest = serde_json::from_value(wire_ps.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed_start).unwrap(), wire_ps);
+
+    let pooled = DaemonRequest::SessionStartPooled {
+        driver: "pi".into(),
+        cwd: "/workspace/demo".into(),
+        channel: Some("ch-1".into()),
+        handle: None,
+        model: None,
+        role: AgentRole::Peer,
+        system_prompt: None,
+        parent_session_id: None,
+        workbench_skills: None,
+        guest: Some(Backend::Janet),
+        workspace: WorkspaceOptions {
+            task: Some("demo".into()),
+            base_ref: None,
+        },
+    };
+    let pooled_wire = serde_json::to_value(&pooled).unwrap();
+    assert_eq!(pooled_wire["guest"], "janet");
+    let parsed_pooled: DaemonRequest = serde_json::from_value(pooled_wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed_pooled).unwrap(), pooled_wire);
+
+    let attach_off = DaemonRequest::AttachAdapter {
+        adapter_id: "bridge".into(),
+        session_id: "demo".into(),
+        scope: AdapterScope::Global,
+        capabilities: vec![],
+        worker_driver: None,
+        private_room_aware: false,
+        rotation_policy_v1: false,
+        guest_policy_v1: false,
+    };
+    assert!(serde_json::to_value(&attach_off)
+        .unwrap()
+        .get("guest_policy_v1")
+        .is_none());
+    let attach_on = DaemonRequest::AttachAdapter {
+        adapter_id: "bridge".into(),
+        session_id: "demo".into(),
+        scope: AdapterScope::Global,
+        capabilities: vec![],
+        worker_driver: None,
+        private_room_aware: false,
+        rotation_policy_v1: false,
+        guest_policy_v1: true,
+    };
+    let attach_wire = serde_json::to_value(&attach_on).unwrap();
+    assert_eq!(attach_wire["guest_policy_v1"], true);
+    let parsed_attach: DaemonRequest = serde_json::from_value(attach_wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed_attach).unwrap(), attach_wire);
+
+    let ack_off = DaemonResponse::AdapterAttached {
+        adapter_id: "bridge".into(),
+        rejected_capabilities: vec![],
+        rotation_policy_v1: false,
+        guest_policy_v1: false,
+    };
+    assert!(serde_json::to_value(&ack_off)
+        .unwrap()
+        .get("guest_policy_v1")
+        .is_none());
+    let ack_on = DaemonResponse::AdapterAttached {
+        adapter_id: "bridge".into(),
+        rejected_capabilities: vec![],
+        rotation_policy_v1: false,
+        guest_policy_v1: true,
+    };
+    let ack_wire = serde_json::to_value(&ack_on).unwrap();
+    assert_eq!(ack_wire["guest_policy_v1"], true);
+    let parsed_ack: DaemonResponse = serde_json::from_value(ack_wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed_ack).unwrap(), ack_wire);
+
+    let frame = WsServerFrame::GuestPolicyV1 {
+        call_id: "gst_1".into(),
+        channel_id: Some("ch-1".into()),
+        role: AgentRole::Peer,
+        driver: "pi".into(),
+        available: vec![Backend::Janet, Backend::PsychoScript],
+    };
+    let frame_wire = serde_json::to_value(&frame).unwrap();
+    assert_eq!(
+        frame_wire,
+        json!({
+            "kind": "guest_policy_v1",
+            "call_id": "gst_1",
+            "channel_id": "ch-1",
+            "role": "peer",
+            "driver": "pi",
+            "available": ["janet", "psychoscript"]
+        })
+    );
+    let parsed_frame: WsServerFrame = serde_json::from_value(frame_wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed_frame).unwrap(), frame_wire);
+
+    let unbound = WsServerFrame::GuestPolicyV1 {
+        call_id: "gst_2".into(),
+        channel_id: None,
+        role: AgentRole::Steward,
+        driver: "agy".into(),
+        available: vec![Backend::Janet],
+    };
+    assert!(serde_json::to_value(&unbound)
+        .unwrap()
+        .get("channel_id")
+        .is_none());
+}

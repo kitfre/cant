@@ -264,3 +264,41 @@ test "client resolves local socket and explicit endpoint overrides" {
         assert !client.send_channel_request("demo", "hello").is_ws_only()
     }
 }
+
+test "guest override and guest_policy_v1 wire parity" {
+    let start_default = round_trip(DaemonRequest.SessionStart { driver: "pi", cwd: "/workspace/demo" })?
+    assert !start_default.contains("\"guest\"")
+    let start_ps = round_trip(DaemonRequest.SessionStart {
+        driver: "pi", cwd: "/workspace/demo", guest: .Some(.Psychoscript),
+    })?
+    assert start_ps.contains("\"guest\":\"psychoscript\"")
+    let pooled_ps = round_trip(DaemonRequest.SessionStartPooled {
+        driver: "pi", cwd: "/workspace/demo", guest: .Some(.Janet),
+        workspace: WorkspaceOptions { task: .Some("demo") },
+    })?
+    assert pooled_ps.contains("\"guest\":\"janet\"")
+    let attach_off = round_trip(DaemonRequest.AttachAdapter {
+        adapter_id: "bridge", session_id: "demo", scope: .Global,
+    })?
+    assert !attach_off.contains("guest_policy_v1")
+    let attach_on = round_trip(DaemonRequest.AttachAdapter {
+        adapter_id: "bridge", session_id: "demo", scope: .Global, guest_policy_v1: true,
+    })?
+    assert attach_on.contains("\"guest_policy_v1\":true")
+    let ack_off = round_trip(DaemonResponse.AdapterAttached { adapter_id: "bridge" })?
+    assert !ack_off.contains("guest_policy_v1")
+    let ack_on = round_trip(DaemonResponse.AdapterAttached {
+        adapter_id: "bridge", guest_policy_v1: true,
+    })?
+    assert ack_on.contains("\"guest_policy_v1\":true")
+    let frame = round_trip(WsServerFrame.GuestPolicyV1 {
+        call_id: "gst_1", channel_id: .Some("ch-1"), role: .Peer, driver: "pi",
+        available: [.Janet, .Psychoscript],
+    })?
+    assert frame.contains("\"kind\":\"guest_policy_v1\"")
+    assert frame.contains("\"available\":[\"janet\",\"psychoscript\"]")
+    let unbound = round_trip(WsServerFrame.GuestPolicyV1 {
+        call_id: "gst_2", role: .Steward, driver: "agy", available: [.Janet],
+    })?
+    assert !unbound.contains("channel_id")
+}

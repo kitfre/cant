@@ -96,6 +96,7 @@ pub struct StartSessionOpts {
     pub parent_session_id: Option<String>,
     pub system_prompt: Option<String>,
     pub role: AgentRole,
+    pub guest: Option<Backend>,
 }
 
 /// Only room turns may stream or automatically post into the bound room.
@@ -684,7 +685,7 @@ impl SessionsInner {
 
 enum PreparedSession {
     Unpooled(Option<GuestId>),
-    Pooled(String),
+    Pooled(String, Option<GuestId>),
 }
 
 enum LaunchMode {
@@ -1683,26 +1684,23 @@ impl SessionManager {
         {
             let _gate = self.admit()?;
             if let Some(channel) = &opts.channel {
-                let room = self
+                let (room_id, _) = self
                     .comms
-                    .list_channels(None, true)
-                    .into_iter()
-                    .find(|r| {
-                        r.id == *channel
-                            || r.name.as_ref().is_some_and(|n| format!("#{n}") == *channel)
-                    })
+                    .inspect_start_room(channel, admission)
+                    .ok()
+                    .flatten()
                     .ok_or("Unknown or inaccessible room")?;
-                if !original.can_start_in(&room.id)
-                    || (room.visibility == cant_protocol::daemon::ChannelVisibility::Private
-                        && (admission == SessionAdmission::Agent || room.id != *channel))
-                {
+                if !original.can_start_in(&room_id) {
                     return Err("Unknown or inaccessible room".into());
                 }
-                opts.channel = Some(room.id);
+                opts.channel = Some(room_id);
             }
-
+        }
+        let explicit_guest = self.resolve_guest_override(&opts, driver, admission).await;
+        {
+            let _gate = self.admit()?;
             let backend = self.comms.new_session_backend(opts.channel.as_deref())?;
-            self.new_session_guest(&opts, driver, backend, None)?;
+            self.new_session_guest(&opts, driver, backend, explicit_guest)?;
         }
         let sid = format!("sess_{}", Uuid::new_v4().simple());
         if opts.channel.is_some() {
@@ -1753,7 +1751,7 @@ impl SessionManager {
                     opts,
                     driver,
                     admission,
-                    PreparedSession::Pooled(sid.clone()),
+                    PreparedSession::Pooled(sid.clone(), explicit_guest),
                     branch_source,
                 )
             });
@@ -1763,11 +1761,108 @@ impl SessionManager {
         result
     }
 
+    pub(crate) fn data_dir(&self) -> Option<PathBuf> {
+        self.store
+            .as_ref()
+            .and_then(|s| s.data_dir())
+            .map(Path::to_path_buf)
+    }
+
+    pub(crate) fn usage_attribution(&self, session_id: &str) -> crate::usage_log::UsageAttribution {
+        let info = {
+            let inner = self.inner.lock().unwrap();
+            inner.sessions.get(session_id).map(|entry| {
+                let lang = entry
+                    .repl_guest
+                    .map(|g| g.as_str().to_string())
+                    .unwrap_or_else(|| self.language.id.to_string());
+                (lang, entry.summary.channel_id.clone())
+            })
+        };
+        let Some((language, channel_id)) = info else {
+            return crate::usage_log::UsageAttribution::default();
+        };
+        let channel_name = channel_id.as_deref().and_then(|cid| {
+            self.comms
+                .list_channels(None, true)
+                .into_iter()
+                .find(|c| c.id == cid)
+                .and_then(|c| c.name)
+        });
+        crate::usage_log::UsageAttribution {
+            session_id: Some(session_id.to_string()),
+            language: Some(language),
+            channel_id,
+            channel_name,
+        }
+    }
+
+    pub(super) fn record_turn_usage(
+        &self,
+        session_id: &str,
+        turn_seq: u64,
+        driver: &str,
+        observed_model: Option<&str>,
+        usage: crate::usage_log::TurnTokenUsage,
+    ) {
+        if !usage.has_activity() {
+            return;
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return;
+        };
+        let meta = {
+            let inner = self.inner.lock().unwrap();
+            inner.sessions.get(session_id).map(|entry| {
+                let lang = entry
+                    .repl_guest
+                    .map(|g| g.as_str().to_string())
+                    .unwrap_or_else(|| self.language.id.to_string());
+                let model = observed_model
+                    .filter(|m| !m.trim().is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| entry.summary.model.clone())
+                    .unwrap_or_default();
+                (
+                    entry.summary.role,
+                    model,
+                    lang,
+                    entry.summary.channel_id.clone(),
+                )
+            })
+        };
+        let Some((role, model, language, channel_id)) = meta else {
+            return;
+        };
+        let channel_name = channel_id.as_deref().and_then(|cid| {
+            self.comms
+                .list_channels(None, true)
+                .into_iter()
+                .find(|c| c.id == cid)
+                .and_then(|c| c.name)
+        });
+        crate::usage_log::record_session_usage(
+            Some(&data_dir),
+            crate::usage_log::SessionUsageRecord {
+                session_id,
+                turn_seq,
+                role,
+                driver,
+                model: &model,
+                language: &language,
+                channel_id: channel_id.as_deref(),
+                channel_name: channel_name.as_deref(),
+                usage,
+            },
+        );
+    }
+
     pub async fn start_session(
         self: &Arc<Self>,
         opts: StartSessionOpts,
     ) -> Result<SessionSummary, String> {
         self.start_with_admission(opts, SessionAdmission::LocalAdmin)
+            .await
     }
 
     /// Explicit in-process selection for fixtures. Socket and agent starts use policy.
@@ -1787,20 +1882,88 @@ impl SessionManager {
         src_checkpoint_id: String,
         src_session_id: String,
     ) -> Result<SessionSummary, String> {
+        let explicit = opts.guest.map(Self::backend_to_guest_id);
         self.start_unpooled(
             opts,
             admission,
-            None,
+            explicit,
             Some((src_checkpoint_id, src_session_id)),
         )
     }
 
-    fn start_with_admission(
+    async fn start_with_admission(
         self: &Arc<Self>,
         opts: StartSessionOpts,
         admission: SessionAdmission,
     ) -> Result<SessionSummary, String> {
-        self.start_unpooled(opts, admission, None, None)
+        let driver = InteractiveDriver::parse(&opts.driver)?;
+        let explicit = self.resolve_guest_override(&opts, driver, admission).await;
+        self.start_unpooled(opts, admission, explicit, None)
+    }
+
+    fn backend_to_guest_id(backend: Backend) -> GuestId {
+        match backend {
+            Backend::Janet => GuestId::Janet,
+            Backend::PsychoScript => GuestId::PsychoScript,
+        }
+    }
+
+    fn available_backends_for_driver(&self, driver: InteractiveDriver) -> Vec<Backend> {
+        let mut out = Vec::new();
+        for lang in [Some(self.language), self.additional_guest]
+            .into_iter()
+            .flatten()
+        {
+            if lang.check_managed_driver(driver.name()).is_err() {
+                continue;
+            }
+            let backend = match lang.id {
+                "janet" => Backend::Janet,
+                "psychoscript" => Backend::PsychoScript,
+                _ => continue,
+            };
+            if !out.contains(&backend) {
+                out.push(backend);
+            }
+        }
+        out
+    }
+
+    async fn resolve_guest_override(
+        &self,
+        opts: &StartSessionOpts,
+        driver: InteractiveDriver,
+        admission: SessionAdmission,
+    ) -> Option<GuestId> {
+        if let Some(explicit) = opts.guest {
+            return Some(Self::backend_to_guest_id(explicit));
+        }
+        let available = self.available_backends_for_driver(driver);
+        if available.len() <= 1 {
+            return None;
+        }
+        let (channel_id, is_private) = if let Some(ch_ref) = opts
+            .channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            match self.comms.inspect_start_room(ch_ref, admission) {
+                Ok(Some((id, priv_room))) => (Some(id), priv_room),
+                Ok(None) => (None, false),
+                Err(_) => return None,
+            }
+        } else {
+            (None, false)
+        };
+        let fut = self.adapters.request_guest_policy(
+            channel_id.as_deref(),
+            is_private,
+            opts.role,
+            driver.name(),
+            &available,
+        )?;
+        fut.await.map(Self::backend_to_guest_id)
     }
 
     fn start_unpooled(
@@ -1847,9 +2010,9 @@ impl SessionManager {
         prepared: PreparedSession,
         branch_source: Option<(String, String)>,
     ) -> Result<SessionSummary, String> {
-        let pooled = matches!(prepared, PreparedSession::Pooled(_));
+        let pooled = matches!(prepared, PreparedSession::Pooled(_, _));
         let (session_id, explicit) = match prepared {
-            PreparedSession::Pooled(id) => (id, None),
+            PreparedSession::Pooled(id, guest) => (id, guest),
             PreparedSession::Unpooled(guest) => (
                 format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]),
                 guest,

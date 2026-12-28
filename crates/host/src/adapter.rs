@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod guest;
 mod managed;
 mod rotation;
 use cant_protocol::daemon::ReplLaunchId;
@@ -202,8 +203,12 @@ impl AdapterSession {
         error: Option<String>,
     ) {
         if let Some(tx) = self.take_reply(call_id) {
-            // A contradictory rotation decision must fall back to native policy.
-            if ok && (error.is_none() || !call_id.starts_with(rotation::CALL_PREFIX)) {
+            // A contradictory policy decision must fall back to native policy.
+            if ok
+                && (error.is_none()
+                    || (!call_id.starts_with(rotation::CALL_PREFIX)
+                        && !call_id.starts_with(guest::CALL_PREFIX)))
+            {
                 let _ = tx.send(Ok(value.unwrap_or(Value::Null)));
             } else {
                 let _ = tx.send(Err((
@@ -396,6 +401,7 @@ struct HubInner {
     /// Ordered list of active daemon-wide (`AdapterScope::Global`) adapter_ids
     global_adapters: Vec<String>,
     rotation_policy: Option<Arc<AdapterSession>>,
+    guest_policy: Option<Arc<AdapterSession>>,
     /// Maps driver_name -> latest adapter_id advertising that driver
     by_driver: HashMap<String, String>,
 }
@@ -413,6 +419,9 @@ impl HubInner {
         self.global_adapters.retain(|active| active != id);
         if self.owns_rotation_policy(&session) {
             self.rotation_policy = None;
+        }
+        if self.owns_guest_policy(&session) {
+            self.guest_policy = None;
         }
         if let Some(driver) = &session.driver_name {
             if self

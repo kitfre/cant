@@ -2643,6 +2643,17 @@
             "driver": {
               "type": "string"
             },
+            "guest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Backend"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional explicit REPL guest backend override for this session."
+            },
             "handle": {
               "type": [
                 "string",
@@ -2706,6 +2717,17 @@
             },
             "driver": {
               "type": "string"
+            },
+            "guest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Backend"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional explicit REPL guest backend override for this session."
             },
             "handle": {
               "type": [
@@ -3282,6 +3304,10 @@
                 "$ref": "#/$defs/ExternalCapabilitySpec"
               },
               "type": "array"
+            },
+            "guest_policy_v1": {
+              "description": "Request the daemon-wide new-session guest policy callback on this connection.",
+              "type": "boolean"
             },
             "private_room_aware": {
               "default": false,
@@ -4645,6 +4671,10 @@
           "properties": {
             "adapter_id": {
               "type": "string"
+            },
+            "guest_policy_v1": {
+              "description": "Present only if this connection owns the guest policy callback.",
+              "type": "boolean"
             },
             "rejected_capabilities": {
               "items": {
@@ -9084,6 +9114,43 @@
             "used_tokens",
             "effective_window",
             "threshold"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "available": {
+              "items": {
+                "$ref": "#/$defs/Backend"
+              },
+              "type": "array"
+            },
+            "call_id": {
+              "type": "string"
+            },
+            "channel_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "driver": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "guest_policy_v1",
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/$defs/AgentRole"
+            }
+          },
+          "required": [
+            "kind",
+            "call_id",
+            "role",
+            "driver",
+            "available"
           ],
           "type": "object"
         },

@@ -107,17 +107,18 @@ pub fn Client.send_channel(client: Client, target: str, body: str) -> ChannelMes
     move message
 }
 
-pub fn Client.start_session(client: Client, driver: str, cwd: str, channel: Option<str> = .None) -> SessionSummary
+pub fn Client.start_session(client: Client, driver: str, cwd: str, channel: Option<str> = .None,
+    guest: Option<Backend> = .None) -> SessionSummary
     needs { Cant } fails { ClientError } {
-    let reply = client.rpc(.SessionStart { driver: driver.clone(), cwd: cwd.clone(), channel: channel.clone() }, SLOW_TIMEOUT_NS)?
+    let reply = client.rpc(.SessionStart { driver: driver.clone(), cwd: cwd.clone(), channel: channel.clone(), guest }, SLOW_TIMEOUT_NS)?
     let .SessionStarted { session } = move reply else { fail .Unexpected("session_started") }
     move session
 }
 
 pub fn Client.start_session_pooled(client: Client, driver: str, cwd: str, workspace: WorkspaceOptions,
-    channel: Option<str> = .None) -> SessionSummary needs { Cant } fails { ClientError } {
+    channel: Option<str> = .None, guest: Option<Backend> = .None) -> SessionSummary needs { Cant } fails { ClientError } {
     let reply = client.rpc(.SessionStartPooled {
-        driver: driver.clone(), cwd: cwd.clone(), channel: channel.clone(), workspace: workspace.clone(),
+        driver: driver.clone(), cwd: cwd.clone(), channel: channel.clone(), guest, workspace: workspace.clone(),
     }, SLOW_TIMEOUT_NS)?
     let .SessionStarted { session } = move reply else { fail .Unexpected("session_started") }
     move session

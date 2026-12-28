@@ -618,6 +618,11 @@ impl AgyInteractiveProcess {
                                 // active-context fields (`used`/`size`), never cumulative
                                 // billing totals (`totalTokens`/`inputTokens`).
                                 self.emit_usage(&msg["result"]["usage"], turn_seq, &mut on_event);
+                                if let Some(turn_usage) =
+                                    parse_acp_turn_token_usage(&msg["result"]["usage"])
+                                {
+                                    on_event(AcpEvent::TurnTokenUsage(turn_usage));
+                                }
                                 let reason = msg["result"]["stopReason"]
                                     .as_str()
                                     .unwrap_or("end_turn")
@@ -728,6 +733,76 @@ fn extract_acp_usage_model(update: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+pub(super) fn parse_acp_turn_token_usage(
+    usage: &Value,
+) -> Option<crate::usage_log::TurnTokenUsage> {
+    if !usage.is_object() {
+        return None;
+    }
+    let input = json_u64_field(usage, &["inputTokens", "input_tokens"]).unwrap_or(0);
+    let output = json_u64_field(usage, &["outputTokens", "output_tokens"]).unwrap_or(0);
+    let thinking = json_u64_field(
+        usage,
+        &[
+            "thoughtTokens",
+            "thought_tokens",
+            "thinkingTokens",
+            "thinking_tokens",
+            "reasoningTokens",
+            "reasoning_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let cache_read = json_u64_field(
+        usage,
+        &[
+            "cachedReadTokens",
+            "cached_read_tokens",
+            "cacheReadTokens",
+            "cache_read_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let cache_write = json_u64_field(
+        usage,
+        &[
+            "cachedWriteTokens",
+            "cached_write_tokens",
+            "cacheWriteTokens",
+            "cache_write_tokens",
+        ],
+    )
+    .unwrap_or(0);
+    let total = json_u64_field(usage, &["totalTokens", "total_tokens"])
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| {
+            input
+                .saturating_add(output)
+                .saturating_add(thinking)
+                .saturating_add(cache_read)
+                .saturating_add(cache_write)
+        });
+    let cost_usd = usage
+        .get("cost")
+        .and_then(|c| {
+            c.get("total")
+                .or_else(|| c.get("amount"))
+                .and_then(Value::as_f64)
+                .or_else(|| c.as_f64())
+        })
+        .filter(|c| c.is_finite() && *c >= 0.0);
+    let parsed = crate::usage_log::TurnTokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        thinking_tokens: thinking,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        total_tokens: total,
+        cost_usd,
+    };
+    parsed.has_activity().then_some(parsed)
 }
 
 fn has_config_key(config: &Value, key: &str) -> bool {
@@ -1131,4 +1206,25 @@ async fn agy_exports_only_the_stamped_guests_mcp_route() {
             expected
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn agy_parse_acp_turn_token_usage_extracts_billed_fields() {
+    let parsed = parse_acp_turn_token_usage(&json!({
+        "inputTokens": 1200,
+        "outputTokens": 340,
+        "thoughtTokens": 60,
+        "cachedReadTokens": 800,
+        "cachedWriteTokens": 50,
+        "totalTokens": 1600
+    }))
+    .unwrap();
+    assert_eq!(parsed.input_tokens, 1200);
+    assert_eq!(parsed.output_tokens, 340);
+    assert_eq!(parsed.thinking_tokens, 60);
+    assert_eq!(parsed.cache_read_tokens, 800);
+    assert_eq!(parsed.cache_write_tokens, 50);
+    assert_eq!(parsed.total_tokens, 1600);
+    assert!(parse_acp_turn_token_usage(&json!({"used": 1000, "size": 200000})).is_none());
 }

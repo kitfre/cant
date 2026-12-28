@@ -119,6 +119,8 @@ struct Backend {
     auth_profile_home: Option<PathBuf>,
     /// Optional `<cant_data_dir>/llm-usage` directory for appending JSONL usage records.
     usage_dir: Option<PathBuf>,
+    /// Optional calling session/channel/language attribution for `llm-usage` rows.
+    usage_attribution: crate::usage_log::UsageAttribution,
     #[cfg(test)]
     timeout_override: Option<Duration>,
     #[cfg(test)]
@@ -170,6 +172,7 @@ impl Backend {
                 .filter(|h| !h.is_empty())
                 .map(PathBuf::from),
             usage_dir: None,
+            usage_attribution: crate::usage_log::UsageAttribution::default(),
             #[cfg(test)]
             timeout_override: None,
             #[cfg(test)]
@@ -882,20 +885,6 @@ fn llm_model_matches(a: &str, b: &str) -> bool {
     !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
-/// Howard Hinnant's civil-from-days algorithm: UTC `(year, month)` from Unix seconds.
-fn utc_year_month(unix_secs: u64) -> (i64, u32) {
-    let z = (unix_secs / 86_400) as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = y + i64::from(m <= 2);
-    (year, m)
-}
-
 fn usage_has_activity(usage: Option<Usage>, cost_usd: Option<f64>) -> bool {
     let has_tokens = usage.is_some_and(|u| {
         u.input_tokens > 0
@@ -912,6 +901,7 @@ fn usage_has_activity(usage: Option<Usage>, cost_usd: Option<f64>) -> bool {
 /// so local usage scanners can include `llm/ask`, `llm/map`, and `llm/auto-brief` calls.
 fn record_usage(
     usage_dir: Option<&Path>,
+    attribution: &crate::usage_log::UsageAttribution,
     op: &str,
     driver: LlmDriver,
     model: &str,
@@ -928,7 +918,6 @@ fn record_usage(
         return;
     };
     let ts = now.as_secs();
-    let (year, month) = utc_year_month(ts);
     let u = usage.unwrap_or_default();
     let mut row = json!({
         "timestamp": ts,
@@ -943,36 +932,28 @@ fn record_usage(
             "total_tokens": u.total_tokens,
         }
     });
-    if let Some(total) = cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
-        if let Some(obj) = row.as_object_mut() {
+    if let Some(obj) = row.as_object_mut() {
+        if let Some(sid) = attribution.session_id.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("session_id".into(), json!(sid));
+        }
+        if let Some(lang) = attribution.language.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("language".into(), json!(lang));
+        }
+        if let Some(cid) = attribution.channel_id.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("channel_id".into(), json!(cid));
+        }
+        if let Some(cname) = attribution
+            .channel_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("channel_name".into(), json!(cname));
+        }
+        if let Some(total) = cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
             obj.insert("cost".into(), json!({ "total": total }));
         }
     }
-    let Ok(mut line) = serde_json::to_string(&row) else {
-        return;
-    };
-    line.push('\n');
-
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let path = dir.join(format!("{year:04}-{month:02}.jsonl"));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    if let Ok(mut file) = opts.open(&path) {
-        use std::io::Write;
-        let _ = file.write_all(line.as_bytes());
-    }
+    crate::usage_log::append_monthly_jsonl(dir, ts, &row);
 }
 
 async fn run_turn_with_failover(
@@ -1077,6 +1058,7 @@ async fn run_turn_with_timeout(
     let reply = execute(backend, turn, content, timeout, &mut usage, &mut cost_usd).await;
     record_usage(
         backend.usage_dir.as_deref(),
+        &backend.usage_attribution,
         op,
         turn.driver,
         &turn.model,
@@ -1548,6 +1530,7 @@ pub(crate) fn sanitize_auto_brief_text(raw: &str) -> Option<String> {
 pub(crate) async fn generate_auto_brief(
     llm_cfg: &LlmConfig,
     usage_dir: Option<PathBuf>,
+    usage_attribution: crate::usage_log::UsageAttribution,
     prompt: &str,
     input: &str,
 ) -> Result<Option<String>, String> {
@@ -1556,6 +1539,7 @@ pub(crate) async fn generate_auto_brief(
     }
     let mut backend = Backend::from_config(llm_cfg);
     backend.usage_dir = usage_dir;
+    backend.usage_attribution = usage_attribution;
     if backend.default_driver == LlmDriver::Pi && !pi::valid_model(&backend.default_model) {
         return Err("invalid pi default model for auto-brief".into());
     }
@@ -1576,16 +1560,18 @@ pub(crate) async fn generate_auto_brief(
     }
 }
 
-fn load_backend() -> Result<Backend, CapabilityError> {
+fn load_backend(ctx: &CallContext) -> Result<Backend, CapabilityError> {
     let cfg = CantConfig::load();
     let llm_cfg = cfg
         .validated_llm()
         .map_err(|e| CapabilityError::exec("ConfigError", e))?;
     let mut backend = Backend::from_config(llm_cfg);
-    backend.usage_dir = cfg
-        .persistence
-        .resolved_data_dir()
+    backend.usage_dir = ctx
+        .sessions
+        .data_dir()
+        .or_else(|| cfg.persistence.resolved_data_dir())
         .map(|d| d.join("llm-usage"));
+    backend.usage_attribution = ctx.sessions.usage_attribution(&ctx.session_id);
     Ok(backend)
 }
 
@@ -1599,7 +1585,7 @@ impl Capability for LlmAsk {
 
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         refuse_nested("llm.ask", &ctx.env)?;
-        let backend = load_backend()?;
+        let backend = load_backend(ctx)?;
         ask(&backend, &args).await
     }
 }
@@ -1614,7 +1600,7 @@ impl Capability for LlmMap {
 
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         refuse_nested("llm.map", &ctx.env)?;
-        let backend = load_backend()?;
+        let backend = load_backend(ctx)?;
         map(&backend, &args).await
     }
 }
@@ -1794,6 +1780,7 @@ mod tests {
             default_timeout_secs: DEFAULT_TIMEOUT_SECS,
             auth_profile_home: None,
             usage_dir: None,
+            usage_attribution: crate::usage_log::UsageAttribution::default(),
             timeout_override: None,
             max_stdout_override: None,
             max_reply_bytes_override: None,
@@ -3018,8 +3005,8 @@ else:
 
     #[test]
     fn llm_usage_jsonl_logs_completed_turns_and_skips_symlinks() {
-        assert_eq!(utc_year_month(0), (1970, 1));
-        assert_eq!(utc_year_month(1_798_410_500), (2026, 12));
+        assert_eq!(crate::usage_log::utc_year_month(0), (1970, 1));
+        assert_eq!(crate::usage_log::utc_year_month(1_798_410_500), (2026, 12));
 
         let dir = tempfile::tempdir().unwrap();
         let usage_dir = dir.path().join("llm-usage");
@@ -3030,8 +3017,16 @@ else:
             cache_read_tokens: 128,
             total_tokens: 655,
         };
+        let attr = crate::usage_log::UsageAttribution {
+            session_id: Some("sess_abc".into()),
+            language: Some("psychoscript".into()),
+            channel_id: Some("ch-34".into()),
+            channel_name: Some("kea".into()),
+        };
+        let empty = crate::usage_log::UsageAttribution::default();
         record_usage(
             Some(&usage_dir),
+            &attr,
             "llm/ask",
             LlmDriver::Pi,
             "openai-codex/gpt-5.4-mini",
@@ -3041,6 +3036,7 @@ else:
         // Zero-token / no-cost calls write nothing.
         record_usage(
             Some(&usage_dir),
+            &empty,
             "llm/map",
             LlmDriver::Agy,
             "gemini-helium-low",
@@ -3049,6 +3045,7 @@ else:
         );
         record_usage(
             Some(&usage_dir),
+            &empty,
             "llm/map",
             LlmDriver::Agy,
             "gemini-helium-low",
@@ -3070,6 +3067,10 @@ else:
         assert_eq!(row["driver"], "pi");
         assert_eq!(row["model"], "openai-codex/gpt-5.4-mini");
         assert_eq!(row["op"], "llm/ask");
+        assert_eq!(row["session_id"], "sess_abc");
+        assert_eq!(row["language"], "psychoscript");
+        assert_eq!(row["channel_id"], "ch-34");
+        assert_eq!(row["channel_name"], "kea");
         assert_eq!(row["usage"]["input_tokens"], 420);
         assert_eq!(row["usage"]["output_tokens"], 95);
         assert_eq!(row["usage"]["thinking_tokens"], 12);
@@ -3090,6 +3091,7 @@ else:
             std::os::unix::fs::symlink(&target, file).unwrap();
             record_usage(
                 Some(&usage_dir),
+                &empty,
                 "llm/ask",
                 LlmDriver::Agy,
                 "gemini-helium-low",

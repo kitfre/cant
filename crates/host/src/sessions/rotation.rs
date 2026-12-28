@@ -222,6 +222,7 @@ impl SessionManager {
 
     pub(super) async fn generate_auto_brief_text(
         &self,
+        session_id: &str,
         cfg: &crate::config::CantConfig,
         input: &str,
     ) -> Option<String> {
@@ -245,13 +246,15 @@ impl SessionManager {
             return None;
         };
         const AUTO_BRIEF_PROMPT: &str = "Write a tight 3-5 line plain-text handoff brief (<= 550 chars, no markdown heading) for resuming this session after an automatic context checkpoint. Cover: (1) current goal/task, (2) key progress, decisions, and unresolved errors, (3) immediate next step. Preserve concrete file paths, IDs, and error details; omit filler.";
-        let usage_dir = cfg
-            .persistence
-            .resolved_data_dir()
+        let usage_dir = self
+            .data_dir()
+            .or_else(|| cfg.persistence.resolved_data_dir())
             .map(|d| d.join("llm-usage"));
+        let attribution = self.usage_attribution(session_id);
         match crate::capabilities::llm::generate_auto_brief(
             llm_cfg,
             usage_dir,
+            attribution,
             AUTO_BRIEF_PROMPT,
             input,
         )
@@ -486,7 +489,7 @@ impl SessionManager {
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => return Ok(None),
-                    res = self.generate_auto_brief_text(&cfg, &input) => res,
+                    res = self.generate_auto_brief_text(session_id, &cfg, &input) => res,
                 }
             } else {
                 None

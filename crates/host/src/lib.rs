@@ -18,6 +18,7 @@ pub mod statusline;
 pub mod store;
 pub mod systemd;
 pub mod transport;
+pub mod usage_log;
 
 fn now_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};

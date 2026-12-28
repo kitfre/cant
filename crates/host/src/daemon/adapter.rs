@@ -111,65 +111,71 @@ pub(crate) fn attach_adapter_connection<'a>(
     if manager.language().identity().integration().exposure != Exposure::SessionId {
         return None;
     }
-    let (session, rejected_capabilities, revision, rotation_policy_v1) = match request {
-        DaemonRequest::AttachAdapter {
-            rotation_policy_v1,
-            private_room_aware,
-            adapter_id,
-            session_id,
-            scope,
-            capabilities,
-            worker_driver,
-        } => {
-            {
-                let sessions = manager.sessions();
-                sessions.check_legacy_adapter(&session_id).ok()?;
-                if sessions.janet_launches_enabled()
-                    && worker_driver.as_deref().map(str::trim) == Some("pi")
-                {
-                    return None;
-                }
-            }
-            let (session, rejected) = manager.adapters().attach(
+    let (session, rejected_capabilities, revision, rotation_policy_v1, guest_policy_v1) =
+        match request {
+            DaemonRequest::AttachAdapter {
+                rotation_policy_v1,
+                guest_policy_v1,
+                private_room_aware,
                 adapter_id,
                 session_id,
                 scope,
-                private_room_aware,
-                worker_driver,
                 capabilities,
-                outbound,
-            );
-            let accepted = rotation_policy_v1
-                && rejected.is_empty()
-                && manager.adapters().claim_rotation_policy(&session);
-            (session, rejected, None, accepted)
-        }
-        DaemonRequest::AttachManagedV1 {
-            adapter_id,
-            session_id,
-            launch,
-            private_room_aware,
-            capabilities,
-            scope: cant_protocol::daemon::AdapterScope::Session,
-            worker_driver: None,
-        } => {
-            let attach = crate::adapter::ManagedAttach {
+                worker_driver,
+            } => {
+                {
+                    let sessions = manager.sessions();
+                    sessions.check_legacy_adapter(&session_id).ok()?;
+                    if sessions.janet_launches_enabled()
+                        && worker_driver.as_deref().map(str::trim) == Some("pi")
+                    {
+                        return None;
+                    }
+                }
+                let (session, rejected) = manager.adapters().attach(
+                    adapter_id,
+                    session_id,
+                    scope,
+                    private_room_aware,
+                    worker_driver,
+                    capabilities,
+                    outbound,
+                );
+                let accepted_rotation = rotation_policy_v1
+                    && rejected.is_empty()
+                    && manager.adapters().claim_rotation_policy(&session);
+                let accepted_guest = guest_policy_v1
+                    && rejected.is_empty()
+                    && manager.adapters().claim_guest_policy(&session);
+                (session, rejected, None, accepted_rotation, accepted_guest)
+            }
+            DaemonRequest::AttachManagedV1 {
                 adapter_id,
                 session_id,
                 launch,
                 private_room_aware,
                 capabilities,
-            };
-            let session = manager
-                .adapters()
-                .attach_managed(manager.sessions(), attach, outbound)
-                .ok()?;
-            (session, vec![], Some(0), false)
-        }
-        _ => return None,
-    };
+                scope: cant_protocol::daemon::AdapterScope::Session,
+                worker_driver: None,
+            } => {
+                let attach = crate::adapter::ManagedAttach {
+                    adapter_id,
+                    session_id,
+                    launch,
+                    private_room_aware,
+                    capabilities,
+                };
+                let session = manager
+                    .adapters()
+                    .attach_managed(manager.sessions(), attach, outbound)
+                    .ok()?;
+                (session, vec![], Some(0), false, false)
+            }
+            _ => return None,
+        };
     let ack = DaemonResponse::AdapterAttached {
         rotation_policy_v1,
+        guest_policy_v1,
         adapter_id: session.adapter_id.clone(),
         rejected_capabilities,
     };

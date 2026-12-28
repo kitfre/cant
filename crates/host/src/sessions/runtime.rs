@@ -547,6 +547,7 @@ impl SessionManager {
                     let reply_turn = reply_channel
                         .zip(source_seq)
                         .and_then(|(room, seq)| mgr.reply_routes.activate(&session_id, room, seq));
+                    let mut turn_token_usage = crate::usage_log::TurnTokenUsage::default();
                     let turn_res = proc
                         .run_turn(
                             &session_id,
@@ -755,6 +756,9 @@ impl SessionManager {
                                         });
                                     }
                                 }
+                                SessionEvent::TurnTokenUsage(usage) => {
+                                    turn_token_usage.saturating_add_assign(usage);
+                                }
                                 SessionEvent::TurnComplete {
                                     assistant_text,
                                     stop_reason,
@@ -769,6 +773,16 @@ impl SessionManager {
                             },
                         )
                         .await;
+
+                    if turn_token_usage.has_activity() {
+                        mgr.record_turn_usage(
+                            &session_id,
+                            turn_seq,
+                            current_driver.name(),
+                            active_observed_model.as_deref(),
+                            turn_token_usage,
+                        );
+                    }
 
                     ticket.set(DrainPhase::Finalizing, Some(turn_seq));
                     drop(reply_turn);

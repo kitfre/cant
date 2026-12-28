@@ -777,6 +777,7 @@ async fn ws_adapter_without_sync_receives_no_events_and_multiplexes_requests() {
             scope: AdapterScope::Global,
             private_room_aware: true,
             rotation_policy_v1: true,
+            guest_policy_v1: false,
             capabilities: vec![],
             worker_driver: None,
         },

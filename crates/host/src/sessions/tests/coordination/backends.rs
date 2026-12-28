@@ -181,14 +181,14 @@ async fn room_choice_is_checked_before_invite_or_branch_even_after_pooled_prefli
         opts.clone(),
         driver,
         admission,
-        PreparedSession::Pooled("sess_grant".into()),
+        PreparedSession::Pooled("sess_grant".into(), None),
         None,
     );
     let by_name = StartSessionOpts {
         channel: Some(" #Orchard ".into()),
         ..opts
     };
-    let child = mgr.start_with_admission(by_name.clone(), admission);
+    let child = mgr.start_with_admission(by_name.clone(), admission).await;
     let branch = mgr.start_with_checkpoint(by_name, admission, "missing".into(), CHIEF.into());
     for result in [pooled, child, branch] {
         let error = result.unwrap_err();
@@ -233,7 +233,7 @@ async fn private_room_denial_precedes_guest_specific_driver_diagnostics() {
         )
         .unwrap();
     use_js_default_with_janet_room(&mgr, &private.id);
-    let start = |channel: &str, admission| {
+    let start = async |channel: &str, admission| {
         mgr.start_with_admission(
             StartSessionOpts {
                 driver: "codex".into(),
@@ -243,13 +243,16 @@ async fn private_room_denial_precedes_guest_specific_driver_diagnostics() {
             },
             admission,
         )
+        .await
         .unwrap_err()
     };
     let denied = "Unknown or inaccessible room.";
-    assert_eq!(start(&private.id, SessionAdmission::Agent), denied);
-    assert_eq!(start("#design", SessionAdmission::Agent), denied);
-    assert_eq!(start("#design", SessionAdmission::LocalAdmin), denied);
-    assert!(start(&private.id, SessionAdmission::LocalAdmin).contains("Managed Janet"));
+    assert_eq!(start(&private.id, SessionAdmission::Agent).await, denied);
+    assert_eq!(start("#design", SessionAdmission::Agent).await, denied);
+    assert_eq!(start("#design", SessionAdmission::LocalAdmin).await, denied);
+    assert!(start(&private.id, SessionAdmission::LocalAdmin)
+        .await
+        .contains("Managed Janet"));
     w.close(mgr);
 }
 
@@ -302,6 +305,7 @@ async fn unbound_and_create_use_default_but_delegated_name_uses_room_override() 
             },
             SessionAdmission::Agent,
         )
+        .await
         .unwrap();
     wait_for_status(&mut events, &child.id, SessionStatus::Idle).await;
     let pins = mgr.backend_settings(Some(&w.room), None).unwrap().pins;
@@ -309,5 +313,203 @@ async fn unbound_and_create_use_default_but_delegated_name_uses_room_override() 
         session_id: child.id,
         guest: Some("janet".into())
     }));
+    w.close(mgr);
+}
+
+#[tokio::test]
+async fn explicit_guest_override_and_guest_policy_v1_routing() {
+    use cant_protocol::daemon::{AdapterScope, Backend, WsServerFrame};
+    use serde_json::json;
+
+    let w = World::new(false, false);
+    let mgr = mixed(&w);
+    let mut events = mgr.subscribe_events();
+    let opts = StartSessionOpts {
+        cwd: w.dir.display().to_string(),
+        driver: "agy".into(),
+        channel: Some(w.room.clone()),
+        role: AgentRole::Peer,
+        ..Default::default()
+    };
+
+    // Room default is Janet; attach a global guest_policy_v1 adapter voting PsychoScript.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (session, _) = mgr.adapters.attach(
+        "guest-ab".into(),
+        "host".into(),
+        AdapterScope::Global,
+        false,
+        None,
+        vec![],
+        tx,
+    );
+    assert!(mgr.adapters.claim_guest_policy(&session));
+
+    // 1. Omitted guest invokes guest_policy_v1 and pins the voted guest (PsychoScript).
+    let expected_room = w.room.clone();
+    let responder = tokio::spawn(async move {
+        let frame = rx.recv().await.unwrap();
+        let call_id = match frame {
+            WsServerFrame::GuestPolicyV1 {
+                call_id,
+                channel_id,
+                role,
+                driver,
+                available,
+            } => {
+                assert_eq!(channel_id.as_deref(), Some(expected_room.as_str()));
+                assert_eq!(role, AgentRole::Peer);
+                assert_eq!(driver, "agy");
+                assert_eq!(available, vec![Backend::Janet, Backend::PsychoScript]);
+                call_id
+            }
+            other => panic!("expected GuestPolicyV1, got {other:?}"),
+        };
+        session.resolve_result(
+            &call_id,
+            true,
+            Some(json!({ "guest": "psychoscript" })),
+            None,
+        );
+        (session, rx)
+    });
+    let via_policy = mgr
+        .start_with_admission(opts.clone(), SessionAdmission::LocalAdmin)
+        .await
+        .unwrap();
+    let (_session, mut rx) = responder.await.unwrap();
+    wait_for_status(&mut events, &via_policy.id, SessionStatus::Idle).await;
+    assert_eq!(
+        mgr.inner.lock().unwrap().sessions[&via_policy.id].repl_guest,
+        Some(GuestId::PsychoScript)
+    );
+
+    // 2. Explicit guest wins without calling the adapter.
+    let explicit = mgr
+        .start_with_admission(
+            StartSessionOpts {
+                guest: Some(Backend::Janet),
+                ..opts.clone()
+            },
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &explicit.id, SessionStatus::Idle).await;
+    assert_eq!(
+        mgr.inner.lock().unwrap().sessions[&explicit.id].repl_guest,
+        Some(GuestId::Janet)
+    );
+    assert!(rx.try_recv().is_err());
+
+    // 3. Explicit guest unsupported by the driver fails cleanly without calling the adapter.
+    let unsupported = mgr
+        .start_with_admission(
+            StartSessionOpts {
+                driver: "codex".into(),
+                guest: Some(Backend::Janet),
+                ..opts.clone()
+            },
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap_err();
+    assert!(unsupported.contains("Managed Janet"), "{unsupported}");
+    assert!(rx.try_recv().is_err());
+
+    // 4. Private room skips non-private_room_aware guest_policy_v1 adapter.
+    let private = mgr
+        .comms
+        .open_private_room(
+            "owner",
+            "editor",
+            &w.dir,
+            Some("secret"),
+            Default::default(),
+        )
+        .unwrap();
+    let in_private = mgr
+        .start_with_admission(
+            StartSessionOpts {
+                channel: Some(private.id),
+                ..opts.clone()
+            },
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &in_private.id, SessionStatus::Idle).await;
+    assert_eq!(
+        mgr.inner.lock().unwrap().sessions[&in_private.id].repl_guest,
+        Some(GuestId::Janet)
+    );
+    assert!(rx.try_recv().is_err());
+
+    // 5. Closed public room whose #name is reused by an open private room must never
+    // shadow the private room or emit GuestPolicyV1 before admission denial.
+    let old_public = mgr
+        .comms
+        .open_channel(
+            "owner",
+            &w.dir,
+            crate::comms::OpenChannelOpts {
+                name: Some("reused".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    mgr.comms
+        .close_channel("owner", &old_public.id, None)
+        .unwrap();
+    let new_private = mgr
+        .comms
+        .open_channel(
+            "owner",
+            &w.dir,
+            crate::comms::OpenChannelOpts {
+                name: Some("reused".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    mgr.comms
+        .update_channel(
+            None,
+            None,
+            crate::comms::ChannelUpdate {
+                group: None,
+                channel: new_private.id.clone(),
+                name: None,
+                topic: None,
+                visibility: Some(cant_protocol::daemon::ChannelVisibility::Private),
+                pinned: None,
+                hub: None,
+                ephemeral: None,
+            },
+            |_| 0,
+        )
+        .unwrap();
+    for target in ["#reused", "#Reused", old_public.id.as_str()] {
+        for admission in [SessionAdmission::Agent, SessionAdmission::LocalAdmin] {
+            let err = mgr
+                .start_with_admission(
+                    StartSessionOpts {
+                        channel: Some(target.into()),
+                        ..opts.clone()
+                    },
+                    admission,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err, "Unknown or inaccessible room.");
+            assert!(
+                rx.try_recv().is_err(),
+                "GuestPolicyV1 must not fire for {target}"
+            );
+        }
+    }
+
     w.close(mgr);
 }

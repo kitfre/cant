@@ -1352,6 +1352,144 @@ async fn rotation_policy_v1_socket_negotiates_and_uses_adapter_result() {
 }
 
 #[tokio::test]
+async fn guest_policy_v1_socket_negotiates_and_uses_adapter_result() {
+    use cant_protocol::daemon::{AgentRole, Backend, WsClientFrame, WsServerFrame};
+    use serde_json::{json, Value};
+
+    let manager = test_manager();
+    let (server, client) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(handle_client(
+        server,
+        manager.clone(),
+        CancellationToken::new(),
+    ));
+    timeout(Duration::from_secs(2), async {
+        let mut ws = crate::transport::client::WsClient::from_unix_stream(client)
+            .await
+            .unwrap();
+        let attach = json!({
+            "kind":"request",
+            "id":"r1",
+            "request": {
+                "type":"attach_adapter", "adapter_id":"bridge", "session_id":"visitor",
+                "scope":"global", "guest_policy_v1":true
+            }
+        });
+        ws.send_raw_text(attach.to_string()).await.unwrap();
+        let ack_frame = ws.recv_frame().await.unwrap().unwrap();
+        let ack: Value = serde_json::to_value(&ack_frame).unwrap();
+        assert_eq!(
+            ack,
+            json!({
+                "kind":"response",
+                "id":"r1",
+                "response": {"type":"adapter_attached", "adapter_id":"bridge", "guest_policy_v1":true}
+            })
+        );
+
+        // Non-private_room_aware adapter is skipped for private rooms.
+        assert!(manager
+            .adapters()
+            .request_guest_policy(
+                Some("ch-priv"),
+                true,
+                AgentRole::Peer,
+                "pi",
+                &[Backend::Janet, Backend::PsychoScript],
+            )
+            .is_none());
+
+        for (reply_value, error, expected) in [
+            (
+                Some(json!({"guest": "psychoscript"})),
+                None,
+                Some(Backend::PsychoScript),
+            ),
+            (Some(json!({"guest": null})), None, None),
+            (
+                Some(json!({"guest": "psychoscript"})),
+                Some("declined"),
+                None,
+            ),
+        ] {
+            let decision = manager
+                .adapters()
+                .request_guest_policy(
+                    Some("ch-1"),
+                    false,
+                    AgentRole::Peer,
+                    "pi",
+                    &[Backend::Janet, Backend::PsychoScript],
+                )
+                .unwrap();
+            let frame = ws.recv_frame().await.unwrap().unwrap();
+            let frame_json: Value = serde_json::to_value(&frame).unwrap();
+            let id = match &frame {
+                WsServerFrame::GuestPolicyV1 { call_id, .. } => call_id.clone(),
+                other => panic!("expected GuestPolicyV1, got {other:?}"),
+            };
+            assert_eq!(
+                frame_json,
+                json!({
+                    "kind":"guest_policy_v1", "call_id":id, "channel_id":"ch-1",
+                    "role":"peer", "driver":"pi", "available":["janet", "psychoscript"]
+                })
+            );
+            ws.send_frame(&WsClientFrame::AdapterResult {
+                call_id: id,
+                ok: true,
+                value: reply_value,
+                error: error.map(String::from),
+            })
+            .await
+            .unwrap();
+            assert_eq!(decision.await, expected);
+        }
+
+        // Single available guest skips callback; unknown guest vote is rejected.
+        assert!(manager
+            .adapters()
+            .request_guest_policy(
+                None,
+                false,
+                AgentRole::Steward,
+                "agy",
+                &[Backend::Janet],
+            )
+            .is_none());
+        let decision = manager
+            .adapters()
+            .request_guest_policy(
+                None,
+                false,
+                AgentRole::Steward,
+                "agy",
+                &[Backend::Janet, Backend::PsychoScript],
+            )
+            .unwrap();
+        let frame = ws.recv_frame().await.unwrap().unwrap();
+        let id = match &frame {
+            WsServerFrame::GuestPolicyV1 { call_id, .. } => call_id.clone(),
+            other => panic!("expected GuestPolicyV1, got {other:?}"),
+        };
+        ws.send_frame(&WsClientFrame::AdapterResult {
+            call_id: id,
+            ok: true,
+            value: Some(json!({"guest": "monty"})),
+            error: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(decision.await, None);
+
+        ws.close().await;
+        task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn global_adapter_connection_attaches_and_cleans_up_on_disconnect() {
     use cant_protocol::daemon::{
         AdapterScope, ExternalCapabilitySpec, WsClientFrame, WsServerFrame,
@@ -1371,6 +1509,7 @@ async fn global_adapter_connection_attaches_and_cleans_up_on_disconnect() {
         .unwrap();
     let req = DaemonRequest::AttachAdapter {
         rotation_policy_v1: false,
+        guest_policy_v1: false,
         private_room_aware: true,
         adapter_id: "global-bridge".into(),
         session_id: "bridge-host".into(),
@@ -1446,6 +1585,7 @@ async fn adapter_attach_and_update_report_rejected_invalid_capabilities() {
         .unwrap();
     let attach = DaemonRequest::AttachAdapter {
         rotation_policy_v1: true,
+        guest_policy_v1: false,
         private_room_aware: true,
         adapter_id: "emu-ui".into(),
         session_id: "emu-user".into(),
@@ -1483,6 +1623,7 @@ async fn adapter_attach_and_update_report_rejected_invalid_capabilities() {
             response:
                 DaemonResponse::AdapterAttached {
                     rotation_policy_v1: false,
+                    guest_policy_v1: false,
                     adapter_id,
                     rejected_capabilities,
                 },

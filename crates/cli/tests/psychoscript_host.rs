@@ -835,6 +835,7 @@ async fn mixed_settings_route_rooms_but_never_repin_pi() {
             system_prompt: None,
             role: Default::default(),
             workbench_skills: None,
+            guest: None,
         })
         .await;
         let Response::SessionStarted { session } = reply else {

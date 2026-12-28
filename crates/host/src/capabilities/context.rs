@@ -739,6 +739,7 @@ async fn handle_branch(ctx: &CallContext, args: Value) -> Result<Value, Capabili
         parent_session_id: (!caller_sid.trim().is_empty()).then_some(caller_sid.clone()),
         system_prompt: opt_str(&args, "systemPrompt").map(ToOwned::to_owned),
         role,
+        guest: None,
     };
 
     let summary = if let Some(workspace) = args.get("workspace").filter(|v| !v.is_null()) {

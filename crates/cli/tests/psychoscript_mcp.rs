@@ -185,6 +185,7 @@ async fn exercise() -> std::io::Result<()> {
             system_prompt: None,
             role: Default::default(),
             workbench_skills: None,
+            guest: None,
         })
         .await;
         let Response::SessionStarted { session } = reply else {

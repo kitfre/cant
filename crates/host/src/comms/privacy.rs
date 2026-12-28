@@ -178,6 +178,35 @@ impl CommsHub {
             .map(|(room, handle, ())| (room, handle))
     }
 
+    /// Resolve a target room reference using the exact lookup, open-room, and
+    /// private-room admission rules of `bind_new_session_checked`, without
+    /// mutating room state. Returns `Ok(Some((channel_id, is_private)))` for an
+    /// accessible open room, `Ok(None)` for a missing `#name` that start will
+    /// create as a public room, or `Err(...)` when closed/inaccessible/unknown.
+    pub(crate) fn inspect_start_room(
+        &self,
+        channel: &str,
+        admission: SessionAdmission,
+    ) -> Result<Option<(String, bool)>, String> {
+        let trimmed = channel.trim();
+        let inner = self.inner.lock().unwrap();
+        let existing = lookup_channel_locked(&inner, trimmed);
+        if let Some(ch_id) = existing {
+            let room = &inner.channels[&ch_id];
+            if !room.is_open_room()
+                || (room.visibility == ChannelVisibility::Private
+                    && (admission != SessionAdmission::LocalAdmin || trimmed != ch_id))
+            {
+                return Err("Unknown or inaccessible room.".into());
+            }
+            Ok(Some((ch_id, room.visibility == ChannelVisibility::Private)))
+        } else if trimmed.starts_with('#') {
+            Ok(None)
+        } else {
+            Err("Unknown room.".into())
+        }
+    }
+
     /// Only an immutable ID is an invitation target. Never convert an authorization
     /// or handle conflict into a request to create a public room.
     #[allow(clippy::too_many_arguments)]
