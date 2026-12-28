@@ -5423,3 +5423,108 @@ async fn nested_cargo_target_cache_with_cachedir_tag_is_preserved_while_tracked_
         pool.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn large_copy_overlay_streams_within_256mib_cap_stays_isolated_and_rejects_oversized() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    for kind in ["git", "no-colocate"] {
+        if kind == "no-colocate" && !jj_available() {
+            continue;
+        }
+        let (mut f, r) = init(kind);
+        put(&r, ".gitignore", "local/\n");
+        if kind == "git" {
+            cmd(&r, "git add .gitignore");
+            cmd(&r, "git commit -m ignore-local");
+        } else {
+            cmd(&r, "jj commit -m ignore-local");
+            cmd(&r, "jj bookmark move trunk --to @-");
+        }
+
+        // 1. 40 MiB sparse-backed file (> old 32 MiB cap, < 256 MiB cap) overlays cleanly.
+        let size: u64 = 40 << 20;
+        fs::create_dir_all(r.join("local")).unwrap();
+        let src_blob = r.join("local/libdemo.a");
+        {
+            let mut file = fs::File::create(&src_blob).unwrap();
+            file.write_all(b"!<arch>\nhead-v1").unwrap();
+            file.seek(SeekFrom::Start(size - 8)).unwrap();
+            file.write_all(b"tail-v1!").unwrap();
+        }
+        f.config
+            .pool
+            .repos
+            .get_mut(&r)
+            .unwrap()
+            .overlay
+            .push(entry("local/libdemo.a", OverlayMode::Copy));
+
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let dst_blob = g.path.join("local/libdemo.a");
+        let meta = fs::symlink_metadata(&dst_blob).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(meta.len(), size);
+        assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+
+        // 2. Mutating the slot's copy must NOT mutate the source file (CoW isolation)
+        // and must fail verification on release; confirmed reset restores it cleanly.
+        let g2 = grant(&pool).await.unwrap();
+        {
+            let mut dst = fs::OpenOptions::new().write(true).open(&dst_blob).unwrap();
+            dst.write_all(b"TAMPERED").unwrap();
+        }
+        let mut src_head = [0u8; 15];
+        fs::File::open(&src_blob)
+            .unwrap()
+            .read_exact(&mut src_head)
+            .unwrap();
+        assert_eq!(
+            &src_head, b"!<arch>\nhead-v1",
+            "{kind}: mutating slot Copy overlay must never modify source"
+        );
+        let _ = release(&pool, &g2).await;
+        let dirty = pool.snapshot().repos[0].slots[0].clone();
+        assert!(matches!(dirty.state, SlotState::Dirty { .. }));
+        // Tampered Copy overlay refuses silent overwrite on reset until cleared.
+        assert_eq!(
+            pool.reset(g2.slot_id.clone(), dirty.version, true).await,
+            Err(PoolError::Unsafe)
+        );
+        fs::remove_file(&dst_blob).unwrap();
+        let ver = pool.snapshot().repos[0].slots[0].version;
+        let idle = pool.reset(g2.slot_id.clone(), ver, true).await.unwrap();
+        assert_eq!(idle.state, SlotState::Idle);
+        let mut restored_head = [0u8; 15];
+        fs::File::open(&dst_blob)
+            .unwrap()
+            .read_exact(&mut restored_head)
+            .unwrap();
+        assert_eq!(&restored_head, b"!<arch>\nhead-v1");
+
+        // 3. Updating source replaces the Copy overlay cleanly on next lease.
+        {
+            let mut file = fs::OpenOptions::new().write(true).open(&src_blob).unwrap();
+            file.write_all(b"!<arch>\nhead-v2").unwrap();
+        }
+        let g3 = grant(&pool).await.unwrap();
+        let mut updated_head = [0u8; 15];
+        fs::File::open(&dst_blob)
+            .unwrap()
+            .read_exact(&mut updated_head)
+            .unwrap();
+        assert_eq!(&updated_head, b"!<arch>\nhead-v2");
+        assert_eq!(release(&pool, &g3).await.unwrap().state, SlotState::Idle);
+
+        // 4. Exceeding the 256 MiB Copy cap fails closed without installing.
+        fs::File::create(&src_blob)
+            .unwrap()
+            .set_len(257 << 20)
+            .unwrap();
+        assert_eq!(grant(&pool).await.unwrap_err(), PoolError::Unsafe);
+
+        pool.shutdown().await.unwrap();
+    }
+}

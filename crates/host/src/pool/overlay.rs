@@ -443,19 +443,23 @@ pub(super) async fn tracked_for_reset(
     Ok(paths)
 }
 
-// A bounded snapshot lets us validate all source entries before creating any
-// destination. None denotes a directory; even empty directories are managed.
-type CopyTree = BTreeMap<PathBuf, Option<Vec<u8>>>;
-fn capture(
+const COPY_MAX_BYTES: u64 = 256 << 20;
+const COPY_BUF_BYTES: usize = 64 << 10;
+
+// A bounded tree inventory (`path -> is_dir`) lets us validate all source
+// entries before creating any destination, without buffering file bytes in RAM.
+type CopyManifest = BTreeMap<PathBuf, bool>;
+
+fn inspect_entry(
     dir: &File,
     name: &Path,
     path: &Path,
     private: bool,
-    files: &mut CopyTree,
+    entries: &mut CopyManifest,
     remaining: &mut Option<u64>,
 ) -> Result<()> {
     valid(path)?;
-    ensure(files.len() < 16384 && path.components().count() < 128)?;
+    ensure(entries.len() < 16384 && path.components().count() < 128)?;
     let child = open(dir, name, OFlags::RDONLY)?;
     let m = safe(child.metadata())?;
     ensure(
@@ -464,35 +468,124 @@ fn capture(
                 && m.mode() & 0o7777 == if m.is_dir() { 0o700 } else { 0o600 }),
     )?;
     if m.is_dir() {
-        files.insert(path.to_owned(), None);
+        entries.insert(path.to_owned(), true);
         for n in names(&child)? {
-            capture(&child, &n, &path.join(&n), private, files, remaining)?;
+            inspect_entry(&child, &n, &path.join(&n), private, entries, remaining)?;
         }
     } else {
         ensure(m.is_file() && m.nlink() == 1)?;
-        // Write-through overlays need the no-follow type/ownership walk,
-        // not a copy (or a size limit) of the asset bytes.
-        let Some(remaining) = remaining else {
-            files.insert(path.to_owned(), Some(Vec::new()));
-            return Ok(());
-        };
-        ensure(m.len() <= *remaining)?;
-        let mut data = Vec::new();
-        safe(child.take(*remaining + 1).read_to_end(&mut data))?;
-        *remaining = remaining
-            .checked_sub(data.len() as u64)
-            .ok_or(PoolError::Unsafe)?;
-        files.insert(path.to_owned(), Some(data));
+        if let Some(rem) = remaining.as_mut() {
+            *rem = rem.checked_sub(m.len()).ok_or(PoolError::Unsafe)?;
+        }
+        entries.insert(path.to_owned(), false);
     }
     Ok(())
 }
-fn copy_tree(root: &File, e: &OverlayEntry, private: bool) -> Result<CopyTree> {
+
+fn inspect_copy_tree(root: &File, e: &OverlayEntry, private: bool) -> Result<CopyManifest> {
     let (parent, name) = parent(root, &e.path, false)?;
-    let mut files = BTreeMap::new();
-    let mut remaining = (e.mode == OverlayMode::Copy).then_some(32 << 20);
-    capture(&parent, name, &e.path, private, &mut files, &mut remaining)?;
-    Ok(files)
+    let mut entries = BTreeMap::new();
+    let mut remaining = (e.mode == OverlayMode::Copy).then_some(COPY_MAX_BYTES);
+    inspect_entry(
+        &parent,
+        name,
+        &e.path,
+        private,
+        &mut entries,
+        &mut remaining,
+    )?;
+    Ok(entries)
 }
+
+fn stream_hash_file(
+    file: &mut File,
+    expected_len: u64,
+    remaining: &mut u64,
+    h: &mut blake3::Hasher,
+    buf: &mut [u8],
+) -> Result<()> {
+    ensure(expected_len <= *remaining)?;
+    h.update(&expected_len.to_le_bytes());
+    let mut read_total: u64 = 0;
+    loop {
+        let n = safe(file.read(buf))?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total.checked_add(n as u64).ok_or(PoolError::Unsafe)?;
+        ensure(read_total <= expected_len)?;
+        h.update(&buf[..n]);
+    }
+    ensure(read_total == expected_len)?;
+    *remaining = remaining.checked_sub(read_total).ok_or(PoolError::Unsafe)?;
+    Ok(())
+}
+
+/// Stream-hash a validated `OverlayMode::Copy` tree in deterministic `PathBuf`
+/// order using a bounded 64 KiB buffer (byte-for-byte identical BLAKE3 manifest
+/// digest without buffering whole files in RAM).
+fn hash_copy_tree(root: &File, e: &OverlayEntry, private: bool) -> Result<(CopyManifest, String)> {
+    let entries = inspect_copy_tree(root, e, private)?;
+    let mut remaining = COPY_MAX_BYTES;
+    let mut h = blake3::Hasher::new();
+    let mut buf = vec![0u8; COPY_BUF_BYTES];
+    for (p, is_dir) in &entries {
+        hash_field(&mut h, p.as_os_str().as_encoded_bytes());
+        h.update(&[u8::from(!*is_dir)]);
+        if !*is_dir {
+            let (parent_fd, name) = parent(root, p, false)?;
+            let mut file = open(&parent_fd, name, OFlags::RDONLY)?;
+            let m = safe(file.metadata())?;
+            ensure(m.is_file() && m.nlink() == 1)?;
+            ensure(
+                !private || (m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o7777 == 0o600),
+            )?;
+            stream_hash_file(&mut file, m.len(), &mut remaining, &mut h, &mut buf)?;
+        }
+    }
+    Ok((entries, h.finalize().to_hex().to_string()))
+}
+
+fn copy_and_hash_file(
+    src_file: &mut File,
+    dst_file: &mut File,
+    expected_len: u64,
+    remaining: &mut u64,
+    h: &mut blake3::Hasher,
+    buf: &mut [u8],
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if at::ioctl_ficlone(&*dst_file, &*src_file).is_ok() {
+        let dst_m = safe(dst_file.metadata())?;
+        ensure(
+            dst_m.is_file()
+                && dst_m.nlink() == 1
+                && dst_m.uid() == unsafe { libc::geteuid() }
+                && dst_m.mode() & 0o7777 == 0o600,
+        )?;
+        safe(std::io::Seek::rewind(dst_file))?;
+        return stream_hash_file(dst_file, dst_m.len(), remaining, h, buf);
+    }
+
+    safe(dst_file.set_len(0))?;
+    ensure(expected_len <= *remaining)?;
+    h.update(&expected_len.to_le_bytes());
+    let mut copied: u64 = 0;
+    loop {
+        let n = safe(src_file.read(buf))?;
+        if n == 0 {
+            break;
+        }
+        copied = copied.checked_add(n as u64).ok_or(PoolError::Unsafe)?;
+        ensure(copied <= expected_len)?;
+        safe(dst_file.write_all(&buf[..n]))?;
+        h.update(&buf[..n]);
+    }
+    ensure(copied == expected_len)?;
+    *remaining = remaining.checked_sub(copied).ok_or(PoolError::Unsafe)?;
+    Ok(())
+}
+
 fn parent<'a>(root: &File, p: &'a Path, create: bool) -> Result<(File, &'a Path)> {
     valid(p)?;
     Ok((
@@ -515,17 +608,6 @@ fn parent_in_orphan_cache<'a>(root: &File, p: &'a Path) -> Result<(File, &'a Pat
 fn hash_field(h: &mut blake3::Hasher, data: &[u8]) {
     h.update(&(data.len() as u64).to_le_bytes());
     h.update(data);
-}
-fn digest(tree: &CopyTree) -> String {
-    let mut h = blake3::Hasher::new();
-    for (p, bytes) in tree {
-        hash_field(&mut h, p.as_os_str().as_encoded_bytes());
-        h.update(&[u8::from(bytes.is_some())]);
-        if let Some(data) = bytes {
-            hash_field(&mut h, data);
-        }
-    }
-    h.finalize().to_hex().to_string()
 }
 pub(super) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T> + Send + 'static,
@@ -575,9 +657,9 @@ pub(super) async fn incoming_for(
     for e in entries {
         let r = repo.source.clone();
         let entry = e.clone();
-        let files = blocking(move || copy_tree(&root(&r)?, &entry, false)).await?;
-        for (path, data) in files {
-            let directory = data.is_none() && (path != e.path || e.mode == OverlayMode::Copy);
+        let files = blocking(move || inspect_copy_tree(&root(&r)?, &entry, false)).await?;
+        for (path, is_dir) in files {
+            let directory = is_dir && (path != e.path || e.mode == OverlayMode::Copy);
             ensure(ignored(&rules, &path, directory))?;
             paths.insert(path);
         }
@@ -776,50 +858,112 @@ fn link_hash(target: &Path) -> String {
 }
 fn managed(src: &Path, dest: &File, e: &OverlayEntry) -> Result<String> {
     match e.mode {
-        OverlayMode::Copy => Ok(digest(&copy_tree(dest, e, true)?)),
+        OverlayMode::Copy => Ok(hash_copy_tree(dest, e, true)?.1),
         OverlayMode::Symlink => {
             let (d, n) = parent(dest, &e.path, false)?;
             let target = src.join(&e.path);
             link(&d, n, &target)?;
-            copy_tree(&root(src)?, e, false)?;
+            inspect_copy_tree(&root(src)?, e, false)?;
             Ok(link_hash(&target))
         }
     }
 }
+
+fn cleanup_staged(dir: &File, created: &[(PathBuf, bool)]) {
+    for (stage, is_dir) in created.iter().rev() {
+        if let Ok((d, n)) = parent(dir, stage, false) {
+            let _ = at::unlinkat(
+                &d,
+                n,
+                if *is_dir {
+                    AtFlags::REMOVEDIR
+                } else {
+                    AtFlags::empty()
+                },
+            );
+        }
+    }
+}
+
 fn install_copy_tree(
     src: &Path,
     dest: &File,
     e: &OverlayEntry,
     old: Option<&String>,
-    files: &CopyTree,
-    hash: &str,
+    expected_hash: &str,
 ) -> Result<String> {
+    let src_root = root(src)?;
+    let entries = inspect_copy_tree(&src_root, e, false)?;
     let (dir, name) = parent(dest, &e.path, true)?;
     let temp = PathBuf::from(format!(".cant-{}", uuid::Uuid::new_v4()));
-    for (path, data) in files {
-        let relative = safe(path.strip_prefix(&e.path))?;
-        let stage = if relative.as_os_str().is_empty() {
-            temp.clone()
-        } else {
-            temp.join(relative)
-        };
-        let (d, n) = parent(&dir, &stage, false)?;
-        if let Some(data) = data {
-            safe(open(&d, n, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?.write_all(data))?;
-        } else {
-            safe(at::mkdirat(&d, n, Mode::RWXU))?;
+    let mut created: Vec<(PathBuf, bool)> = Vec::new();
+    let staged = (|| -> Result<String> {
+        let mut remaining = COPY_MAX_BYTES;
+        let mut h = blake3::Hasher::new();
+        let mut buf = vec![0u8; COPY_BUF_BYTES];
+        for (path, is_dir) in &entries {
+            hash_field(&mut h, path.as_os_str().as_encoded_bytes());
+            h.update(&[u8::from(!*is_dir)]);
+            let relative = safe(path.strip_prefix(&e.path))?;
+            let stage = if relative.as_os_str().is_empty() {
+                temp.clone()
+            } else {
+                temp.join(relative)
+            };
+            let (d, n) = parent(&dir, &stage, false)?;
+            if *is_dir {
+                safe(at::mkdirat(&d, n, Mode::RWXU))?;
+                created.push((stage, true));
+            } else {
+                let (src_parent, src_name) = parent(&src_root, path, false)?;
+                let mut src_file = open(&src_parent, src_name, OFlags::RDONLY)?;
+                let src_m = safe(src_file.metadata())?;
+                ensure(src_m.is_file() && src_m.nlink() == 1)?;
+                let mut dst_file = open(&d, n, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL)?;
+                created.push((stage, false));
+                copy_and_hash_file(
+                    &mut src_file,
+                    &mut dst_file,
+                    src_m.len(),
+                    &mut remaining,
+                    &mut h,
+                    &mut buf,
+                )?;
+            }
         }
-    }
+        Ok(h.finalize().to_hex().to_string())
+    })();
+    let staged_hash = match staged {
+        Ok(hash) if hash == expected_hash => hash,
+        Ok(_) => {
+            cleanup_staged(&dir, &created);
+            return Err(PoolError::Unsafe);
+        }
+        Err(err) => {
+            cleanup_staged(&dir, &created);
+            return Err(err);
+        }
+    };
     if let Some(old) = old {
-        let existing = copy_tree(dest, e, true)?;
-        ensure(digest(&existing) == *old)?;
+        let (existing, existing_hash) = match hash_copy_tree(dest, e, true) {
+            Ok(res) if res.1 == *old => res,
+            Ok(_) => {
+                cleanup_staged(&dir, &created);
+                return Err(PoolError::Unsafe);
+            }
+            Err(err) => {
+                cleanup_staged(&dir, &created);
+                return Err(err);
+            }
+        };
+        ensure(existing_hash == *old)?;
         // Only remove the names in the verified manifest, never recursive rm.
-        for (path, data) in existing.iter().rev() {
+        for (path, is_dir) in existing.iter().rev() {
             let (d, n) = parent(dest, path, false)?;
             safe(at::unlinkat(
                 &d,
                 n,
-                if data.is_none() {
+                if *is_dir {
                     AtFlags::REMOVEDIR
                 } else {
                     AtFlags::empty()
@@ -834,8 +978,8 @@ fn install_copy_tree(
         name,
         RenameFlags::NOREPLACE,
     ))?;
-    ensure(managed(src, dest, e)? == hash)?;
-    Ok(hash.to_owned())
+    ensure(managed(src, dest, e)? == staged_hash)?;
+    Ok(staged_hash)
 }
 fn install_entry(
     src: &Path,
@@ -853,12 +997,11 @@ fn install_entry(
         }
         return managed(src, dest, e);
     }
-    let files = copy_tree(&root(src)?, e, false)?;
-    let hash = digest(&files);
+    let (_, hash) = hash_copy_tree(&root(src)?, e, false)?;
     if old == Some(&hash) {
         return Ok(hash);
     }
-    install_copy_tree(src, dest, e, old, &files, &hash)
+    install_copy_tree(src, dest, e, old, &hash)
 }
 pub(super) async fn install(
     repo: &Repository,
@@ -909,18 +1052,17 @@ pub(super) async fn install_journaled(
                 .await?;
                 continue;
             }
-            // Retained Copy overlay: verify old bytes and snapshot source first.
+            // Retained Copy overlay: verify old bytes and stream-hash source first.
             // If source changed, journal old + intended new digests before
             // replacing so crashes on either side of rename recover cleanly.
             let dest = safe(reservation.dir.try_clone())?;
             let src_read = src.clone();
             let entry_read = entry.clone();
             let old_check = old_hash.clone();
-            let (files, new_hash) = blocking(move || {
+            let new_hash = blocking(move || {
                 ensure(managed(&src_read, &dest, &entry_read)? == old_check)?;
-                let files = copy_tree(&root(&src_read)?, &entry_read, false)?;
-                let hash = digest(&files);
-                Ok((files, hash))
+                let (_, hash) = hash_copy_tree(&root(&src_read)?, &entry_read, false)?;
+                Ok(hash)
             })
             .await?;
             if new_hash == old_hash {
@@ -937,7 +1079,6 @@ pub(super) async fn install_journaled(
                     &dest,
                     &entry,
                     Some(&old_for_replace),
-                    &files,
                     &new_for_replace,
                 )
             })
@@ -956,7 +1097,7 @@ pub(super) async fn install_journaled(
                 let src_check = src.clone();
                 let entry_check = entry.clone();
                 blocking(move || {
-                    copy_tree(&root(&src_check)?, &entry_check, false)?;
+                    inspect_copy_tree(&root(&src_check)?, &entry_check, false)?;
                     Ok(())
                 })
                 .await?;
@@ -969,17 +1110,15 @@ pub(super) async fn install_journaled(
             OverlayMode::Copy => {
                 let src_read = src.clone();
                 let entry_read = entry.clone();
-                let (files, expected) = blocking(move || {
-                    let files = copy_tree(&root(&src_read)?, &entry_read, false)?;
-                    let hash = digest(&files);
-                    Ok((files, hash))
+                let expected = blocking(move || {
+                    let (_, hash) = hash_copy_tree(&root(&src_read)?, &entry_read, false)?;
+                    Ok(hash)
                 })
                 .await?;
                 j.checkpoint_overlay_entry(e.path.clone(), expected.clone())
                     .await?;
                 let dest = safe(reservation.dir.try_clone())?;
-                blocking(move || install_copy_tree(&src, &dest, &entry, None, &files, &expected))
-                    .await?;
+                blocking(move || install_copy_tree(&src, &dest, &entry, None, &expected)).await?;
             }
         }
     }
@@ -1362,7 +1501,7 @@ pub(super) async fn plan_reset(
                             path: p.path.clone(),
                             mode: OverlayMode::Copy,
                         };
-                        let disk_hash = digest(&copy_tree(&dest, &copy, true)?);
+                        let (_, disk_hash) = hash_copy_tree(&dest, &copy, true)?;
                         ensure(disk_hash == p.old_hash || disk_hash == p.new_hash)?;
                         Some((p.path.clone(), disk_hash))
                     }
