@@ -279,6 +279,19 @@ impl SlotRecord {
             anchor.expected_head = obs.head.clone();
             anchor.cursor = obs.cursor.clone();
             changed = false;
+        } else if !changed {
+            // Keep anchor.cursor aligned across 2-part -> 3-part cursor backfill
+            // and idle Git reflog prefix compaction.
+            let roll_anchor = self.observed.as_ref().is_some_and(|old| {
+                old.cursor != obs.cursor
+                    && git::same_cursor(&old.cursor, &obs.cursor)
+                    && self.anchor.as_ref().is_some_and(|a| a.cursor == old.cursor)
+            });
+            if roll_anchor {
+                if let Some(anchor) = &mut self.anchor {
+                    anchor.cursor = obs.cursor.clone();
+                }
+            }
         }
         self.observe(obs);
         if changed && idle {
@@ -296,7 +309,7 @@ impl SlotRecord {
         if matches!(self.state, SlotState::Idle) && obs.ahead == 0 && obs.dirty.is_none() {
             return old.head != obs.head
                 || old.fingerprint != obs.fingerprint
-                || old.cursor != obs.cursor;
+                || !git::same_cursor(&old.cursor, &obs.cursor);
         }
         !old.same_work(obs)
     }
@@ -574,14 +587,26 @@ impl Actor {
             } else {
                 match backend.inspect(&repo, slot).await {
                     Ok(obs) => {
-                        // Backfill display metadata without reclassifying the slot
-                        // or invalidating a review fence on upgrade.
+                        // Backfill display metadata or upgraded/compacted cursor without
+                        // reclassifying the slot or invalidating a review fence on upgrade.
                         if !slot.unverified_lineage()
                             && slot.observed.as_ref().is_some_and(|old| {
                                 old.same_work(&obs) && old.verified_op == obs.verified_op
                             })
                         {
+                            let cursor_rolled = slot.observed.as_ref().is_some_and(|old| {
+                                old.cursor != obs.cursor
+                                    && slot.anchor.as_ref().is_some_and(|a| a.cursor == old.cursor)
+                            });
+                            if cursor_rolled {
+                                if let Some(anchor) = &mut slot.anchor {
+                                    anchor.cursor = obs.cursor.clone();
+                                }
+                            }
                             slot.observed = Some(obs);
+                            if cursor_rolled && matches!(slot.state, SlotState::Idle) {
+                                slot.commit(&repo, &store, None).await?;
+                            }
                             continue;
                         }
                         let was_idle = matches!(slot.state, SlotState::Idle);

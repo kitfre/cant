@@ -616,21 +616,88 @@ async fn stack(p: &Path, t: &Revision, h: &Revision) -> Result<String> {
     )
     .await
 }
+fn parse_reflog_cursor(cursor: &str) -> Result<(usize, &str, Option<&str>)> {
+    let (len, rest) = cursor.split_once(':').ok_or(PoolError::Unsafe)?;
+    let len = safe(len.parse())?;
+    let (hash, tail_hash) = match rest.split_once(':') {
+        Some((h, t)) if !h.is_empty() && !t.is_empty() && !t.contains(':') => (h, Some(t)),
+        Some(_) => return Err(PoolError::Unsafe),
+        None if !rest.is_empty() => (rest, None),
+        None => return Err(PoolError::Unsafe),
+    };
+    Ok((len, hash, tail_hash))
+}
+
+/// True when `new` represents the same slot cursor as `old`:
+/// - exact equality (all `jj` op cursors and unchanged Git cursors),
+/// - legacy 2-part `{len}:{hash}` upgraded in place to 3-part `{len}:{hash}:{tail}`,
+/// - compacted 3-part Git reflog cursor where `new_len < old_len` and `tail` is identical.
+pub(super) fn same_cursor(old: &str, new: &str) -> bool {
+    if old == new {
+        return true;
+    }
+    let (Ok((old_len, old_hash, old_tail)), Ok((new_len, new_hash, Some(new_tail)))) =
+        (parse_reflog_cursor(old), parse_reflog_cursor(new))
+    else {
+        return false;
+    };
+    match old_tail {
+        None => old_len == new_len && old_hash == new_hash,
+        Some(old_t) => new_len < old_len && old_t == new_tail,
+    }
+}
+
 fn reflog(s: &SlotRecord, h: &Revision, fresh: bool) -> Result<String> {
     let log = metadata_bytes(&admin(&s.path)?.join("logs/HEAD"))?;
     let text = safe(std::str::from_utf8(&log))?;
-    ensure(
-        text.ends_with('\n') && text.lines().last().and_then(|l| l.split(' ').nth(1)) == Some(&h.0),
-    )?;
+    let last_line = text
+        .strip_suffix('\n')
+        .and_then(|t| t.rsplit('\n').next())
+        .ok_or(PoolError::Unsafe)?;
+    ensure(last_line.split(' ').nth(1) == Some(&h.0))?;
     if !fresh {
         let a = anchor(s)?;
-        let (len, hash) = a.cursor.split_once(':').ok_or(PoolError::Unsafe)?;
-        let (before, after) = text
-            .split_at_checked(safe(len.parse())?)
-            .ok_or(PoolError::Unsafe)?;
-        ensure(blake3::hash(before.as_bytes()).to_hex().as_str() == hash)?;
+        let (len, hash, tail_hash) = parse_reflog_cursor(&a.cursor)?;
+        let after = if let Some((before, after)) = text.split_at_checked(len) {
+            if blake3::hash(before.as_bytes()).to_hex().as_str() == hash {
+                Some(after)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let after = match after {
+            Some(after) => after,
+            None => {
+                // Allow genuine Git reflog prefix compaction (e.g., `git gc --auto` expiring
+                // pre-lease entries at the top of `logs/HEAD`): the exact pre-lease anchor line
+                // must still appear uniquely at a strictly smaller byte offset (`prefix_end < len`)
+                // with `new_oid == expected_head`, and every entry after it must still form a
+                // strict forward `commit: ` chain to `h`.
+                let expected_tail = tail_hash.ok_or(PoolError::Unsafe)?;
+                let mut offset = 0usize;
+                let mut matched_end: Option<usize> = None;
+                for raw in text.split_inclusive('\n') {
+                    let line = raw.strip_suffix('\n').unwrap_or(raw);
+                    offset += raw.len();
+                    if line.split(' ').nth(1) == Some(&a.expected_head.0)
+                        && blake3::hash(line.as_bytes()).to_hex().as_str() == expected_tail
+                    {
+                        if matched_end.is_some() {
+                            return Err(PoolError::Unsafe);
+                        }
+                        matched_end = Some(offset);
+                    }
+                }
+                let prefix_end = matched_end.ok_or(PoolError::Unsafe)?;
+                ensure(prefix_end < len)?;
+                &text[prefix_end..]
+            }
+        };
         let mut tip = a.expected_head.clone();
-        for entry in after.lines() {
+        for raw in after.split_inclusive('\n') {
+            let entry = raw.strip_suffix('\n').unwrap_or(raw);
             let (ids, msg) = entry.split_once('\t').ok_or(PoolError::Unsafe)?;
             let mut ids = ids.split(' ');
             ensure(ids.next() == Some(&tip.0) && msg.starts_with("commit: "))?;
@@ -638,7 +705,12 @@ fn reflog(s: &SlotRecord, h: &Revision, fresh: bool) -> Result<String> {
         }
         ensure(&tip == h)?;
     }
-    Ok(format!("{}:{}", log.len(), blake3::hash(&log).to_hex()))
+    Ok(format!(
+        "{}:{}:{}",
+        log.len(),
+        blake3::hash(&log).to_hex(),
+        blake3::hash(last_line.as_bytes()).to_hex()
+    ))
 }
 fn pin_name(s: &SlotRecord) -> String {
     format!("refs/cant/pool/{}", s.id.0)
@@ -1029,7 +1101,7 @@ async fn removals(entries: &[crate::config::OverlayEntry], p: &Path) -> Result<V
         .split_terminator('\0')
         .map(|name| {
             let path = Path::new(name);
-            ensure(!path.starts_with("target") && !overlay::overlaps(entries, path))?;
+            ensure(!overlay::in_slot_warm_cache(p, path)? && !overlay::overlaps(entries, path))?;
             ensure(
                 !name.contains(['\r', '\n']) && safe(p.join(path).symlink_metadata())?.is_file(),
             )?;
@@ -1094,7 +1166,16 @@ pub(super) async fn reset(
         j.checkpoint_overlay_manifest(plan.active.manifest.clone())
             .await?;
         j.record_failure(
-            overlay::purge_stray_for_reset(repo, &s, held, &plan.active, &protected).await,
+            overlay::purge_stray_for_reset(
+                repo,
+                &s,
+                held,
+                &plan.active,
+                &protected,
+                None,
+                &base.rev,
+            )
+            .await,
         )?;
         plan.active
     } else {

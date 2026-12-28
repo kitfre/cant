@@ -169,14 +169,19 @@ pub struct Observed {
 }
 
 impl Observed {
+    /// Directional check (`self` = older observation, `other` = newer observation):
+    /// accepts unchanged work as well as monotonic Git reflog cursor upgrades
+    /// (2-part -> 3-part) and prefix compaction (`new_len < old_len`).
     fn same_slot_work(&self, other: &Self) -> bool {
         self.head == other.head
             && self.ahead == other.ahead
             && self.dirty == other.dirty
             && self.fingerprint == other.fingerprint
-            && self.cursor == other.cursor
+            && git::same_cursor(&self.cursor, &other.cursor)
     }
 
+    /// Directional check (`self` = older observation, `other` = newer observation)
+    /// that both the slot's work and destination target remain unchanged.
     fn same_work(&self, other: &Self) -> bool {
         self.target == other.target && self.same_slot_work(other)
     }

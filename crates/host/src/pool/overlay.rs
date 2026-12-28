@@ -218,12 +218,78 @@ pub(super) fn siblings(repo: &Repository, create: bool) -> Result<()> {
     Ok(())
 }
 
+const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+fn has_cachedir_tag(dir: &File) -> bool {
+    let Ok(mut f) = open(dir, Path::new("CACHEDIR.TAG"), OFlags::RDONLY) else {
+        return false;
+    };
+    let Ok(m) = f.metadata() else {
+        return false;
+    };
+    if !m.is_file() || m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
+        return false;
+    }
+    let mut buf = [0u8; 43];
+    f.read_exact(&mut buf).is_ok() && buf == CACHEDIR_TAG_SIGNATURE
+}
+
+/// True when `path` is a nested Cargo build directory (`<pkg>/target`) proven by
+/// a user-owned regular `CACHEDIR.TAG` file inside `dir`.
+fn is_nested_cargo_cache_dir(dir: &File, path: &Path) -> bool {
+    path != Path::new("target")
+        && path.file_name() == Some(std::ffi::OsStr::new("target"))
+        && has_cachedir_tag(dir)
+}
+
+/// Warm tool build cache directories identified by path alone (Cargo root `target/`
+/// and Blood `.blood/` at any package depth).
+pub(super) fn is_warm_cache_dir(path: &Path) -> bool {
+    path == Path::new("target") || path.file_name() == Some(std::ffi::OsStr::new(".blood"))
+}
+
+/// True when `path` is or lies inside a path-identified warm build cache
+/// (root `target/` or any `.blood/`).
+pub(super) fn in_warm_cache(path: &Path) -> bool {
+    path.starts_with("target") || path.components().any(|c| c.as_os_str() == ".blood")
+}
+
+/// True when `path` lies inside any warm build cache in `slot`, including a
+/// nested Cargo `<pkg>/target/` directory verified by `CACHEDIR.TAG`.
+pub(super) fn in_slot_warm_cache(slot: &Path, path: &Path) -> Result<bool> {
+    if in_warm_cache(path) {
+        return Ok(true);
+    }
+    if !path.components().any(|c| c.as_os_str() == "target") {
+        return Ok(false);
+    }
+    let root_dir = root(slot)?;
+    let mut cur = PathBuf::new();
+    for component in path.components() {
+        let Component::Normal(seg) = component else {
+            return Err(PoolError::Unsafe);
+        };
+        cur.push(seg);
+        if seg == "target" && cur != Path::new("target") {
+            if let Ok(dir) = descend(&root_dir, &cur, false) {
+                if has_cachedir_tag(&dir) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn valid_components(path: &Path) -> Result<()> {
+    ensure(string(path)?.split('/').all(|n| {
+        !matches!(n, "" | "." | ".." | ".git" | ".jj" | ".gitmodules") && !n.contains('\\')
+    }))
+}
+
 fn valid(path: &Path) -> Result<()> {
-    ensure(
-        string(path)?.split('/').all(|n| {
-            !matches!(n, "" | "." | ".." | ".git" | ".jj" | ".gitmodules") && !n.contains('\\')
-        }) && !path.starts_with("target"),
-    )
+    valid_components(path)?;
+    ensure(!in_warm_cache(path))
 }
 pub(super) type Paths = BTreeSet<PathBuf>;
 fn overlaps_path(a: &Path, b: &Path) -> bool {
@@ -434,6 +500,18 @@ fn parent<'a>(root: &File, p: &'a Path, create: bool) -> Result<(File, &'a Path)
         Path::new(p.file_name().ok_or(PoolError::Unsafe)?),
     ))
 }
+
+fn parent_in_orphan_cache<'a>(root: &File, p: &'a Path) -> Result<(File, &'a Path)> {
+    valid_components(p)?;
+    ensure(
+        p.components()
+            .any(|c| c.as_os_str() == ".blood" || c.as_os_str() == "target"),
+    )?;
+    Ok((
+        descend(root, p.parent().ok_or(PoolError::Unsafe)?, false)?,
+        Path::new(p.file_name().ok_or(PoolError::Unsafe)?),
+    ))
+}
 fn hash_field(h: &mut blake3::Hasher, data: &[u8]) {
     h.update(&(data.len() as u64).to_le_bytes());
     h.update(data);
@@ -535,24 +613,119 @@ pub(super) async fn incoming_for(
     }
     Ok(())
 }
-// jj snapshots before switching commits. A warm build directory must be
-// ignored both on disk and by the tree we're about to materialize.
-pub(super) async fn protect_cache(repo: &Repository, p: &Path, rev: &Revision) -> Result<()> {
-    let target = Path::new("target");
-    if absent(&p.join(target)) {
-        return Ok(());
-    }
-    ensure(safe(p.join(target).symlink_metadata())?.is_dir())?;
-    let dir = format!("--git-dir={}", string(&repo.git_dir()?)?);
-    let rules = git::git(
-        &repo.source,
-        &[&dir, "cat-file", "blob", &format!("{}:.gitignore", rev.0)],
-    )
-    .await?;
-    for bytes in [metadata_bytes(&p.join(".gitignore"))?, rules.into_bytes()] {
-        ensure(ignored(&[(PathBuf::new(), matcher(&bytes)?)], target, true))?;
+fn find_warm_cache_dirs(
+    dir: &File,
+    path: &Path,
+    tracked_in_rev: Option<&Paths>,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    ensure(path.components().count() < 128)?;
+    for name in names(dir)? {
+        let p = path.join(&name);
+        if p == Path::new(".git") || p == Path::new(".jj") {
+            continue;
+        }
+        let st = safe(at::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW))?;
+        let ftype = at::FileType::from_raw_mode(st.st_mode);
+        if is_warm_cache_dir(&p) {
+            ensure(ftype == at::FileType::Directory)?;
+            out.push(p);
+            continue;
+        }
+        if ftype == at::FileType::Directory {
+            let child = open(dir, &name, OFlags::RDONLY | OFlags::DIRECTORY)?;
+            if is_nested_cargo_cache_dir(&child, &p)
+                && tracked_in_rev.is_none_or(|tr| !tr.iter().any(|t| t.starts_with(&p)))
+            {
+                out.push(p);
+                continue;
+            }
+            find_warm_cache_dirs(&child, &p, tracked_in_rev, out)?;
+        }
     }
     Ok(())
+}
+
+// jj snapshots before switching commits. Any warm build directory (root or
+// nested Cargo `target/`, or `.blood/`) must be ignored both on disk and by
+// the tree we're about to materialize.
+pub(super) async fn protect_cache(repo: &Repository, p: &Path, rev: &Revision) -> Result<()> {
+    let slot = p.to_owned();
+    let initial = blocking(move || {
+        let dest = root(&slot)?;
+        let mut found = Vec::new();
+        find_warm_cache_dirs(&dest, Path::new(""), None, &mut found)?;
+        Ok(found)
+    })
+    .await?;
+    if initial.is_empty() {
+        return Ok(());
+    }
+    let dir = format!("--git-dir={}", string(&repo.git_dir()?)?);
+    let has_nested_target = initial
+        .iter()
+        .any(|c| c != Path::new("target") && c.file_name() == Some(std::ffi::OsStr::new("target")));
+    let caches = if has_nested_target {
+        let listing = git::git(
+            &repo.source,
+            &[&dir, "ls-tree", "-rz", "--name-only", &rev.0],
+        )
+        .await?;
+        let rev_tracked: Paths = listing.split_terminator('\0').map(PathBuf::from).collect();
+        let slot = p.to_owned();
+        blocking(move || {
+            let dest = root(&slot)?;
+            let mut found = Vec::new();
+            find_warm_cache_dirs(&dest, Path::new(""), Some(&rev_tracked), &mut found)?;
+            Ok(found)
+        })
+        .await?
+    } else {
+        initial
+    };
+    if caches.is_empty() {
+        return Ok(());
+    }
+    let mut rev_ignores: BTreeMap<PathBuf, Option<Vec<u8>>> = BTreeMap::new();
+    for cache in &caches {
+        for base in cache.ancestors().skip(1) {
+            if rev_ignores.contains_key(base) {
+                continue;
+            }
+            let spec = if base.as_os_str().is_empty() {
+                format!("{}:.gitignore", rev.0)
+            } else {
+                format!("{}:{}/.gitignore", rev.0, string(base)?)
+            };
+            let out = run(&repo.source, Vcs::Git, &[&dir, "cat-file", "blob", &spec]).await?;
+            let bytes = if out.code == 0 {
+                Some(out.out.into_bytes())
+            } else {
+                None
+            };
+            rev_ignores.insert(base.to_owned(), bytes);
+        }
+    }
+    let slot = p.to_owned();
+    blocking(move || {
+        for cache in &caches {
+            let mut disk_rules = Vec::new();
+            let mut rev_rules = Vec::new();
+            let ancestors: Vec<&Path> = cache.ancestors().skip(1).collect();
+            for base in ancestors.into_iter().rev() {
+                let disk_ig = slot.join(base).join(".gitignore");
+                if !absent(&disk_ig) {
+                    disk_rules.push((base.to_owned(), matcher(&metadata_bytes(&disk_ig)?)?));
+                }
+                if let Some(Some(bytes)) = rev_ignores.get(base) {
+                    rev_rules.push((base.to_owned(), matcher(bytes)?));
+                }
+            }
+            ensure(ignored(&disk_rules, cache, true) && ignored(&rev_rules, cache, true))?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 // jj util snapshot can write new files into the shared object store. Check
@@ -818,6 +991,7 @@ fn walk(
     dir: &File,
     path: &Path,
     entries: &[OverlayEntry],
+    cache_disallowed: &Paths,
     mut known: Option<&mut Paths>,
     expected: Option<&Blobs>,
     h: &mut blake3::Hasher,
@@ -844,9 +1018,31 @@ fn walk(
         let m = f
             .metadata()
             .map_err(|_| PoolFailure::unsafe_path(&p, "cannot read entry metadata"))?;
-        if p == Path::new("target") {
+        if is_warm_cache_dir(&p) {
             if !m.is_dir() {
-                return Err(PoolFailure::unsafe_path(&p, "target must be a directory"));
+                return Err(PoolFailure::unsafe_path(
+                    &p,
+                    "build cache path must be a directory",
+                ));
+            }
+            if m.uid() != unsafe { libc::geteuid() } {
+                return Err(PoolFailure::unsafe_path(
+                    &p,
+                    "build cache directory is not owned by current user",
+                ));
+            }
+            continue;
+        }
+        if m.is_dir()
+            && is_nested_cargo_cache_dir(&f, &p)
+            && !cache_disallowed.iter().any(|t| t.starts_with(&p))
+            && !entries.iter().any(|e| e.path.starts_with(&p))
+        {
+            if m.uid() != unsafe { libc::geteuid() } {
+                return Err(PoolFailure::unsafe_path(
+                    &p,
+                    "build cache directory is not owned by current user",
+                ));
             }
             continue;
         }
@@ -856,7 +1052,15 @@ fn walk(
         hash_field(h, p.as_os_str().as_encoded_bytes());
         h.update(&m.mode().to_le_bytes());
         if m.is_dir() {
-            walk(&f, &p, entries, known.as_deref_mut(), expected, h)?;
+            walk(
+                &f,
+                &p,
+                entries,
+                cache_disallowed,
+                known.as_deref_mut(),
+                expected,
+                h,
+            )?;
         } else {
             if !m.is_file() {
                 return Err(PoolFailure::unsafe_path(
@@ -1335,13 +1539,122 @@ pub(super) async fn blocking_detailed<T: Send + 'static>(
         .map_err(|_| PoolFailure::new(PoolError::RecoveryRequired))?
 }
 
+#[derive(Clone, Copy)]
+struct StrayRemoval {
+    is_dir: bool,
+    allow_hardlink: bool,
+}
+
+struct ResetCachePlan {
+    preserved: Paths,
+    /// Full set of paths tracked in `base_rev` (and in `old` during a stale
+    /// `jj` checkout reset). Any directory containing a path in this set is
+    /// never classified as an orphan build cache, preventing TOCTOU, nested
+    /// `a/target/b/target/`, and stale-checkout deletions.
+    never_orphan_tracked: Paths,
+}
+
+/// Determine which existing non-root warm caches (`.blood/` at any depth and
+/// nested Cargo `<pkg>/target/` verified by `CACHEDIR.TAG`) should be preserved
+/// across a reset to `base_rev`: a cache is preserved only if `base_rev` ignores
+/// it (and for nested caches, its parent package still has at least one tracked
+/// file in `base_rev` and no tracked file inside the cache dir itself). Any
+/// other cache (unignored root `.blood/`, untracked `orphan-pkg/.blood/`, or a
+/// branch-added package's `.blood/` or `target/` when resetting to a
+/// pre-package `base_rev`) is purged cleanly.
+async fn plan_reset_warm_caches(
+    repo: &Repository,
+    slot_path: &Path,
+    old_tracked: Option<&Paths>,
+    base_rev: &Revision,
+) -> Result<ResetCachePlan> {
+    let dir = format!("--git-dir={}", string(&repo.git_dir()?)?);
+    let listing = git::git(
+        &repo.source,
+        &[&dir, "ls-tree", "-rz", "--name-only", &base_rev.0],
+    )
+    .await?;
+    let base_tracked: Paths = listing.split_terminator('\0').map(PathBuf::from).collect();
+    let mut never_orphan_tracked = base_tracked.clone();
+    if let Some(old) = old_tracked {
+        never_orphan_tracked.extend(old.iter().cloned());
+    }
+    let slot = slot_path.to_owned();
+    let tracked_for_scan = never_orphan_tracked.clone();
+    let cache_dirs: Vec<PathBuf> = blocking(move || {
+        let dest = root(&slot)?;
+        let mut found = Vec::new();
+        find_warm_cache_dirs(&dest, Path::new(""), Some(&tracked_for_scan), &mut found)?;
+        found.retain(|p| p != Path::new("target"));
+        Ok(found)
+    })
+    .await?;
+    if cache_dirs.is_empty() {
+        return Ok(ResetCachePlan {
+            preserved: Paths::new(),
+            never_orphan_tracked,
+        });
+    }
+    let mut rev_ignores: BTreeMap<PathBuf, Option<Vec<u8>>> = BTreeMap::new();
+    for cache in &cache_dirs {
+        for base in cache.ancestors().skip(1) {
+            if rev_ignores.contains_key(base) {
+                continue;
+            }
+            let spec = if base.as_os_str().is_empty() {
+                format!("{}:.gitignore", base_rev.0)
+            } else {
+                format!("{}:{}/.gitignore", base_rev.0, string(base)?)
+            };
+            let out = run(&repo.source, Vcs::Git, &[&dir, "cat-file", "blob", &spec]).await?;
+            rev_ignores.insert(
+                base.to_owned(),
+                (out.code == 0).then(|| out.out.into_bytes()),
+            );
+        }
+    }
+    blocking(move || {
+        let mut preserved = Paths::new();
+        for cache in cache_dirs {
+            if never_orphan_tracked.iter().any(|t| t.starts_with(&cache)) {
+                continue;
+            }
+            let parent_exists_in_base = cache == Path::new(".blood")
+                || cache
+                    .parent()
+                    .is_some_and(|parent| base_tracked.iter().any(|t| t.starts_with(parent)));
+            if !parent_exists_in_base {
+                continue;
+            }
+            let mut rules = Vec::new();
+            let ancestors: Vec<&Path> = cache.ancestors().skip(1).collect();
+            for base in ancestors.into_iter().rev() {
+                if let Some(Some(bytes)) = rev_ignores.get(base) {
+                    rules.push((base.to_owned(), matcher(bytes)?));
+                }
+            }
+            if ignored(&rules, &cache, true) {
+                preserved.insert(cache);
+            }
+        }
+        Ok(ResetCachePlan {
+            preserved,
+            never_orphan_tracked,
+        })
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_stray_removals(
     dir: &File,
     path: &Path,
     entries: &[OverlayEntry],
     protected: &Paths,
+    caches: &ResetCachePlan,
     uid: u32,
-    removals: &mut BTreeMap<PathBuf, bool>,
+    in_orphan_cache: bool,
+    removals: &mut BTreeMap<PathBuf, StrayRemoval>,
 ) -> std::result::Result<(), PoolFailure> {
     if path.components().count() >= 128 {
         return Err(PoolFailure::unsafe_path(path, "path nesting exceeds limit"));
@@ -1361,19 +1674,81 @@ fn collect_stray_removals(
                 "symlink outside managed overlays is not allowed",
             ));
         }
-        if p == Path::new("target") {
+        if !in_orphan_cache && is_warm_cache_dir(&p) {
             if ftype != at::FileType::Directory {
-                return Err(PoolFailure::unsafe_path(&p, "target must be a directory"));
+                return Err(PoolFailure::unsafe_path(
+                    &p,
+                    "build cache path must be a directory",
+                ));
             }
             if st.st_uid != uid {
                 return Err(PoolFailure::unsafe_path(
                     &p,
-                    "target directory is not owned by current user",
+                    "build cache directory is not owned by current user",
                 ));
             }
-            continue;
+            if p == Path::new("target") || caches.preserved.contains(&p) {
+                continue;
+            }
+            if !caches
+                .never_orphan_tracked
+                .iter()
+                .any(|t| t.starts_with(&p))
+            {
+                let child = open(dir, &name, OFlags::RDONLY | OFlags::DIRECTORY)
+                    .map_err(|_| PoolFailure::unsafe_path(&p, "cannot open directory safely"))?;
+                collect_stray_removals(
+                    &child, &p, entries, protected, caches, uid, true, removals,
+                )?;
+                removals.insert(
+                    p,
+                    StrayRemoval {
+                        is_dir: true,
+                        allow_hardlink: true,
+                    },
+                );
+                continue;
+            }
         }
-        if valid(&p).is_err() {
+        if !in_orphan_cache
+            && ftype == at::FileType::Directory
+            && p.file_name() == Some(std::ffi::OsStr::new("target"))
+            && !caches
+                .never_orphan_tracked
+                .iter()
+                .any(|t| t.starts_with(&p))
+            && !entries.iter().any(|e| e.path.starts_with(&p))
+        {
+            let child = open(dir, &name, OFlags::RDONLY | OFlags::DIRECTORY)
+                .map_err(|_| PoolFailure::unsafe_path(&p, "cannot open directory safely"))?;
+            if is_nested_cargo_cache_dir(&child, &p) {
+                if st.st_uid != uid {
+                    return Err(PoolFailure::unsafe_path(
+                        &p,
+                        "build cache directory is not owned by current user",
+                    ));
+                }
+                if caches.preserved.contains(&p) {
+                    continue;
+                }
+                collect_stray_removals(
+                    &child, &p, entries, protected, caches, uid, true, removals,
+                )?;
+                removals.insert(
+                    p,
+                    StrayRemoval {
+                        is_dir: true,
+                        allow_hardlink: true,
+                    },
+                );
+                continue;
+            }
+        }
+        if in_orphan_cache {
+            if valid_components(&p).is_err() {
+                return Err(PoolFailure::unsafe_path(&p, "invalid workspace path"));
+            }
+        } else if valid(&p).is_err() {
             return Err(PoolFailure::unsafe_path(&p, "invalid workspace path"));
         }
         if st.st_uid != uid {
@@ -1386,22 +1761,47 @@ fn collect_stray_removals(
             at::FileType::Directory => {
                 let child = open(dir, &name, OFlags::RDONLY | OFlags::DIRECTORY)
                     .map_err(|_| PoolFailure::unsafe_path(&p, "cannot open directory safely"))?;
-                collect_stray_removals(&child, &p, entries, protected, uid, removals)?;
-                let has_protected = protected.iter().any(|t| t.starts_with(&p))
-                    || entries.iter().any(|e| e.path.starts_with(&p));
+                collect_stray_removals(
+                    &child,
+                    &p,
+                    entries,
+                    protected,
+                    caches,
+                    uid,
+                    in_orphan_cache,
+                    removals,
+                )?;
+                let has_protected = !in_orphan_cache
+                    && (protected
+                        .iter()
+                        .any(|t| t.starts_with(&p) && !removals.contains_key(t))
+                        || entries.iter().any(|e| e.path.starts_with(&p))
+                        || caches.preserved.iter().any(|c| c.starts_with(&p)));
                 if !has_protected {
-                    removals.insert(p, true);
+                    removals.insert(
+                        p,
+                        StrayRemoval {
+                            is_dir: true,
+                            allow_hardlink: in_orphan_cache,
+                        },
+                    );
                 }
             }
             at::FileType::RegularFile => {
-                if st.st_nlink != 1 {
+                if !in_orphan_cache && st.st_nlink != 1 {
                     return Err(PoolFailure::unsafe_path(
                         &p,
                         format!("hardlinked file (nlink={})", st.st_nlink),
                     ));
                 }
-                if !protected.contains(&p) {
-                    removals.insert(p, false);
+                if in_orphan_cache || !protected.contains(&p) {
+                    removals.insert(
+                        p,
+                        StrayRemoval {
+                            is_dir: false,
+                            allow_hardlink: in_orphan_cache,
+                        },
+                    );
                 }
             }
             _ => {
@@ -1417,16 +1817,19 @@ fn collect_stray_removals(
 
 /// For an explicit confirmed operator reset, validate the entire slot tree
 /// before removing stray untracked/ignored files and empty directories outside
-/// `.git`, `.jj`, root `target/`, active overlays, and `protected_tracked`.
-/// Never follows symlinks or escapes the slot root.
+/// `.git`, `.jj`, warm `target/` / `base_rev`-ignored `.blood/` caches, active overlays,
+/// and `protected_tracked`. Never follows symlinks or escapes the slot root.
 pub(super) async fn purge_stray_for_reset(
-    _repo: &Repository,
+    repo: &Repository,
     s: &SlotRecord,
     held: &Reservation,
     active: &ActiveOverlays,
     protected_tracked: &Paths,
+    old_tracked: Option<&Paths>,
+    base_rev: &Revision,
 ) -> std::result::Result<(), PoolFailure> {
     held.verify(&s.path)?;
+    let caches = plan_reset_warm_caches(repo, &s.path, old_tracked, base_rev).await?;
     let root_fd: File = at::openat(
         &held.dir,
         ".",
@@ -1445,14 +1848,21 @@ pub(super) async fn purge_stray_for_reset(
             Path::new(""),
             &entries,
             &protected,
+            &caches,
             uid,
+            false,
             &mut removals,
         )?;
-        for (entry_path, is_dir) in removals.iter().rev() {
-            let (d, n) = parent(&root_fd, entry_path, false).map_err(|_| {
+        for (entry_path, removal) in removals.iter().rev() {
+            let resolved = if removal.allow_hardlink {
+                parent_in_orphan_cache(&root_fd, entry_path)
+            } else {
+                parent(&root_fd, entry_path, false)
+            };
+            let (d, n) = resolved.map_err(|_| {
                 PoolFailure::unsafe_path(entry_path, "cannot resolve parent directory safely")
             })?;
-            if *is_dir {
+            if removal.is_dir {
                 match at::unlinkat(&d, n, AtFlags::REMOVEDIR) {
                     Ok(())
                     | Err(
@@ -1472,7 +1882,7 @@ pub(super) async fn purge_stray_for_reset(
                     PoolFailure::unsafe_path(entry_path, "cannot re-verify stray file")
                 })?;
                 if at::FileType::from_raw_mode(st.st_mode) != at::FileType::RegularFile
-                    || st.st_nlink != 1
+                    || (!removal.allow_hardlink && st.st_nlink != 1)
                     || st.st_uid != uid
                 {
                     return Err(PoolFailure::unsafe_path(
@@ -1519,6 +1929,8 @@ pub(super) async fn inventory_for_detailed(
     // deletions). Never restore a tracked file over a managed destination.
     let head = tree_for(repo, head, &active.entries).await?;
     let mut known = tracked_for(repo, slot_path, op, &active.entries).await?;
+    let mut cache_disallowed = known.clone();
+    cache_disallowed.extend(head.blobs.keys().cloned());
     let clean = matches!(mode, Inventory::Clean);
     let expected = (repo.vcs == Vcs::Jj && clean).then_some(head.blobs);
     if repo.vcs == Vcs::Git {
@@ -1534,6 +1946,7 @@ pub(super) async fn inventory_for_detailed(
         )
         .await?;
         known.extend(others.split_terminator('\0').map(PathBuf::from));
+        cache_disallowed.extend(known.iter().cloned());
     }
     let entries = active.entries.clone();
     let src = repo.source.clone();
@@ -1556,6 +1969,7 @@ pub(super) async fn inventory_for_detailed(
             &dest,
             Path::new(""),
             &entries,
+            &cache_disallowed,
             (!matches!(mode, Inventory::BeforeSnapshot)).then_some(&mut known),
             expected.as_ref(),
             &mut h,

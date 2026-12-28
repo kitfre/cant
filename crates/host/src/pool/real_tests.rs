@@ -4932,3 +4932,494 @@ async fn jj_repo_with_per_repo_config_id_boots_and_acquires_without_enotdir() {
     assert_eq!(landed.state, SlotState::Idle);
     pool.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn blood_warm_cache_with_cas_hardlinks_lands_and_resets_safely() {
+    for kind in ["git", "no-colocate"] {
+        if kind == "no-colocate" && !jj_available() {
+            continue;
+        }
+        let (f, r) = init(kind);
+        put(&r, ".gitignore", "/target/\n.blood/\n");
+        fs::create_dir_all(r.join("clients/blood")).unwrap();
+        put(&r, "clients/blood/.gitignore", ".blood/\n");
+        put(&r, "clients/blood/lib.blood", "fn ok() {}\n");
+        if kind == "git" {
+            cmd(
+                &r,
+                "git add .gitignore clients/blood/.gitignore clients/blood/lib.blood",
+            );
+            cmd(&r, "git commit -m add-blood-pkg");
+        } else {
+            cmd(&r, "jj commit -m add-blood-pkg");
+            cmd(&r, "jj bookmark move trunk --to @-");
+        }
+
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let p = &g.path;
+
+        // Simulate Blood CAS hardlinked build cache at both repo root and nested package.
+        let external_cas = f.dir.path().join(format!("blood-cas-{kind}"));
+        fs::write(&external_cas, "shared-cas-blob").unwrap();
+        fs::create_dir_all(p.join(".blood/store/k2")).unwrap();
+        fs::hard_link(&external_cas, p.join(".blood/store/k2/backing")).unwrap();
+        fs::create_dir_all(p.join("clients/blood/.blood/store/k2")).unwrap();
+        fs::hard_link(
+            &external_cas,
+            p.join("clients/blood/.blood/store/k2/backing"),
+        )
+        .unwrap();
+
+        // 1. Clean commit lands smoothly despite nlink>1 files inside both .blood/ caches.
+        put(p, "clients/blood/lib.blood", "fn ok() { 1 }\n");
+        if kind == "git" {
+            cmd(p, "git commit -am blood-change");
+        } else {
+            cmd(p, "jj commit -m blood-change");
+        }
+        let s = release(&pool, &g).await.unwrap();
+        assert!(
+            matches!(s.state, SlotState::ReadyToLand { .. }),
+            "{kind}: expected ReadyToLand, got {:?}",
+            s.state
+        );
+        let landed = pool.land(fence(&g, s.version), ready(&s)).await.unwrap();
+        assert_eq!(landed.state, SlotState::Idle);
+        assert!(p.join(".blood/store/k2/backing").exists());
+        assert!(p.join("clients/blood/.blood/store/k2/backing").exists());
+        assert_eq!(
+            fs::read_to_string(&external_cas).unwrap(),
+            "shared-cas-blob"
+        );
+
+        // 2. Dirty slot with an orphaned nested pkg/.blood/ (hardlinked CAS) resets cleanly
+        // without touching external_cas, while preserving tracked packages' warm .blood/.
+        let g2 = grant(&pool).await.unwrap();
+        put(p, "stray.txt", "remove me");
+        fs::create_dir_all(p.join("orphan-pkg/.blood/store")).unwrap();
+        fs::hard_link(&external_cas, p.join("orphan-pkg/.blood/store/blob")).unwrap();
+        let dirty = release(&pool, &g2).await.unwrap();
+        let reset = pool
+            .reset(g2.slot_id.clone(), dirty.version, true)
+            .await
+            .unwrap();
+        assert_eq!(reset.state, SlotState::Idle);
+        assert!(!p.join("stray.txt").exists());
+        assert!(
+            !p.join("orphan-pkg").exists(),
+            "orphaned nested .blood/ must be purged"
+        );
+        assert!(p.join(".blood/store/k2/backing").exists());
+        assert!(p.join("clients/blood/.blood/store/k2/backing").exists());
+        assert_eq!(
+            fs::read_to_string(&external_cas).unwrap(),
+            "shared-cas-blob"
+        );
+
+        // 3. Hardlinks OUTSIDE .blood/ are STILL rejected on both release and reset!
+        let g3 = grant(&pool).await.unwrap();
+        fs::hard_link(&external_cas, p.join("escaped-hardlink")).unwrap();
+        assert_eq!(release(&pool, &g3).await, Err(PoolError::Changed));
+        let unsafe_slot = &pool.snapshot().repos[0].slots[0];
+        assert_eq!(dirty_reason(&unsafe_slot.state), DirtyReason::Unsafe);
+        assert_eq!(
+            pool.reset(g3.slot_id.clone(), unsafe_slot.version, true)
+                .await,
+            Err(PoolError::Unsafe)
+        );
+        fs::remove_file(p.join("escaped-hardlink")).unwrap();
+        let ver_now = pool.snapshot().repos[0].slots[0].version;
+        let recovered = pool.reset(g3.slot_id.clone(), ver_now, true).await.unwrap();
+        assert_eq!(recovered.state, SlotState::Idle);
+
+        // 4. Symlinked .blood/ is STILL rejected!
+        let g4 = grant(&pool).await.unwrap();
+        fs::remove_dir_all(p.join(".blood")).unwrap();
+        symlink(f.dir.path(), p.join(".blood")).unwrap();
+        assert_eq!(release(&pool, &g4).await, Err(PoolError::Changed));
+        let sym_slot = &pool.snapshot().repos[0].slots[0];
+        assert_eq!(dirty_reason(&sym_slot.state), DirtyReason::Unsafe);
+        assert_eq!(
+            pool.reset(g4.slot_id.clone(), sym_slot.version, true).await,
+            Err(PoolError::Unsafe)
+        );
+        pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn git_reflog_prefix_compaction_lands_while_rewrites_and_anchor_wipes_stay_unsafe() {
+    let (f, r) = init("git");
+    let pool = start(&f).await;
+
+    // Seed several historical reflog entries in slot-1 before our test lease.
+    for i in 0..3 {
+        let g = grant(&pool).await.unwrap();
+        put(&g.path, "seed.txt", &format!("seed-{i}\n"));
+        cmd(&g.path, "git add seed.txt");
+        cmd(&g.path, &format!("git commit -m seed-{i}"));
+        let s = release(&pool, &g).await.unwrap();
+        let _ = pool.land(fence(&g, s.version), ready(&s)).await.unwrap();
+    }
+
+    let git_log_path = |slot_path: &Path| {
+        let gitfile = fs::read_to_string(slot_path.join(".git")).unwrap();
+        PathBuf::from(gitfile.trim().strip_prefix("gitdir:").unwrap().trim()).join("logs/HEAD")
+    };
+
+    // 1. Simulate `git gc --auto` / `reflog expire` dropping old pre-lease lines from the top
+    // of logs/HEAD while keeping the anchor line + post-lease commits intact -> lands cleanly!
+    let g = grant(&pool).await.unwrap();
+    put(&g.path, "feat.txt", "compacted\n");
+    cmd(&g.path, "git add feat.txt");
+    cmd(&g.path, "git commit -m feat-after-compaction");
+    let log_path = git_log_path(&g.path);
+    let full_log = fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = full_log.lines().collect();
+    assert!(lines.len() >= 4, "expected prior reflog history");
+    // Drop the oldest 2 pre-lease entries, keeping the anchor line and new commit line.
+    let compacted = format!("{}\n", lines[2..].join("\n"));
+    fs::write(&log_path, &compacted).unwrap();
+
+    let s = release(&pool, &g).await.unwrap();
+    assert!(
+        matches!(s.state, SlotState::ReadyToLand { .. }),
+        "got {:?}",
+        s.state
+    );
+    let landed = pool.land(fence(&g, s.version), ready(&s)).await.unwrap();
+    assert_eq!(landed.state, SlotState::Idle);
+    assert_eq!(get(&r, "feat.txt"), "compacted\n");
+
+    // 2. Non-commit rewrite (`git reset --hard HEAD^`) AFTER anchor line is STILL rejected even
+    // if pre-lease entries were compacted!
+    let g2 = grant(&pool).await.unwrap();
+    put(&g2.path, "bad.txt", "side\n");
+    cmd(&g2.path, "git add bad.txt");
+    cmd(&g2.path, "git commit -m side");
+    cmd(&g2.path, "git reset --hard HEAD^");
+    let full_log2 = fs::read_to_string(&log_path).unwrap();
+    let lines2: Vec<&str> = full_log2.lines().collect();
+    fs::write(&log_path, format!("{}\n", lines2[1..].join("\n"))).unwrap();
+    assert_eq!(release(&pool, &g2).await, Err(PoolError::Changed));
+    let dirty2 = &pool.snapshot().repos[0].slots[0];
+    assert_eq!(dirty_reason(&dirty2.state), DirtyReason::Unsafe);
+    let _ = pool
+        .reset(g2.slot_id.clone(), dirty2.version, true)
+        .await
+        .unwrap();
+
+    // 3. Wiping the anchor line itself (e.g., `reflog expire --expire=now`) is STILL rejected!
+    let g3 = grant(&pool).await.unwrap();
+    put(&g3.path, "wiped.txt", "gone\n");
+    cmd(&g3.path, "git add wiped.txt");
+    cmd(&g3.path, "git commit -m wiped-anchor");
+    let full_log3 = fs::read_to_string(&log_path).unwrap();
+    let last_only = format!("{}\n", full_log3.lines().last().unwrap());
+    fs::write(&log_path, last_only).unwrap();
+    assert_eq!(release(&pool, &g3).await, Err(PoolError::Changed));
+    let dirty3 = &pool.snapshot().repos[0].slots[0];
+    assert_eq!(dirty_reason(&dirty3.state), DirtyReason::Unsafe);
+    let _ = pool
+        .reset(g3.slot_id.clone(), dirty3.version, true)
+        .await
+        .unwrap();
+
+    // 4. Reflog prefix compaction while IDLE must keep the slot Idle (not Dirty(Drift))
+    // and roll the persisted anchor cursor so the next lease succeeds!
+    let full_idle = fs::read_to_string(&log_path).unwrap();
+    let idle_lines: Vec<&str> = full_idle.lines().collect();
+    assert!(idle_lines.len() >= 2);
+    fs::write(&log_path, format!("{}\n", idle_lines[1..].join("\n"))).unwrap();
+    let refreshed_idle = pool.refresh(g3.slot_id.clone()).await.unwrap();
+    assert_eq!(refreshed_idle.state, SlotState::Idle);
+
+    // 5. Reflog prefix compaction between `release` and `land` (ReadyToLand) must still land!
+    // First land one commit so logs/HEAD naturally has a pre-anchor entry to compact.
+    let g_seed = grant(&pool).await.unwrap();
+    put(&g_seed.path, "seed.txt", "seed\n");
+    cmd(&g_seed.path, "git add seed.txt");
+    cmd(&g_seed.path, "git commit -m seed-pre-anchor");
+    let seed_ready = release(&pool, &g_seed).await.unwrap();
+    let _ = pool
+        .land(fence(&g_seed, seed_ready.version), ready(&seed_ready))
+        .await
+        .unwrap();
+
+    let g4 = grant(&pool).await.unwrap();
+    put(&g4.path, "post-release.txt", "still-lands\n");
+    cmd(&g4.path, "git add post-release.txt");
+    cmd(&g4.path, "git commit -m post-release-compaction");
+    let ready_slot = release(&pool, &g4).await.unwrap();
+    let ready_head = ready(&ready_slot);
+    let full_ready = fs::read_to_string(&log_path).unwrap();
+    let ready_lines: Vec<&str> = full_ready.lines().collect();
+    assert!(ready_lines.len() >= 3);
+    fs::write(&log_path, format!("{}\n", ready_lines[1..].join("\n"))).unwrap();
+    let landed4 = pool
+        .land(fence(&g4, ready_slot.version), ready_head)
+        .await
+        .unwrap();
+    assert_eq!(landed4.state, SlotState::Idle);
+    assert_eq!(get(&r, "post-release.txt"), "still-lands\n");
+
+    pool.shutdown().await.unwrap();
+
+    // 6. Legacy 2-part `{len}:{hash}` cursor in local.db upgrades seamlessly to 3-part on boot
+    // without marking an Idle Git slot Dirty(Drift)!
+    let local_db = f.dir.path().join("state/local.db");
+    {
+        let local_conn = rusqlite::Connection::open(&local_db).unwrap();
+        let json: String = local_conn
+            .query_row(
+                "SELECT record_json FROM pool_slots WHERE slot_id=?1",
+                [&g4.slot_id.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut legacy: SlotRecord = serde_json::from_str(&json).unwrap();
+        let strip_tail = |c: &str| {
+            let mut parts = c.split(':');
+            format!("{}:{}", parts.next().unwrap(), parts.next().unwrap())
+        };
+        if let Some(a) = legacy.anchor.as_mut() {
+            a.cursor = strip_tail(&a.cursor);
+        }
+        if let Some(o) = legacy.observed.as_mut() {
+            o.cursor = strip_tail(&o.cursor);
+        }
+        local_conn
+            .execute(
+                "UPDATE pool_slots SET record_json=?1 WHERE slot_id=?2",
+                rusqlite::params![serde_json::to_string(&legacy).unwrap(), g4.slot_id.0],
+            )
+            .unwrap();
+    }
+    let pool_restarted = start(&f).await;
+    let booted_slot = &pool_restarted.snapshot().repos[0].slots[0];
+    assert_eq!(
+        booted_slot.state,
+        SlotState::Idle,
+        "legacy 2-part cursor must boot Idle, got {:?}",
+        booted_slot.state
+    );
+    // Confirm the persisted anchor cursor was upgraded to 3-part on boot.
+    {
+        let local_conn = rusqlite::Connection::open(&local_db).unwrap();
+        let json: String = local_conn
+            .query_row(
+                "SELECT record_json FROM pool_slots WHERE slot_id=?1",
+                [&g4.slot_id.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let upgraded: SlotRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            upgraded.anchor.as_ref().unwrap().cursor.split(':').count(),
+            3
+        );
+    }
+    let g5 = grant(&pool_restarted).await.unwrap();
+    assert_eq!(
+        release(&pool_restarted, &g5).await.unwrap().state,
+        SlotState::Idle
+    );
+    pool_restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reset_purges_branch_added_blood_cache_without_root_gitignore_and_validates_atomically() {
+    for kind in ["git", "no-colocate"] {
+        if kind == "no-colocate" && !jj_available() {
+            continue;
+        }
+        // Repo WITHOUT `.blood/` in root `.gitignore` (e.g., `cant` before `clients/blood/` existed).
+        let (f, _r) = init(kind);
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let p = &g.path;
+        let external_cas = f.dir.path().join(format!("branch-cas-{kind}"));
+        fs::write(&external_cas, "keep-cas").unwrap();
+
+        // Branch commit adds `clients/blood/` + package-local `.gitignore`, then builds `.blood/`.
+        fs::create_dir_all(p.join("clients/blood/.blood/store")).unwrap();
+        put(p, "clients/blood/.gitignore", ".blood/\n");
+        put(p, "clients/blood/lib.blood", "fn demo() {}\n");
+        fs::hard_link(&external_cas, p.join("clients/blood/.blood/store/blob")).unwrap();
+        if kind == "git" {
+            cmd(
+                p,
+                "git add clients/blood/.gitignore clients/blood/lib.blood",
+            );
+            cmd(p, "git commit -m add-branch-blood-pkg");
+        } else {
+            cmd(p, "jj commit -m add-branch-blood-pkg");
+        }
+        // Also leave a stray untracked file so the slot goes Dirty and needs reset back to `base.rev`.
+        put(p, "stray-keep-check.txt", "before-atomic-fail");
+        let dirty = release(&pool, &g).await.unwrap();
+
+        // Subcase A: invalid component inside orphaned `.blood/` fails atomically with ZERO partial deletions!
+        fs::create_dir_all(p.join("clients/blood/.blood/.gitmodules")).unwrap();
+        assert_eq!(
+            pool.reset(g.slot_id.clone(), dirty.version, true).await,
+            Err(PoolError::Unsafe)
+        );
+        assert!(
+            p.join("stray-keep-check.txt").exists(),
+            "{kind}: failed reset must not partially delete stray files"
+        );
+        fs::remove_dir_all(p.join("clients/blood/.blood/.gitmodules")).unwrap();
+
+        // Subcase B: confirmed reset back to pre-package `base.rev` purges branch-added
+        // `clients/blood/.blood/` cleanly (no jj protect_cache deadlock, no leftover unignored dir)
+        // and leaves external CAS blob untouched!
+        let ver = pool.snapshot().repos[0].slots[0].version;
+        let idle = pool.reset(g.slot_id.clone(), ver, true).await.unwrap();
+        assert_eq!(idle.state, SlotState::Idle);
+        assert!(!p.join("clients/blood").exists());
+        assert!(!p.join("stray-keep-check.txt").exists());
+        assert_eq!(fs::read_to_string(&external_cas).unwrap(), "keep-cas");
+
+        pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn nested_cargo_target_cache_with_cachedir_tag_is_preserved_while_tracked_target_and_orphans_stay_strict(
+) {
+    const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n";
+    for kind in ["git", "no-colocate"] {
+        if kind == "no-colocate" && !jj_available() {
+            continue;
+        }
+        let (f, r) = init(kind);
+        // Track both a source directory named `src/target/mod.rs` and a nested
+        // Cargo sub-workspace `extensions/guests/` that ignores `/target/`.
+        fs::create_dir_all(r.join("src/target")).unwrap();
+        fs::create_dir_all(r.join("extensions/guests")).unwrap();
+        put(&r, "src/target/mod.rs", "pub fn ok() {}\n");
+        put(&r, "extensions/guests/.gitignore", "/target/\n");
+        put(
+            &r,
+            "extensions/guests/Cargo.toml",
+            "[package]\nname = \"g\"\n",
+        );
+        if kind == "git" {
+            cmd(
+                &r,
+                "git add src/target/mod.rs extensions/guests/.gitignore extensions/guests/Cargo.toml",
+            );
+            cmd(&r, "git commit -m add-nested-cargo-and-tracked-target");
+        } else {
+            cmd(&r, "jj commit -m add-nested-cargo-and-tracked-target");
+            cmd(&r, "jj bookmark move trunk --to @-");
+        }
+
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let p = &g.path;
+
+        // 1. Nested Cargo target dir with CACHEDIR.TAG + hardlinked artifact (nlink=2)
+        // releases and lands cleanly without Dirty(Unsafe), and stays warm on disk.
+        let backing = f.dir.path().join(format!("cargo-backing-{kind}"));
+        fs::write(&backing, "compiled-bin").unwrap();
+        let nested_target = p.join("extensions/guests/target");
+        let build_out = nested_target.join("debug/build/componentize/out");
+        fs::create_dir_all(&build_out).unwrap();
+        fs::write(nested_target.join("CACHEDIR.TAG"), TAG).unwrap();
+        let hardlinked_bin = build_out.join("componentize");
+        fs::hard_link(&backing, &hardlinked_bin).unwrap();
+        assert_eq!(fs::metadata(&hardlinked_bin).unwrap().nlink(), 2);
+
+        put(
+            p,
+            "extensions/guests/Cargo.toml",
+            "[package]\nname = \"g2\"\n",
+        );
+        if kind == "git" {
+            cmd(p, "git commit -am bump-guest");
+        } else {
+            cmd(p, "jj commit -m bump-guest");
+        }
+        let ready_slot = release(&pool, &g).await.unwrap();
+        assert!(
+            matches!(ready_slot.state, SlotState::ReadyToLand { .. }),
+            "{kind}: expected ReadyToLand with nested Cargo target cache, got {:?}",
+            ready_slot.state
+        );
+        let landed = pool
+            .land(fence(&g, ready_slot.version), ready(&ready_slot))
+            .await
+            .unwrap();
+        assert_eq!(landed.state, SlotState::Idle);
+        assert!(
+            hardlinked_bin.exists(),
+            "{kind}: nested Cargo target cache should remain warm across land"
+        );
+
+        // 2. Editing tracked `src/target/mod.rs` is still detected as dirty (never skipped!).
+        let g2 = grant(&pool).await.unwrap();
+        put(&g2.path, "src/target/mod.rs", "pub fn edited() {}\n");
+        let dirty_tracked = release(&pool, &g2).await.unwrap();
+        assert!(
+            matches!(dirty_tracked.state, SlotState::Dirty { .. }),
+            "{kind}: tracked src/target/mod.rs edit must remain Dirty, got {:?}",
+            dirty_tracked.state
+        );
+        let reset_idle = pool
+            .reset(g2.slot_id.clone(), dirty_tracked.version, true)
+            .await
+            .unwrap();
+        assert_eq!(reset_idle.state, SlotState::Idle);
+        assert!(
+            hardlinked_bin.exists(),
+            "{kind}: base_rev-ignored nested Cargo target cache stays warm on reset"
+        );
+
+        // 3. Orphaned nested Cargo target dir (untracked package not in base_rev) with
+        // nlink=2 hardlink is purged safely on confirmed reset without touching backing file.
+        let g3 = grant(&pool).await.unwrap();
+        let orphan_target = g3.path.join("orphan-guest/target");
+        fs::create_dir_all(orphan_target.join("debug")).unwrap();
+        fs::write(orphan_target.join("CACHEDIR.TAG"), TAG).unwrap();
+        fs::hard_link(&backing, orphan_target.join("debug/bin")).unwrap();
+        let _ = release(&pool, &g3).await;
+        let dirty_orphan = pool.snapshot().repos[0].slots[0].clone();
+        assert!(matches!(dirty_orphan.state, SlotState::Dirty { .. }));
+        let purged_idle = pool
+            .reset(g3.slot_id.clone(), dirty_orphan.version, true)
+            .await
+            .unwrap();
+        assert_eq!(purged_idle.state, SlotState::Idle);
+        assert!(!g3.path.join("orphan-guest").exists());
+        assert!(hardlinked_bin.exists());
+        assert_eq!(fs::read_to_string(&backing).unwrap(), "compiled-bin");
+
+        // 4. Dropping a forged CACHEDIR.TAG inside tracked `src/target/` must NEVER
+        // hide edits, deadlock `jj::reset` via `protect_cache`, or delete `src/target/mod.rs`.
+        let g4 = grant(&pool).await.unwrap();
+        fs::write(g4.path.join("src/target/CACHEDIR.TAG"), TAG).unwrap();
+        put(&g4.path, "src/target/mod.rs", "pub fn forged() {}\n");
+        let _ = release(&pool, &g4).await;
+        let dirty_forged = pool.snapshot().repos[0].slots[0].clone();
+        assert!(
+            matches!(dirty_forged.state, SlotState::Dirty { .. }),
+            "{kind}: forged CACHEDIR.TAG in tracked src/target/ must stay Dirty"
+        );
+        let recovered = pool
+            .reset(g4.slot_id.clone(), dirty_forged.version, true)
+            .await
+            .unwrap();
+        assert_eq!(recovered.state, SlotState::Idle);
+        assert_eq!(
+            fs::read_to_string(g4.path.join("src/target/mod.rs")).unwrap(),
+            "pub fn ok() {}\n"
+        );
+        assert!(!g4.path.join("src/target/CACHEDIR.TAG").exists());
+        assert!(hardlinked_bin.exists());
+
+        pool.shutdown().await.unwrap();
+    }
+}

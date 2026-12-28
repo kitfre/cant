@@ -1330,17 +1330,19 @@ pub(super) async fn reset(
     let tip = private_tip(p, &op, &w).await?;
     let (checkout, old) = checkout_tip(p, &w).await?;
     held.reject_staging(repo, &s).await?;
-    overlay::protect_cache(repo, p, &base.rev).await?;
     let active = if reconcile_overlays {
         let mut protected = overlay::tracked_for_reset(repo, p, Some(&op), &tip).await?;
-        if old != tip {
-            protected.extend(overlay::tracked_for_reset(repo, p, Some(&checkout), &old).await?);
-        }
+        let old_tracked = if old != tip {
+            let tracked = overlay::tracked_for_reset(repo, p, Some(&checkout), &old).await?;
+            protected.extend(tracked.iter().cloned());
+            Some(tracked)
+        } else {
+            None
+        };
         let plan = overlay::plan_reset(repo, &s, held, &protected).await?;
         overlay::check_rules_for(&plan.active.entries, p, true).await?;
         if old != tip {
             overlay::incoming_for(repo, &plan.active.entries, &tip, false).await?;
-            overlay::protect_cache(repo, p, &tip).await?;
         }
         repo.registration(&s)?;
         ensure(bookmark(p, &op, &base.name).await? == base.rev)?;
@@ -1349,10 +1351,26 @@ pub(super) async fn reset(
         j.checkpoint_overlay_manifest(plan.active.manifest.clone())
             .await?;
         j.record_failure(
-            overlay::purge_stray_for_reset(repo, &s, held, &plan.active, &protected).await,
+            overlay::purge_stray_for_reset(
+                repo,
+                &s,
+                held,
+                &plan.active,
+                &protected,
+                old_tracked.as_ref(),
+                &base.rev,
+            )
+            .await,
         )?;
+        // Verify remaining warm build caches (`target/`, preserved `.blood/`) are ignored
+        // before any jj snapshot (`update-stale` or `jj new`).
+        overlay::protect_cache(repo, p, &base.rev).await?;
+        if old != tip {
+            overlay::protect_cache(repo, p, &tip).await?;
+        }
         plan.active
     } else {
+        overlay::protect_cache(repo, p, &base.rev).await?;
         let active = overlay::ActiveOverlays::strict(repo, &s);
         overlay::check_rules_for(&active.entries, p, true).await?;
         active

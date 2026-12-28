@@ -458,11 +458,8 @@ impl Repository {
     }
     pub(super) async fn recheck(&self, slot: &SlotRecord) -> Result<()> {
         self.validate().await?;
-        if !self
-            .observe(slot, &anchor(slot)?.base_ref, None)
-            .await?
-            .same_work(previous(slot)?)
-        {
+        let obs = self.observe(slot, &anchor(slot)?.base_ref, None).await?;
+        if !previous(slot)?.same_work(&obs) {
             return Err(PoolError::Changed);
         }
         Ok(())
