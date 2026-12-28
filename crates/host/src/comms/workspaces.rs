@@ -2,7 +2,7 @@
 use super::*;
 
 // A stale editor ID must never resolve to a new room with the same name.
-pub(super) enum Target<'a> {
+pub(crate) enum Target<'a> {
     Id(&'a str),
     Reference(&'a str),
 }
@@ -88,22 +88,33 @@ fn upsert(workspaces: &mut Vec<ChannelWorkspace>, ws: ChannelWorkspace) {
     }
 }
 
-impl ChannelRecord {
+impl CommsInner {
     pub(super) fn ensure_room_editor(
         &self,
+        id: &str,
         caller: Option<&str>,
-        peers: &HashMap<String, PeerRecord>,
+        recipients: Recipients<'_>,
     ) -> Result<(), String> {
-        self.ensure_open(caller)?;
-        if self.kind != ChannelKind::Room {
+        let ch = self
+            .channels
+            .get(id)
+            .ok_or("Unknown or inaccessible channel.")?;
+        ch.ensure_open(caller)?;
+        if ch.kind != ChannelKind::Room {
             return Err("Only rooms can be edited.".into());
         }
-        if let Some(id) = caller {
-            if !self.members.contains(id)
+        if let Some(caller_id) = caller {
+            if !ch.members.contains(caller_id)
                 && !matches!(
-                    CommsHub::cleanup_authority(id, None, peers.get(id), Some(self)),
+                    CommsHub::cleanup_authority(
+                        caller_id,
+                        None,
+                        self.peers.get(caller_id),
+                        Some(ch),
+                    ),
                     CleanupAuthority::Operator
                 )
+                && !self.is_group_hub_steward(caller_id, ch, recipients)
             {
                 return Err("Join the room before editing it.".into());
             }
@@ -120,10 +131,25 @@ impl CommsHub {
         path: &str,
         label: Option<String>,
     ) -> Result<ChannelSummary, String> {
+        self.add_workspace_with_recipients(caller, channel, path, label, Recipients::default())
+    }
+
+    pub(crate) fn add_workspace_with_recipients(
+        &self,
+        caller: Option<&str>,
+        channel: &str,
+        path: &str,
+        label: Option<String>,
+        recipients: Recipients<'_>,
+    ) -> Result<ChannelSummary, String> {
         let ws = mount(path, label)?;
-        self.edit_workspaces(caller, Target::Reference(channel), None, |next| {
-            upsert(next, ws)
-        })
+        self.edit_workspaces(
+            caller,
+            Target::Reference(channel),
+            None,
+            recipients,
+            |next| upsert(next, ws),
+        )
     }
 
     pub fn remove_workspace(
@@ -132,10 +158,26 @@ impl CommsHub {
         channel: &str,
         path: &str,
     ) -> Result<ChannelSummary, String> {
+        self.remove_workspace_with_recipients(caller, channel, path, Recipients::default())
+    }
+
+    pub(crate) fn remove_workspace_with_recipients(
+        &self,
+        caller: Option<&str>,
+        channel: &str,
+        path: &str,
+        recipients: Recipients<'_>,
+    ) -> Result<ChannelSummary, String> {
         let path = legacy_path(path)?;
-        self.edit_workspaces(caller, Target::Reference(channel), None, |next| {
-            next.retain(|ws| ws.path != path);
-        })
+        self.edit_workspaces(
+            caller,
+            Target::Reference(channel),
+            None,
+            recipients,
+            |next| {
+                next.retain(|ws| ws.path != path);
+            },
+        )
     }
 
     pub fn set_workspaces(
@@ -145,15 +187,39 @@ impl CommsHub {
         workspaces: Vec<ChannelWorkspaceInput>,
         expected_rev: Option<u64>,
     ) -> Result<ChannelSummary, String> {
-        self.replace_workspaces(caller, Target::Id(channel_id), workspaces, expected_rev)
+        self.replace_workspaces_with_recipients(
+            caller,
+            Target::Id(channel_id),
+            workspaces,
+            expected_rev,
+            Recipients::default(),
+        )
     }
 
-    pub(super) fn replace_workspaces(
+    pub(crate) fn set_workspaces_with_recipients(
+        &self,
+        caller: Option<&str>,
+        channel_id: &str,
+        workspaces: Vec<ChannelWorkspaceInput>,
+        expected_rev: Option<u64>,
+        recipients: Recipients<'_>,
+    ) -> Result<ChannelSummary, String> {
+        self.replace_workspaces_with_recipients(
+            caller,
+            Target::Id(channel_id),
+            workspaces,
+            expected_rev,
+            recipients,
+        )
+    }
+
+    pub(crate) fn replace_workspaces_with_recipients(
         &self,
         caller: Option<&str>,
         target: Target<'_>,
         workspaces: Vec<ChannelWorkspaceInput>,
         expected_rev: Option<u64>,
+        recipients: Recipients<'_>,
     ) -> Result<ChannelSummary, String> {
         let mut seen = BTreeSet::new();
         let mut mounts = Vec::with_capacity(workspaces.len());
@@ -164,7 +230,9 @@ impl CommsHub {
             }
             mounts.push(ws);
         }
-        self.edit_workspaces(caller, target, expected_rev, |next| *next = mounts)
+        self.edit_workspaces(caller, target, expected_rev, recipients, |next| {
+            *next = mounts
+        })
     }
 
     fn edit_workspaces(
@@ -172,6 +240,7 @@ impl CommsHub {
         caller: Option<&str>,
         target: Target<'_>,
         expected_rev: Option<u64>,
+        recipients: Recipients<'_>,
         edit: impl FnOnce(&mut Vec<ChannelWorkspace>),
     ) -> Result<ChannelSummary, String> {
         let mut inner = self.inner.lock().unwrap();
@@ -179,13 +248,13 @@ impl CommsHub {
             Target::Id(id) => id.to_owned(),
             Target::Reference(channel) => resolve_channel_locked(&inner, channel)?,
         };
+        inner.ensure_room_editor(&id, caller, recipients)?;
         let CommsInner {
             channels, peers, ..
         } = &mut *inner;
         let ch = channels
             .get_mut(&id)
             .ok_or("Unknown or inaccessible channel.")?;
-        ch.ensure_room_editor(caller, peers)?;
         if ch.archived_at.is_some() {
             return Err("Restore the room before editing workspaces.".into());
         }

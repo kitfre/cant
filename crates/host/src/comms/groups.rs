@@ -20,6 +20,8 @@ impl CommsInner {
     ) -> Option<MessageOrigin> {
         let source = self.channels.get(recipients.live_steward_home(sender)?)?;
         if !source.active_member(sender)
+            || !source.is_open_room()
+            || source.archived_at.is_some()
             || source.visibility != ChannelVisibility::Public
             || source.id == target.id
             || !target.is_open_room()
@@ -30,7 +32,9 @@ impl CommsInner {
         }
         match (&source.group, &target.group) {
             (None, None) if !source.ephemeral && !target.ephemeral => {}
-            (Some(a), Some(b)) if source.hub && a == b => {}
+            (Some(_), None) if source.hub && !target.ephemeral => {}
+            (None, Some(_)) if !source.ephemeral && target.hub => {}
+            (Some(a), Some(b)) if source.hub && (a == b || target.hub) => {}
             _ => return None,
         }
         Some(MessageOrigin {
@@ -38,6 +42,38 @@ impl CommsInner {
             channel_name: source.name.clone(),
             is_hub: source.hub,
         })
+    }
+
+    /// True iff `caller_id` is a live Steward bound to the active public Hub
+    /// room of `target`'s normalized group, and `target` is a different public,
+    /// non-hub open room in that same group.
+    pub(super) fn is_group_hub_steward(
+        &self,
+        caller_id: &str,
+        target: &ChannelRecord,
+        recipients: Recipients<'_>,
+    ) -> bool {
+        let Some(target_group) = target.group.as_deref() else {
+            return false;
+        };
+        if target.hub || !target.is_open_room() || target.visibility != ChannelVisibility::Public {
+            return false;
+        }
+        let Some(home_id) = recipients.live_steward_home(caller_id) else {
+            return false;
+        };
+        if home_id == target.id {
+            return false;
+        }
+        let Some(hub) = self.channels.get(home_id) else {
+            return false;
+        };
+        hub.hub
+            && hub.is_open_room()
+            && hub.archived_at.is_none()
+            && hub.visibility == ChannelVisibility::Public
+            && hub.active_member(caller_id)
+            && hub.group.as_deref() == Some(target_group)
     }
 
     fn group_hub(&self, group: &str) -> Option<&ChannelRecord> {

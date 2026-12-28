@@ -9672,7 +9672,24 @@ exec sleep 10"#;
             .id;
         assert!(send(CHIEF, &room).is_err());
         patch(json!({"channel":room,"ephemeral":false,"group":"Garden"}));
-        assert!(send(CHIEF, &room).is_err());
+        // Ungrouped steward can visit a project hub, but not a non-hub subchannel in that group.
+        let hub_visit = send(CHIEF, &room).unwrap().message.origin.unwrap();
+        assert_eq!(hub_visit.channel_id, w.room);
+        assert!(!hub_visit.is_hub);
+        let sub = hub
+            .open_channel(
+                "cli",
+                cwd,
+                OpenChannelOpts {
+                    name: Some("fern".into()),
+                    group: Some("Garden".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        assert!(send(CHIEF, &sub).is_err());
         patch(json!({"channel":room,"group":null}));
         assert!(send(CHILD, &room).is_err());
         hub.archive_channel(None, &w.room, true).unwrap();
@@ -9741,9 +9758,43 @@ exec sleep 10"#;
             })
         };
         let id = &topic.id;
-        assert!(send(CHIEF, id).is_err());
-        patch(json!({"channel":id,"group":"garden"}));
-        assert!(send(CHIEF, id).is_err());
+        // Hub steward can visit a persistent ungrouped room and another group's hub,
+        // but not an ephemeral ungrouped room or another group's non-hub subchannel.
+        let ungrouped_visit = send(CHIEF, id).unwrap().message.origin.unwrap();
+        assert_eq!(ungrouped_visit.channel_id, w.room);
+        assert!(ungrouped_visit.is_hub);
+        let eph = hub
+            .open_channel(
+                "cli",
+                cwd,
+                OpenChannelOpts {
+                    name: Some("scratch".into()),
+                    ephemeral: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        assert!(send(CHIEF, &eph).is_err());
+        patch(json!({"channel":id,"group":"other"}));
+        let other_hub_visit = send(CHIEF, id).unwrap().message.origin.unwrap();
+        assert_eq!(other_hub_visit.channel_id, w.room);
+        assert!(other_hub_visit.is_hub);
+        let other_sub = hub
+            .open_channel(
+                "cli",
+                cwd,
+                OpenChannelOpts {
+                    name: Some("twig".into()),
+                    group: Some("other".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        assert!(send(CHIEF, &other_sub).is_err());
         patch(json!({"channel":id,"group":"Garden","visibility":"private"}));
         assert!(send(CHIEF, id).is_err());
         patch(json!({"channel":id,"visibility":"public"}));
@@ -9769,8 +9820,171 @@ exec sleep 10"#;
         assert!(send(CHIEF, id).is_err());
         let after = hub.channel_summary(None, id).unwrap();
         assert_eq!(after.member_ids, topic.member_ids);
-        assert_eq!(after.message_count, 0);
+        assert_eq!(after.message_count, 2);
         assert!(send(CHIEF, &w.room).unwrap().message.origin.is_none());
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn hub_steward_can_manage_own_group_public_subchannels_within_boundaries() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let _steward = attach(&mgr, CHIEF);
+        let _peer = attach(&mgr, CHILD);
+        let hub = &mgr.comms;
+        let cwd = w.fixture.dir.path();
+        let patch = |args| {
+            hub.update_channel(None, None, serde_json::from_value(args).unwrap(), |_| 0)
+                .unwrap()
+        };
+        // Make w.room the active public Hub of "kea".
+        patch(json!({"channel":w.room,"group":"kea"}));
+        let sub = hub
+            .open_channel(
+                "cli",
+                cwd,
+                OpenChannelOpts {
+                    name: Some("sidebar".into()),
+                    group: Some("kea".into()),
+                    ephemeral: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        let priv_sub = hub
+            .open_channel(
+                "cli",
+                cwd,
+                OpenChannelOpts {
+                    name: Some("secret-sub".into()),
+                    group: Some("kea".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        patch(json!({"channel": priv_sub, "visibility": "private"}));
+        let other_hub = hub
+            .open_channel(
+                "cli",
+                cwd,
+                OpenChannelOpts {
+                    name: Some("spindle".into()),
+                    group: Some("spindle".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        let other_sub = hub
+            .open_channel(
+                "cli",
+                cwd,
+                OpenChannelOpts {
+                    name: Some("spindle-ui".into()),
+                    group: Some("spindle".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+
+        // 1. Hub Steward can update name/topic/pinned/promote ephemeral on own group's public subchannel
+        // without joining it.
+        let updated = mgr
+            .update_channel(
+                Some(CHIEF.into()),
+                serde_json::from_value(json!({
+                    "channel": sub,
+                    "name": "sidebar-v2",
+                    "topic": "Nested topics",
+                    "pinned": true,
+                    "ephemeral": false
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.name.as_deref(), Some("sidebar-v2"));
+        assert_eq!(updated.topic.as_deref(), Some("Nested topics"));
+        assert!(updated.pinned);
+        assert!(!updated.ephemeral);
+        assert!(!updated.member_ids.contains(&CHIEF.to_string()));
+
+        // 2. Hub Steward can edit workspaces, archive, and restore own group's public subchannel.
+        let ws_added = mgr
+            .add_workspace(
+                Some(CHIEF),
+                &sub,
+                cwd.to_str().unwrap(),
+                Some("demo".into()),
+            )
+            .unwrap();
+        assert_eq!(ws_added.workspaces.len(), 1);
+        let ws_removed = mgr
+            .remove_workspace(Some(CHIEF), &sub, cwd.to_str().unwrap())
+            .unwrap();
+        assert!(ws_removed.workspaces.is_empty());
+        let archived = mgr.archive_channel(Some(CHIEF), &sub, true).unwrap();
+        assert!(archived.archived_at.is_some());
+        let restored = mgr.archive_channel(Some(CHIEF), &sub, false).unwrap();
+        assert!(restored.archived_at.is_none());
+
+        // 3. Guardrails: Hub Steward cannot change visibility, hub, or move/ungroup subchannel.
+        for bad in [
+            json!({"channel": sub, "visibility": "private"}),
+            json!({"channel": sub, "hub": true}),
+            json!({"channel": sub, "group": null}),
+            json!({"channel": sub, "group": "spindle"}),
+        ] {
+            assert!(
+                mgr.update_channel(
+                    Some(CHIEF.into()),
+                    serde_json::from_value(bad.clone()).unwrap(),
+                )
+                .await
+                .is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        // 4. Guardrails: Hub Steward cannot touch private subchannels or other groups,
+        // and a Peer in the hub room cannot manage subchannels.
+        for forbidden in [&priv_sub, &other_hub, &other_sub] {
+            assert!(mgr.archive_channel(Some(CHIEF), forbidden, true).is_err());
+            assert!(mgr
+                .update_channel(
+                    Some(CHIEF.into()),
+                    serde_json::from_value(json!({"channel": forbidden, "topic": "nope"})).unwrap(),
+                )
+                .await
+                .is_err());
+        }
+        assert!(mgr.archive_channel(Some(CHILD), &sub, true).is_err());
+        assert!(mgr
+            .update_channel(
+                Some(CHILD.into()),
+                serde_json::from_value(json!({"channel": sub, "topic": "nope"})).unwrap(),
+            )
+            .await
+            .is_err());
+
+        // 5. Archiving the hub room revokes delegated subchannel authority.
+        hub.archive_channel(None, &w.room, true).unwrap();
+        assert!(mgr.archive_channel(Some(CHIEF), &sub, true).is_err());
+        assert!(mgr
+            .update_channel(
+                Some(CHIEF.into()),
+                serde_json::from_value(json!({"channel": sub, "topic": "nope"})).unwrap(),
+            )
+            .await
+            .is_err());
+
         w.close(mgr);
     }
 

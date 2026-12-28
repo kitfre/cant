@@ -275,7 +275,7 @@ impl Capability for ChannelsAddWorkspace {
         let path = req_str(&args, "path", "channels/add-workspace")?;
         let label = opt_str(&args, "label").map(ToString::to_string);
         let updated = ctx
-            .comms
+            .sessions
             .add_workspace(Some(&ctx.session_id), channel, path, label)
             .map_err(|e| CapabilityError::exec("CommsError", e))?;
         serde_json::to_value(updated)
@@ -295,7 +295,7 @@ impl Capability for ChannelsRemoveWorkspace {
         let channel = req_str(&args, "channel", "channels/remove-workspace")?;
         let path = req_str(&args, "path", "channels/remove-workspace")?;
         let updated = ctx
-            .comms
+            .sessions
             .remove_workspace(Some(&ctx.session_id), channel, path)
             .map_err(|e| CapabilityError::exec("CommsError", e))?;
         serde_json::to_value(updated)
@@ -329,7 +329,7 @@ impl Capability for ChannelsSetWorkspaces {
             Target::Id(channel)
         };
         let updated = ctx
-            .comms
+            .sessions
             .replace_workspaces(Some(&ctx.session_id), target, mounts, expected)
             .map_err(|e| CapabilityError::exec("CommsError", e))?;
         Ok(json!(updated))
@@ -348,7 +348,7 @@ impl Capability for ChannelsArchive {
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let channel = req_str(&args, "channel", &self.meta.tool_name)?;
         let updated = ctx
-            .comms
+            .sessions
             .archive_channel(Some(&ctx.session_id), channel, self.archived)
             .map_err(|e| CapabilityError::exec("CommsError", e))?;
         Ok(json!(updated))

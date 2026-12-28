@@ -1524,12 +1524,97 @@ impl SessionManager {
             let inner = sessions.inner.lock().unwrap();
             let id = caller_id.as_deref();
             let caller = id.and_then(|id| inner.sessions.get(id)).map(|e| &e.summary);
-            sessions
-                .comms
-                .update_channel(id, caller, update, |id| inner.bound_stewards(id))
+            sessions.comms.update_channel_with_recipients(
+                id,
+                caller,
+                update,
+                Recipients(Some(&inner)),
+                |id| inner.bound_stewards(id),
+            )
         })
         .await
         .map_err(|e| format!("Channel update interrupted: {e}"))?
+    }
+
+    pub(crate) fn archive_channel(
+        &self,
+        caller_id: Option<&str>,
+        channel: &str,
+        archived: bool,
+    ) -> Result<ChannelSummary, String> {
+        let inner = self.inner.lock().unwrap();
+        self.comms.archive_channel_with_recipients(
+            caller_id,
+            channel,
+            archived,
+            Recipients(Some(&inner)),
+        )
+    }
+
+    pub(crate) fn add_workspace(
+        &self,
+        caller_id: Option<&str>,
+        channel: &str,
+        path: &str,
+        label: Option<String>,
+    ) -> Result<ChannelSummary, String> {
+        let inner = self.inner.lock().unwrap();
+        self.comms.add_workspace_with_recipients(
+            caller_id,
+            channel,
+            path,
+            label,
+            Recipients(Some(&inner)),
+        )
+    }
+
+    pub(crate) fn remove_workspace(
+        &self,
+        caller_id: Option<&str>,
+        channel: &str,
+        path: &str,
+    ) -> Result<ChannelSummary, String> {
+        let inner = self.inner.lock().unwrap();
+        self.comms.remove_workspace_with_recipients(
+            caller_id,
+            channel,
+            path,
+            Recipients(Some(&inner)),
+        )
+    }
+
+    pub(crate) fn set_workspaces(
+        &self,
+        caller_id: Option<&str>,
+        channel_id: &str,
+        workspaces: Vec<cant_protocol::daemon::ChannelWorkspaceInput>,
+        expected_rev: Option<u64>,
+    ) -> Result<ChannelSummary, String> {
+        let inner = self.inner.lock().unwrap();
+        self.comms.set_workspaces_with_recipients(
+            caller_id,
+            channel_id,
+            workspaces,
+            expected_rev,
+            Recipients(Some(&inner)),
+        )
+    }
+
+    pub(crate) fn replace_workspaces(
+        &self,
+        caller_id: Option<&str>,
+        target: crate::comms::Target<'_>,
+        workspaces: Vec<cant_protocol::daemon::ChannelWorkspaceInput>,
+        expected_rev: Option<u64>,
+    ) -> Result<ChannelSummary, String> {
+        let inner = self.inner.lock().unwrap();
+        self.comms.replace_workspaces_with_recipients(
+            caller_id,
+            target,
+            workspaces,
+            expected_rev,
+            Recipients(Some(&inner)),
+        )
     }
 
     pub(crate) fn room_env_del(

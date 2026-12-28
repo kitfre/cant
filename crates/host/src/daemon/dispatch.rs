@@ -623,7 +623,7 @@ pub(crate) async fn dispatch_rpc<'a>(
             label,
             session_id,
         } => match manager
-            .comms()
+            .sessions()
             .add_workspace(session_id.as_deref(), &channel, &path, label)
         {
             Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
@@ -634,7 +634,7 @@ pub(crate) async fn dispatch_rpc<'a>(
             path,
             session_id,
         } => match manager
-            .comms()
+            .sessions()
             .remove_workspace(session_id.as_deref(), &channel, &path)
         {
             Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
@@ -645,7 +645,7 @@ pub(crate) async fn dispatch_rpc<'a>(
             session_id,
             workspaces,
             expected_workspaces_rev,
-        } => match manager.comms().set_workspaces(
+        } => match manager.sessions().set_workspaces(
             session_id.as_deref(),
             &channel_id,
             workspaces,
@@ -1131,7 +1131,7 @@ pub(crate) async fn dispatch_rpc<'a>(
             archived,
             session_id,
         } => match manager
-            .comms()
+            .sessions()
             .archive_channel(session_id.as_deref(), &channel, archived)
         {
             Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },

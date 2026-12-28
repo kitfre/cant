@@ -12,6 +12,7 @@ mod workspaces;
 use crate::now_ms;
 use privacy::PeerView;
 pub(crate) use privacy::{PrivateRoomOpts, SessionAdmission};
+pub(crate) use workspaces::Target;
 #[cfg(test)]
 mod tests;
 
@@ -1399,9 +1400,19 @@ impl CommsHub {
         channel: &str,
         archived: bool,
     ) -> Result<ChannelSummary, String> {
+        self.archive_channel_with_recipients(caller_id, channel, archived, Recipients::default())
+    }
+
+    pub(crate) fn archive_channel_with_recipients(
+        &self,
+        caller_id: Option<&str>,
+        channel: &str,
+        archived: bool,
+        recipients: Recipients<'_>,
+    ) -> Result<ChannelSummary, String> {
         let mut inner = self.inner.lock().unwrap();
         let ch_id = resolve_channel_locked(&inner, channel)?;
-        inner.channels[&ch_id].ensure_room_editor(caller_id, &inner.peers)?;
+        inner.ensure_room_editor(&ch_id, caller_id, recipients)?;
         let ch = &inner.channels[&ch_id];
         // The archive timestamp is also the delete confirmation token. A quick
         // restore and re-archive must invalidate it even within one clock tick.
@@ -2543,11 +2554,29 @@ impl CommsHub {
         Ok(summary)
     }
 
+    #[cfg(test)]
     pub(crate) fn update_channel(
         &self,
         caller_id: Option<&str>,
         caller: Option<&SessionSummary>,
         update: ChannelUpdate,
+        bound_stewards: impl FnOnce(&str) -> usize,
+    ) -> Result<ChannelSummary, String> {
+        self.update_channel_with_recipients(
+            caller_id,
+            caller,
+            update,
+            Recipients::default(),
+            bound_stewards,
+        )
+    }
+
+    pub(crate) fn update_channel_with_recipients(
+        &self,
+        caller_id: Option<&str>,
+        caller: Option<&SessionSummary>,
+        update: ChannelUpdate,
+        recipients: Recipients<'_>,
         bound_stewards: impl FnOnce(&str) -> usize,
     ) -> Result<ChannelSummary, String> {
         let mut update = update;
@@ -2568,9 +2597,37 @@ impl CommsHub {
         let ch_id = resolve_channel_locked(&inner, &update.channel)?;
         let ch = &inner.channels[&ch_id];
         ch.ensure_access(caller_id)?;
-        let authority = caller_id.map_or(CleanupAuthority::Operator, |id| {
+        let direct_authority = caller_id.map_or(CleanupAuthority::Operator, |id| {
             Self::cleanup_authority(id, caller, inner.peers.get(id), Some(ch))
         });
+        let delegated_hub_steward = !matches!(
+            direct_authority,
+            CleanupAuthority::Steward | CleanupAuthority::Operator
+        ) && caller_id
+            .is_some_and(|id| inner.is_group_hub_steward(id, ch, recipients));
+        let authority = if delegated_hub_steward {
+            if update.visibility.is_some() {
+                return Err("Hub stewards cannot change a subchannel's visibility.".into());
+            }
+            if update.hub.is_some() {
+                return Err("Hub stewards cannot change a subchannel's hub status.".into());
+            }
+            if let Some(ref group_patch) = update.group {
+                let same_group = match group_patch.as_deref() {
+                    Some(raw) => {
+                        let normalized = normalize_group(raw)?;
+                        ch.group.as_deref() == Some(normalized.as_str())
+                    }
+                    None => false,
+                };
+                if !same_group {
+                    return Err("Hub stewards cannot move a subchannel out of its group.".into());
+                }
+            }
+            CleanupAuthority::Steward
+        } else {
+            direct_authority
+        };
         ch.validate_update(authority, &inner.peers, &update, bound_stewards)?;
         update.name = update
             .name
