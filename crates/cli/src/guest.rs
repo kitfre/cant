@@ -104,8 +104,8 @@ pub(super) fn project(id: GuestId, metas: Vec<CapabilityMeta>) -> Arc<dyn Bindin
 pub(super) enum Prepared {
     Single(Arc<dyn GuestLanguage>),
     Mixed {
-        janet: Arc<dyn GuestLanguage>,
-        js: Arc<dyn GuestLanguage>,
+        primary: Arc<dyn GuestLanguage>,
+        additional: Vec<Arc<dyn GuestLanguage>>,
     },
 }
 
@@ -149,9 +149,18 @@ impl Package<'_> {
         let primary = self.pinned(id)?;
         if mixed {
             // Config preflight requires Janet as the primary in mixed mode.
+            let mut additional = vec![self.pinned(GuestId::PsychoScript)?];
+            let has_sibling_monty = self
+                .exe
+                .parent()
+                .map(|dir| dir.join("cant-monty-runner"))
+                .is_some_and(|p| p.exists());
+            if has_sibling_monty || option_env!("CANT_BUILD_MONTY_SHA256").is_some() {
+                additional.push(self.pinned(GuestId::Monty)?);
+            }
             Ok(Prepared::Mixed {
-                janet: primary,
-                js: self.pinned(GuestId::PsychoScript)?,
+                primary,
+                additional,
             })
         } else {
             Ok(Prepared::Single(primary))
@@ -428,11 +437,37 @@ mod tests {
             matches!(janet(&exe, None, true), Err(e) if e.contains("cant-psychoscript-runner"))
         );
         fixture("cant-psychoscript-runner");
-        let Prepared::Mixed { janet, js } = janet(&exe, None, true).unwrap() else {
+        let Prepared::Mixed {
+            primary,
+            additional,
+        } = janet(&exe, None, true).unwrap()
+        else {
             panic!("expected mixed guests");
         };
-        assert_eq!(janet.identity().id, "janet");
-        assert_eq!(js.identity().id, "psychoscript");
+        assert_eq!(primary.identity().id, "janet");
+        assert_eq!(
+            additional
+                .iter()
+                .map(|g| g.identity().id)
+                .collect::<Vec<_>>(),
+            vec!["psychoscript"]
+        );
+        fixture("cant-monty-runner");
+        let Prepared::Mixed {
+            primary,
+            additional,
+        } = janet(&exe, None, true).unwrap()
+        else {
+            panic!("expected mixed guests");
+        };
+        assert_eq!(primary.identity().id, "janet");
+        assert_eq!(
+            additional
+                .iter()
+                .map(|g| g.identity().id)
+                .collect::<Vec<_>>(),
+            vec!["psychoscript", "monty"]
+        );
     }
 
     #[test]

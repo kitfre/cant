@@ -50,6 +50,7 @@ pub(super) fn load(conn: &Connection) -> Result<BackendPolicy, String> {
         let guest = match row.get::<_, String>(1).map_err(db_error)?.as_str() {
             "janet" => Backend::Janet,
             "psychoscript" => Backend::PsychoScript,
+            "monty" => Backend::Monty,
             _ => return Err("Unknown guest in backend policy".into()),
         };
         if let Some(id) = row.get::<_, Option<String>>(0).map_err(db_error)? {

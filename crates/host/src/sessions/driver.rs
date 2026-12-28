@@ -279,8 +279,13 @@ impl InteractiveSpawnEnv {
         }
     }
 
-    pub(super) fn apply_js_mcp(&self, cmd: &mut tokio::process::Command, cwd: &Path) {
-        if self.launch.is_some() && self.repl_guest == crate::config::GuestId::PsychoScript {
+    pub(super) fn apply_managed_mcp(&self, cmd: &mut tokio::process::Command, cwd: &Path) {
+        if self.launch.is_some()
+            && matches!(
+                self.repl_guest,
+                crate::config::GuestId::PsychoScript | crate::config::GuestId::Monty
+            )
+        {
             cmd.env("CANT_MCP_CWD", cwd)
                 .env("CANT_REPL_GUEST", self.repl_guest.as_str());
         }

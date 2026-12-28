@@ -21,12 +21,23 @@ inst = load_mod("install_cant", "install-cant.py")
 rb = load_mod("rollback_cant", "rollback-cant.py")
 
 FAKE_CANT_TEMPLATE = '''#!/usr/bin/python3 -I
-import json, sys
+import json, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
 if args == ["--version"]:
     print("cant {tag}")
+    raise SystemExit(0)
+if "daemon" in args:
+    time.sleep(30)
+    raise SystemExit(0)
+if "shutdown" in args:
+    raise SystemExit(0)
+if "repl" in args:
+    if {smoke_fail}:
+        print("repl · demo · g1/#1 · lost\\nWarning: REPL workspace unavailable.", file=sys.stderr)
+        raise SystemExit(1)
+    print("2")
     raise SystemExit(0)
 if "restart" in args:
     Path("{log}").write_text("restarted {tag} " + " ".join(args) + "\\n")
@@ -52,17 +63,29 @@ class InstallRollbackTest(unittest.TestCase):
         self._write_set(self.bin, "old", include_legacy=True, supervised=True)
         self._write_set(self.cand, "new", include_legacy=False, supervised=True)
 
-    def _write_set(self, dest: Path, tag: str, *, include_legacy: bool, supervised: bool):
+    def _write_set(self, dest: Path, tag: str, *, include_legacy: bool, supervised: bool, smoke_fail: bool = False):
         names = ["cant", "cant-janet-runner", "cant-monty-runner", "cant-psychoscript-runner"]
         if include_legacy:
             names.append("cant-janet-runner-previous")
         for name in names:
             p = dest / name
             if name == "cant":
-                p.write_text(FAKE_CANT_TEMPLATE.format(tag=tag, log=self.log, supervised=supervised))
+                p.write_text(FAKE_CANT_TEMPLATE.format(tag=tag, log=self.log, supervised=supervised, smoke_fail=smoke_fail))
             else:
                 p.write_text(f"{tag}-{name}\n")
             p.chmod(0o700)
+
+    def test_candidate_smoke_eval_rejects_mismatched_runner(self):
+        old_cant_sha = inst.sha(self.bin / "cant")
+        self._write_set(self.cand, "broken", include_legacy=False, supervised=True, smoke_fail=True)
+        rc = inst.main([
+            "--candidate-bin", str(self.cand),
+            "--bin-dir", str(self.bin),
+            "--rollback-dir", str(self.rollback),
+        ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(inst.sha(self.bin / "cant"), old_cant_sha)
+        self.assertFalse((self.rollback / "pending.json").exists())
 
     def test_atomic_swap_backs_up_prev_cleans_legacy_and_arms_marker(self):
         old_cant_sha = inst.sha(self.bin / "cant")

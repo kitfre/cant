@@ -1353,7 +1353,7 @@ impl WorkspaceSlot {
 pub struct ReplManager {
     pub(crate) pool_config: crate::config::CantConfig,
     language: Arc<dyn GuestLanguage>,
-    additional_guest: Option<Arc<dyn GuestLanguage>>,
+    additional_guests: Vec<Arc<dyn GuestLanguage>>,
     catalog: Arc<CapabilityCatalog>,
     adapters: Arc<AdapterHub>,
     jobs: Arc<JobManager>,
@@ -1420,7 +1420,7 @@ impl ReplManager {
         store: Arc<StateStore>,
         launch: InteractiveLaunchConfig,
     ) -> Self {
-        Self::build(language, None, catalog, adapters, jobs, store, launch)
+        Self::build(language, Vec::new(), catalog, adapters, jobs, store, launch)
     }
 
     /// Explicit mixed-host opt-in. Make both guests known during session restore,
@@ -1435,18 +1435,44 @@ impl ReplManager {
         store: Arc<StateStore>,
         launch: InteractiveLaunchConfig,
     ) -> Result<Self, String> {
-        if primary.identity().guest() != Some(GuestId::Janet)
-            || js.identity().guest() != Some(GuestId::PsychoScript)
-        {
-            return Err("Expected a Janet primary and a PsychoScript guest.".into());
+        Self::with_mixed_guests_list(primary, vec![js], catalog, adapters, jobs, store, launch)
+    }
+
+    /// Explicit mixed-host opt-in supporting multiple secondary guests (e.g.
+    /// PsychoScript and Monty alongside a Janet primary).
+    #[doc(hidden)]
+    pub fn with_mixed_guests_list(
+        primary: Arc<dyn GuestLanguage>,
+        additional: Vec<Arc<dyn GuestLanguage>>,
+        catalog: Arc<CapabilityCatalog>,
+        adapters: Arc<AdapterHub>,
+        jobs: Arc<JobManager>,
+        store: Arc<StateStore>,
+        launch: InteractiveLaunchConfig,
+    ) -> Result<Self, String> {
+        if primary.identity().guest() != Some(GuestId::Janet) || additional.is_empty() {
+            return Err("Expected a Janet primary and at least one secondary guest.".into());
         }
-        Self::build(primary, Some(js), catalog, adapters, jobs, store, launch)
+        let mut seen = Vec::new();
+        for guest in &additional {
+            let Some(id) = guest.identity().guest() else {
+                return Err("Expected known secondary guest language.".into());
+            };
+            if id == GuestId::Janet || seen.contains(&id) {
+                return Err(format!(
+                    "Duplicate or invalid secondary guest '{}'.",
+                    id.as_str()
+                ));
+            }
+            seen.push(id);
+        }
+        Self::build(primary, additional, catalog, adapters, jobs, store, launch)
             .with_durable_checkpoints()
     }
 
     fn build(
         language: Arc<dyn GuestLanguage>,
-        additional_guest: Option<Arc<dyn GuestLanguage>>,
+        additional_guests: Vec<Arc<dyn GuestLanguage>>,
         catalog: Arc<CapabilityCatalog>,
         adapters: Arc<AdapterHub>,
         jobs: Arc<JobManager>,
@@ -1460,7 +1486,10 @@ impl ReplManager {
             Some(Arc::clone(&store)),
             Arc::clone(&jobs),
             language.identity(),
-            additional_guest.as_ref().map(|guest| guest.identity()),
+            additional_guests
+                .iter()
+                .map(|guest| guest.identity())
+                .collect(),
         );
         sessions.adapters = Arc::clone(&adapters);
         let sessions = Arc::new(sessions);
@@ -1468,7 +1497,7 @@ impl ReplManager {
         Self {
             pool_config: Default::default(),
             language,
-            additional_guest,
+            additional_guests,
             catalog,
             adapters,
             jobs,
@@ -1497,7 +1526,7 @@ impl ReplManager {
         }
         let manager = Self::build(
             self.language.clone(),
-            self.additional_guest.clone(),
+            self.additional_guests.clone(),
             self.catalog.clone(),
             self.adapters.clone(),
             Arc::new(JobManager::new(self.jobs.drivers.clone())),
@@ -1571,12 +1600,12 @@ impl ReplManager {
     }
 
     pub(crate) fn mixed_guests(&self) -> bool {
-        self.additional_guest.is_some()
+        !self.additional_guests.is_empty()
     }
 
     fn provider(&self, id: &str) -> Result<&Arc<dyn GuestLanguage>, String> {
         std::iter::once(&self.language)
-            .chain(&self.additional_guest)
+            .chain(self.additional_guests.iter())
             .find(|p| p.identity().id == id)
             .ok_or_else(|| {
                 format!("Requested REPL language '{id}' is not available in this manager.")
@@ -1585,7 +1614,7 @@ impl ReplManager {
 
     fn require_guest(&self, language: Language, requested: &str) -> Result<(), String> {
         if requested != language.id {
-            if self.additional_guest.is_some() {
+            if !self.additional_guests.is_empty() {
                 return Err(format!(
                     "Requested REPL language '{requested}', but this workspace requires {}.",
                     language.name

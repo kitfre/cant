@@ -67,7 +67,7 @@ fn indirect(sid: &str) -> bool {
 // its language from the new default, a client key or a checkpoint.
 pub(super) fn resolve_guest(
     primary: Language,
-    additional: Option<Language>,
+    additional: &[Language],
     pin: Option<GuestId>,
 ) -> Result<Language, String> {
     let guest = pin.ok_or(
@@ -75,7 +75,7 @@ pub(super) fn resolve_guest(
          existing data directory and confirm its original guest with cant daemon \
          --adopt-legacy-guest <janet|monty> --adopt-legacy-session <id>.",
     )?;
-    if let Some(language) = additional.filter(|l| l.guest() == Some(guest)) {
+    if let Some(&language) = additional.iter().find(|l| l.guest() == Some(guest)) {
         return Ok(language);
     }
     if primary.guest() != Some(guest) {
@@ -113,7 +113,7 @@ impl SessionEntry {
 
 impl SessionManager {
     pub(crate) fn managed_language(&self, pin: Option<GuestId>) -> Result<Language, String> {
-        resolve_guest(self.language, self.additional_guest, pin)
+        resolve_guest(self.language, &self.additional_guests, pin)
     }
 
     pub(crate) fn managed_launch_language(
@@ -133,6 +133,18 @@ impl SessionManager {
         })
     }
 
+    pub(crate) fn managed_launch_exact_driver(
+        &self,
+        sid: &str,
+        cwd: &str,
+        driver: &str,
+        id: &ReplLaunchId,
+    ) -> Result<Language, String> {
+        self.with_launch(sid, id, |session, language, launch| {
+            (launch.cwd() == cwd && session.driver == driver).then_some(language)
+        })
+    }
+
     pub(crate) fn janet_launches_enabled(&self) -> bool {
         self.janet_launches.get().is_some()
     }
@@ -149,7 +161,7 @@ impl SessionManager {
     pub(crate) fn check_legacy_guest(&self, sid: &str, language: Language) -> Result<(), String> {
         let inner = self.inner.lock().unwrap();
         if let Some(entry) = inner.sessions.get(sid) {
-            resolve_guest(language, None, entry.repl_guest)?;
+            resolve_guest(language, &[], entry.repl_guest)?;
         }
         Ok(())
     }

@@ -293,10 +293,10 @@ test "guest override and guest_policy_v1 wire parity" {
     assert ack_on.contains("\"guest_policy_v1\":true")
     let frame = round_trip(WsServerFrame.GuestPolicyV1 {
         call_id: "gst_1", channel_id: .Some("ch-1"), role: .Peer, driver: "pi",
-        available: [.Janet, .Psychoscript],
+        available: [.Janet, .Psychoscript, .Monty],
     })?
     assert frame.contains("\"kind\":\"guest_policy_v1\"")
-    assert frame.contains("\"available\":[\"janet\",\"psychoscript\"]")
+    assert frame.contains("\"available\":[\"janet\",\"psychoscript\",\"monty\"]")
     let unbound = round_trip(WsServerFrame.GuestPolicyV1 {
         call_id: "gst_2", role: .Steward, driver: "agy", available: [.Janet],
     })?

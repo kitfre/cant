@@ -169,7 +169,7 @@ test("only absence selects legacy; malformed stamps are consumed synchronously",
 	assert.equal(takeManaged({ CANT_WORKER: "1" }, cwd), undefined);
 	assert.throws(() => takeManaged({ CANT_REPL_GUEST: "psychoscript" }, cwd), /Invalid managed/);
 	for (const invalid of [
-		{ CANT_REPL_GUEST: "" }, { CANT_REPL_GUEST: "monty" }, { CANT_REPL_GUEST: "js" }, { CANT_REPL_GUEST: "janet " },
+		{ CANT_REPL_GUEST: "" }, { CANT_REPL_GUEST: "ruby" }, { CANT_REPL_GUEST: "js" }, { CANT_REPL_GUEST: "janet " },
 		{ CANT_REPL_LAUNCH: "" }, { CANT_REPL_LAUNCH: "bad" }, { CANT_REPL_LAUNCH: launch.replace("4123", "1123") },
 		{ CANT_WORKER_SESSION_ID: " " }, { CANT_WORKER_SESSION_ID: " visitor" }, { CANT_WORKER_TURNS: "" },
 		{ CANT_WORKER: "0" }, { CANT_SOCKET: "" }, { CANT_SOCKET: "peer" }, { CANT_SOCKET: "/a/../b" },

@@ -775,7 +775,13 @@ fn backend_inheritance_requires_an_explicit_choice() {
     );
     assert!(parse(r#"{"kind":"channel"}"#).is_err());
     assert!(parse(r#"{"kind":"default","guest":null}"#).is_err());
-    assert!(parse(r#"{"kind":"channel","guest":"monty"}"#).is_err());
+    assert_eq!(
+        parse(r#"{"kind":"channel","guest":"monty"}"#).unwrap(),
+        BackendChange::Channel {
+            guest: Some(Backend::Monty)
+        }
+    );
+    assert!(parse(r#"{"kind":"channel","guest":"ruby"}"#).is_err());
 }
 
 #[test]

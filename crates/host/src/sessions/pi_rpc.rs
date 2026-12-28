@@ -89,10 +89,11 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
 fn has_managed_marker(commands: &Value, guest: GuestId) -> bool {
     const JANET: &str = "cant-janet-v1";
     const PSYCHOSCRIPT: &str = "cant-psychoscript-v1";
+    const MONTY: &str = "cant-monty-v1";
     let (marker, description) = match guest {
         GuestId::Janet => (JANET, "Cant managed Janet v1"),
         GuestId::PsychoScript => (PSYCHOSCRIPT, "Cant managed PsychoScript v1"),
-        GuestId::Monty => return false,
+        GuestId::Monty => (MONTY, "Cant managed Monty v1"),
     };
     let Some(commands) = commands.as_array() else {
         return false;
@@ -102,7 +103,7 @@ fn has_managed_marker(commands: &Value, guest: GuestId) -> bool {
         let Some(name) = command["name"].as_str() else {
             return false;
         };
-        if !matches!(name.split(':').next(), Some(JANET | PSYCHOSCRIPT)) {
+        if !matches!(name.split(':').next(), Some(JANET | PSYCHOSCRIPT | MONTY)) {
             continue;
         }
         let info = &command["sourceInfo"];

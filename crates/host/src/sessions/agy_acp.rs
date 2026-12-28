@@ -80,8 +80,11 @@ impl AgyInteractiveProcess {
             .kill_on_drop(true);
         env.apply_to(&mut cmd);
         // Both MCP routes need the session key, not ACP's normalized path.
-        if env.repl_guest == crate::config::GuestId::PsychoScript {
-            env.apply_js_mcp(&mut cmd, cwd);
+        if matches!(
+            env.repl_guest,
+            crate::config::GuestId::PsychoScript | crate::config::GuestId::Monty
+        ) {
+            env.apply_managed_mcp(&mut cmd, cwd);
         } else if env.launch.is_some() {
             cmd.env("CANT_AGY_CWD", cwd);
         }
@@ -1199,7 +1202,8 @@ async fn agy_exports_only_the_stamped_guests_mcp_route() {
         let expected = match (repl_guest, stamped) {
             (_, false) => "unset|unset|unset".to_owned(),
             (PsychoScript, true) => format!("psychoscript|{}|unset", cwd.display()),
-            (_, true) => format!("unset|unset|{}", cwd.display()),
+            (Monty, true) => format!("monty|{}|unset", cwd.display()),
+            (Janet, true) => format!("unset|unset|{}", cwd.display()),
         };
         assert_eq!(
             std::fs::read_to_string(cwd.join("route")).unwrap(),

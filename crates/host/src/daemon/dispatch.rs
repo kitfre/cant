@@ -5,7 +5,6 @@ use super::field_present;
 use super::launch::{backend_settings, set_guest_language};
 use crate::comms::env::CasExpectation;
 use crate::jobs::NotifyMode;
-use crate::language::Managed;
 use crate::repl::{ReplManager, ReplTarget};
 use crate::sessions::DocumentCaller;
 use cant_protocol::daemon::{DaemonRequest, DaemonResponse, ReplToolResponse, RoomBindingRevision};
@@ -232,8 +231,11 @@ pub(crate) async fn dispatch_rpc<'a>(
             if matches!(driver.as_str(), "agy" | "codex")
                 && manager
                     .sessions()
-                    .managed_launch_language(&session_id, &cwd, &driver, &launch)
-                    .is_ok_and(|language| language.integration().managed == Managed::MixedOnly)
+                    .managed_launch_exact_driver(&session_id, &cwd, &driver, &launch)
+                    .is_ok_and(|language| {
+                        language.guest() != Some(crate::config::GuestId::Janet)
+                            && language.check_managed_driver(&driver).is_ok()
+                    })
             {
                 DaemonResponse::Ok
             } else {

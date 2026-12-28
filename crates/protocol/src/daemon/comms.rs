@@ -317,6 +317,7 @@ impl std::fmt::Debug for ReplLaunchId {
 pub enum Backend {
     Janet,
     PsychoScript,
+    Monty,
 }
 
 impl Backend {
@@ -324,6 +325,7 @@ impl Backend {
         match self {
             Self::Janet => "janet",
             Self::PsychoScript => "psychoscript",
+            Self::Monty => "monty",
         }
     }
 }

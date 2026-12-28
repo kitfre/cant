@@ -4,7 +4,7 @@ import { isAbsolute, resolve } from "node:path";
 import type { ReplRequest, ReplToolResponse, ToolInfo } from "./client.ts";
 import { encodeHttpRpcRequest, HttpResponseParser, upgradeWebSocket } from "./v2-wire.ts";
 
-export const MANAGED_NAMES = { janet: "Janet", psychoscript: "PsychoScript" } as const;
+export const MANAGED_NAMES = { janet: "Janet", psychoscript: "PsychoScript", monty: "Monty" } as const;
 export type ManagedGuest = keyof typeof MANAGED_NAMES;
 
 // Unlike CantClient, this has no raw request, endpoint override, worker or spawn path.
@@ -55,10 +55,13 @@ function exact(value: unknown, expected: string[]): boolean {
 }
 
 // Ping describes the primary guest, not the managed launch.
-function pong(reply: Fields) {
-	check(reply.type === "pong" && exact(reply.languages, ["janet"]) && nonblank(reply.version) && integer(reply.pid, 1));
+function pong(reply: Fields, guest: ManagedGuest) {
+	const okLang = guest === "monty"
+		? (exact(reply.languages, ["janet"]) || exact(reply.languages, ["monty"]))
+		: exact(reply.languages, ["janet"]);
+	check(reply.type === "pong" && okLang && nonblank(reply.version) && integer(reply.pid, 1));
 	check(Array.isArray(reply.drivers) && reply.drivers.every(driver => nonblank(driver) && driver !== "pi"));
-	return { pid: reply.pid, version: reply.version };
+	return { pid: reply.pid, version: reply.version, language: (reply.languages as string[])[0] };
 }
 
 function toolInfo(reply: Fields, guest: ManagedGuest): ToolInfo {
@@ -246,7 +249,7 @@ export function takeManaged(env: NodeJS.ProcessEnv, cwd: string): ManagedClient 
 	// Only pre-pin launches omit this field. Never infer a guest from Ping or tool_info.
 	const guest = Object.hasOwn(env, "CANT_REPL_GUEST") ? env.CANT_REPL_GUEST : "janet";
 	discardManagedLaunch(env);
-	check(guest === "janet" || guest === "psychoscript");
+	check(guest === "janet" || guest === "psychoscript" || guest === "monty");
 	const { CANT_WORKER_SESSION_ID: sessionId, CANT_SOCKET: path } = env;
 	check(launch && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(launch));
 	check(env.CANT_WORKER === "1" && env.CANT_WORKER_TURNS === "managed");
@@ -291,10 +294,10 @@ export function takeManaged(env: NodeJS.ProcessEnv, cwd: string): ManagedClient 
 	const client: ManagedClient = {
 		guest, cwd, closed, close,
 		negotiate: signal => run("new", signal, async send => {
-			const before = pong(await send({ type: "ping" }));
+			const before = pong(await send({ type: "ping" }), guest);
 			const info = toolInfo(await send({ type: "tool_info", language: guest, disabled_namespaces: [] }), guest);
-			const after = pong(await send({ type: "ping" }));
-			check(before.pid === after.pid && before.version === after.version);
+			const after = pong(await send({ type: "ping" }), guest);
+			check(before.pid === after.pid && before.version === after.version && before.language === after.language);
 			return info;
 		}),
 		attach: signal => run("negotiated", signal, async send => {

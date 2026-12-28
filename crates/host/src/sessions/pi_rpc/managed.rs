@@ -118,11 +118,19 @@ fn js_marker() -> Value {
     js
 }
 
+fn monty_marker() -> Value {
+    let mut m = marker();
+    m["name"] = "cant-monty-v1".into();
+    m["description"] = "Cant managed Monty v1".into();
+    m
+}
+
 #[test]
 fn marker_must_match_the_pin_without_other_guest_or_shadowed_commands() {
     for (guest, expected, other) in [
         (GuestId::Janet, marker(), js_marker()),
         (GuestId::PsychoScript, js_marker(), marker()),
+        (GuestId::Monty, monty_marker(), marker()),
     ] {
         for invalid in [
             json!([other]),
@@ -130,6 +138,7 @@ fn marker_must_match_the_pin_without_other_guest_or_shadowed_commands() {
             json!([expected, expected]),
             json!([expected, {"name":"cant-janet-v1:2"}]),
             json!([expected, {"name":"cant-psychoscript-v1:2"}]),
+            json!([expected, {"name":"cant-monty-v1:2"}]),
         ] {
             assert!(!has_managed_marker(&invalid, guest), "{guest:?}: {invalid}");
         }
@@ -144,6 +153,11 @@ async fn pi_exports_and_preflights_only_the_launch_guest() {
             Some(GuestId::PsychoScript),
             "psychoscript",
             startup(json!([js_marker()])),
+        ),
+        (
+            Some(GuestId::Monty),
+            "monty",
+            startup(json!([monty_marker()])),
         ),
         (None, "unset", STATE.into()),
     ] {

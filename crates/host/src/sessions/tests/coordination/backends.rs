@@ -19,7 +19,7 @@ fn mixed(w: &World) -> Arc<SessionManager> {
         Some(store),
         Arc::new(JobManager::new(Default::default())),
         TEST_JANET,
-        Some(TEST_PSYCHOSCRIPT),
+        vec![TEST_PSYCHOSCRIPT],
     ));
     mgr.enable_janet_launches();
     mgr.daemon_socket.set(w.dir.join("fixture.sock")).unwrap();
@@ -510,6 +510,130 @@ async fn explicit_guest_override_and_guest_policy_v1_routing() {
             );
         }
     }
+
+    w.close(mgr);
+}
+
+#[tokio::test]
+async fn three_guest_mixed_host_advertises_and_routes_monty() {
+    use crate::config::GuestId;
+    use cant_protocol::daemon::{AdapterScope, Backend, WsServerFrame};
+    use serde_json::json;
+
+    let w = World::new(false, false);
+    let store = Arc::new(World::open(&w.cfg, &w.dir));
+    let hub = Arc::new(CommsHub::with_store(store.clone()));
+    hub.enable_mixed_backends_with(
+        store.backend_policy().unwrap(),
+        vec![Backend::Janet, Backend::PsychoScript, Backend::Monty],
+    );
+    let mgr = Arc::new(SessionManager::build_with_languages(
+        hub,
+        InteractiveLaunchConfig {
+            agy: w.fixture.launch_config(),
+            codex: codex_app::CodexLaunchConfig {
+                program: w.dir.join("missing").into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Some(store),
+        Arc::new(JobManager::new(Default::default())),
+        TEST_JANET,
+        vec![TEST_PSYCHOSCRIPT, TEST_MONTY],
+    ));
+    mgr.enable_janet_launches();
+    mgr.daemon_socket.set(w.dir.join("fixture.sock")).unwrap();
+    let mut events = mgr.subscribe_events();
+    let opts = StartSessionOpts {
+        cwd: w.dir.display().to_string(),
+        driver: "agy".into(),
+        channel: Some(w.room.clone()),
+        role: AgentRole::Peer,
+        ..Default::default()
+    };
+
+    // Backend settings expose all three guests.
+    let settings = mgr.backend_settings(Some(&w.room), None).unwrap();
+    assert_eq!(
+        settings.available,
+        vec![Backend::Janet, Backend::PsychoScript, Backend::Monty]
+    );
+
+    // Attach guest_policy_v1 adapter and verify it sees all 3 guests and can vote Monty.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (session, _) = mgr.adapters.attach(
+        "ab-3way".into(),
+        "host".into(),
+        AdapterScope::Global,
+        false,
+        None,
+        vec![],
+        tx,
+    );
+    assert!(mgr.adapters.claim_guest_policy(&session));
+    let responder = tokio::spawn(async move {
+        let frame = rx.recv().await.unwrap();
+        let call_id = match frame {
+            WsServerFrame::GuestPolicyV1 {
+                call_id, available, ..
+            } => {
+                assert_eq!(
+                    available,
+                    vec![Backend::Janet, Backend::PsychoScript, Backend::Monty]
+                );
+                call_id
+            }
+            other => panic!("expected GuestPolicyV1, got {other:?}"),
+        };
+        session.resolve_result(&call_id, true, Some(json!({ "guest": "monty" })), None);
+        (session, rx)
+    });
+    let voted = mgr
+        .start_with_admission(opts.clone(), SessionAdmission::LocalAdmin)
+        .await
+        .unwrap();
+    let (_session, mut rx) = responder.await.unwrap();
+    wait_for_status(&mut events, &voted.id, SessionStatus::Idle).await;
+    assert_eq!(
+        mgr.inner.lock().unwrap().sessions[&voted.id].repl_guest,
+        Some(GuestId::Monty)
+    );
+
+    // Pi driver advertises all three guests; explicit guest: Some(Backend::Monty)
+    // wins on agy without calling policy, and rejects codex (Managed::Primary).
+    assert_eq!(
+        mgr.available_backends_for_driver(InteractiveDriver::Pi),
+        vec![Backend::Janet, Backend::PsychoScript, Backend::Monty]
+    );
+    let explicit_monty = mgr
+        .start_with_admission(
+            StartSessionOpts {
+                guest: Some(Backend::Monty),
+                ..opts.clone()
+            },
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &explicit_monty.id, SessionStatus::Idle).await;
+    assert_eq!(
+        mgr.inner.lock().unwrap().sessions[&explicit_monty.id].repl_guest,
+        Some(GuestId::Monty)
+    );
+    let codex_err = mgr
+        .start_with_admission(
+            StartSessionOpts {
+                driver: "codex".into(),
+                guest: Some(Backend::Monty),
+                ..opts
+            },
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap_err();
+    assert!(codex_err.contains("Monty"), "{codex_err}");
+    assert!(rx.try_recv().is_err());
 
     w.close(mgr);
 }

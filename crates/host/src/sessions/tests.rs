@@ -7580,11 +7580,13 @@ done
         };
         assert!(!format!("{env:?}").contains(&id.0));
         let room = Some("ch-demo");
-        for (guest, stamped, room, js_mcp) in [
+        for (guest, stamped, room, managed_mcp) in [
             (GuestId::Janet, true, None, false),
             (GuestId::Janet, true, room, false),
             (GuestId::PsychoScript, false, room, false),
             (GuestId::PsychoScript, true, room, true),
+            (GuestId::Monty, false, room, false),
+            (GuestId::Monty, true, room, true),
         ] {
             env.repl_guest = guest;
             env.launch = stamped.then(|| id.clone());
@@ -7592,7 +7594,7 @@ done
             let mut cmd = tokio::process::Command::new("fixture");
             cmd.env("CANT_ROOM_CHANNEL", "inherited");
             env.apply_to(&mut cmd);
-            env.apply_js_mcp(&mut cmd, dir.path());
+            env.apply_managed_mcp(&mut cmd, dir.path());
             let read = |key: &str| {
                 cmd.as_std()
                     .get_envs()
@@ -7608,9 +7610,12 @@ done
             assert_eq!(read("CANT_REPL_LAUNCH"), stamped.then_some(id.0.as_str()));
             assert_eq!(
                 read("CANT_MCP_CWD"),
-                js_mcp.then(|| dir.path().to_str().unwrap())
+                managed_mcp.then(|| dir.path().to_str().unwrap())
             );
-            assert_eq!(read("CANT_REPL_GUEST"), js_mcp.then_some("psychoscript"));
+            assert_eq!(
+                read("CANT_REPL_GUEST"),
+                managed_mcp.then_some(guest.as_str())
+            );
         }
     }
 
@@ -12255,7 +12260,7 @@ exec sleep 10"#;
             Some(store),
             Arc::new(JobManager::new(Default::default())),
             crate::language::TEST_JANET,
-            Some(crate::language::TEST_PSYCHOSCRIPT),
+            vec![crate::language::TEST_PSYCHOSCRIPT],
         ));
         mgr.daemon_socket.set(w.dir.join("fixture.sock")).unwrap();
         assert!(matches!(

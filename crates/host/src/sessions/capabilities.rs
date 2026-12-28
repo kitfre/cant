@@ -51,7 +51,7 @@ impl Capability for SessionsStart {
                     |_| {
                         CapabilityError::invalid_args(
                             "sessions/start",
-                            "guest must be 'janet' or 'psychoscript'",
+                            "guest must be 'janet', 'psychoscript', or 'monty'",
                         )
                     },
                 )?,
@@ -574,7 +574,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "handle": { "type": "string", "description": "Optional peer handle." },
                     "systemPrompt": { "type": "string", "description": "Optional persona or task instructions prepended to the session." },
                     "role": { "type": "string", "description": "Optional role ('peer' or 'steward')." },
-                    "guest": { "type": "string", "enum": ["janet", "psychoscript"], "description": "Optional explicit REPL guest backend override ('janet' or 'psychoscript')." }
+                    "guest": { "type": "string", "enum": ["janet", "psychoscript", "monty"], "description": "Optional explicit REPL guest backend override ('janet', 'psychoscript', or 'monty')." }
                 }
             }),
             result_schema: session_summary_schema(),

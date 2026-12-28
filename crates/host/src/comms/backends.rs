@@ -12,6 +12,7 @@ pub(super) enum Routes {
     Primary,
     Mixed {
         default: Backend,
+        available: Vec<Backend>,
         revision: Uuid,
     },
 }
@@ -113,7 +114,12 @@ impl CommsInner {
     }
 
     fn settings(&self, channel_id: Option<&str>) -> Result<BackendSettings, String> {
-        let Routes::Mixed { default, revision } = self.repl_routes else {
+        let Routes::Mixed {
+            default,
+            ref available,
+            revision,
+        } = self.repl_routes
+        else {
             return Err("Backend settings require a mixed host.".into());
         };
         let mut revision = revision.to_string();
@@ -130,7 +136,7 @@ impl CommsInner {
         Ok(BackendSettings {
             channel_id: channel_id.map(str::to_owned),
             revision,
-            available: vec![Backend::Janet, Backend::PsychoScript],
+            available: available.clone(),
             default,
             channel_override,
             route,
@@ -150,10 +156,20 @@ impl CommsHub {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn enable_mixed_backends(&self, policy: BackendPolicy) {
+        self.enable_mixed_backends_with(policy, vec![Backend::Janet, Backend::PsychoScript]);
+    }
+
+    pub(crate) fn enable_mixed_backends_with(
+        &self,
+        policy: BackendPolicy,
+        available: Vec<Backend>,
+    ) {
         let mut inner = self.inner.lock().unwrap();
         let routes = Routes::Mixed {
             default: policy.default,
+            available,
             revision: Uuid::new_v4(),
         };
         for ch in inner.channels.values_mut() {
@@ -206,12 +222,19 @@ impl CommsHub {
             .ok_or("Backend settings require a store.")?;
         match change {
             BackendChange::Default { guest } => {
+                if !current.available.contains(&guest) {
+                    return Err(format!(
+                        "Backend '{}' is not available on this host.",
+                        guest.as_str()
+                    ));
+                }
                 if guest == current.default {
                     return Ok(current);
                 }
                 store.set_backend(None, change)?;
                 inner.repl_routes = Routes::Mixed {
                     default: guest,
+                    available: current.available.clone(),
                     revision: Uuid::new_v4(),
                 };
                 for ch in inner.channels.values_mut().filter(|ch| ch.is_open_room()) {
@@ -223,6 +246,14 @@ impl CommsHub {
                 }
             }
             BackendChange::Channel { guest } => {
+                if let Some(g) = guest {
+                    if !current.available.contains(&g) {
+                        return Err(format!(
+                            "Backend '{}' is not available on this host.",
+                            g.as_str()
+                        ));
+                    }
+                }
                 let id = channel_id.ok_or("A channel override requires an exact room ID.")?;
                 if guest == current.channel_override {
                     return Ok(current);

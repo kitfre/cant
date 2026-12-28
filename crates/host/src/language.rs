@@ -252,6 +252,13 @@ impl Language {
                  If `cant-repl` is enabled, follow only its PsychoScript guide. Never bypass a disabled, conflicting or unavailable skill."
             );
         }
+        if syntax == PromptSyntax::Monty {
+            return format!(
+                "- Active REPL: Monty (Python). Use op=\"search\" and op=\"describe\" for enabled calls.\n\
+                 - For scoped skills, use {list} and {read}. For explicitly enabled package skills, read the supplied SKILL.md and its references with `files.read(\"<absolute-path>\")[\"text\"]`. \
+                 If `cant-repl` is enabled, follow only its Monty guide. Never bypass a disabled, conflicting or unavailable skill."
+            );
+        }
         format!(
             "- Active REPL: Janet. Inspect enabled calls with `(doc skills/read)` or `(doc \"skills/\")`.\n\
              - For scoped skills, use {list} and {read}. \

@@ -16,13 +16,30 @@ use tokio::{sync::Mutex, time::timeout};
 
 pub(crate) struct Registry {
     language: Language,
+    // Secondary guests on a mixed host (e.g. PsychoScript, or Monty on a Janet
+    // primary) use a fixed empty prelude set independent of primary preludes.
+    secondary: Vec<&'static str>,
     // None is latched for the lifetime of the registry, not a valid empty set.
     active: Option<RwLock<Vec<MountedPrelude>>>,
     writer: Mutex<()>,
 }
 
 impl Registry {
+    #[cfg(test)]
     pub(super) fn new(store: Option<&StateStore>, language: Language) -> Self {
+        Self::with_secondary(store, language, &[])
+    }
+
+    pub(super) fn with_secondary(
+        store: Option<&StateStore>,
+        language: Language,
+        additional_guests: &[Language],
+    ) -> Self {
+        let secondary: Vec<&'static str> = additional_guests
+            .iter()
+            .filter(|g| g.id != language.id)
+            .map(|g| g.id)
+            .collect();
         let active = if let Some(names) = language.mounts() {
             let rows = store.map_or_else(|| Ok(Vec::new()), |s| s.load_preludes(language.id));
             // A durable checkpoint may depend on any row, including a private helper.
@@ -46,6 +63,7 @@ impl Registry {
         };
         Self {
             language,
+            secondary,
             active: active.map(RwLock::new),
             writer: Mutex::default(),
         }
@@ -74,10 +92,11 @@ impl Registry {
         Ok(self.active()?.read().unwrap().clone())
     }
 
-    // PsychoScript workspaces have a fixed empty set, independent of the primary
-    // registry's contents or availability, including during admission rechecks.
+    // Isolated or mixed-host secondary workspaces have a fixed empty set,
+    // independent of the primary registry's contents or availability, including
+    // during admission rechecks.
     pub(crate) fn snapshot_for(&self, language: Language) -> Result<Vec<MountedPrelude>, String> {
-        if language.mounts().is_none() {
+        if language.mounts().is_none() || self.secondary.contains(&language.id) {
             return Ok(Vec::new());
         }
         if language.id != self.language.id {
@@ -87,7 +106,7 @@ impl Registry {
     }
 
     pub(crate) fn matches_for(&self, language: Language, rows: &[MountedPrelude]) -> bool {
-        if language.mounts().is_none() {
+        if language.mounts().is_none() || self.secondary.contains(&language.id) {
             rows.is_empty()
         } else {
             language.id == self.language.id && self.matches(rows)

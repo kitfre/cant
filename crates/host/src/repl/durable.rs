@@ -557,7 +557,7 @@ impl ReplManager {
     #[doc(hidden)]
     pub fn with_durable_checkpoints(mut self) -> Result<Self, String> {
         self.validate_durable_guest(self.language())?;
-        if let Some(guest) = &self.additional_guest {
+        for guest in &self.additional_guests {
             self.validate_durable_guest(guest.as_ref())?;
         }
         self.store.enable_checkpoints().map_err(|e| e.to_string())?;
@@ -565,8 +565,20 @@ impl ReplManager {
             if !self.store.is_persistent() {
                 return Err("Mixed guests require a persistent checkpoint store".into());
             }
+            let mut available = Vec::new();
+            for provider in std::iter::once(&self.language).chain(self.additional_guests.iter()) {
+                let backend = match provider.identity().guest() {
+                    Some(GuestId::Janet) => cant_protocol::daemon::Backend::Janet,
+                    Some(GuestId::PsychoScript) => cant_protocol::daemon::Backend::PsychoScript,
+                    Some(GuestId::Monty) => cant_protocol::daemon::Backend::Monty,
+                    None => continue,
+                };
+                if !available.contains(&backend) {
+                    available.push(backend);
+                }
+            }
             self.comms
-                .enable_mixed_backends(self.store.backend_policy()?);
+                .enable_mixed_backends_with(self.store.backend_policy()?, available);
         }
         if self.language.identity().integration().managed == Managed::Primary {
             self.comms.enable_repl_routes();

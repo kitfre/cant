@@ -18,7 +18,8 @@
       "description": "Backends selectable on an opt-in mixed host, not daemon primary languages.",
       "enum": [
         "janet",
-        "psychoscript"
+        "psychoscript",
+        "monty"
       ],
       "type": "string"
     },

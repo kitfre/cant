@@ -221,20 +221,40 @@ impl RunnerExecutor {
                 console: vec![],
             })?;
         // Drain stderr asynchronously so the child never blocks on stderr pipe buffer.
+        // In strict (durable) mode, never expose stderr to guests, but forward a bounded
+        // raw-byte snippet to daemon stderr (journalctl) so startup/contract failures are visible.
         if let Some(mut stderr) = process.child.stderr.take() {
             tokio::spawn(async move {
-                if strict {
+                use tokio::io::AsyncReadExt;
+                const STRICT_LOG_CAP: usize = 4096;
+                if !strict {
                     let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
                     return;
                 }
-                let mut reader = BufReader::new(stderr);
-                let mut buf = String::new();
-                while let Ok(n) = reader.read_line(&mut buf).await {
-                    if n == 0 {
-                        break;
+                let mut collected = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stderr.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let rem = STRICT_LOG_CAP.saturating_sub(collected.len());
+                            if rem > 0 {
+                                collected.extend_from_slice(&chunk[..n.min(rem)]);
+                            }
+                            if collected.len() >= STRICT_LOG_CAP {
+                                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                                break;
+                            }
+                        }
                     }
-                    if buf.len() > 64 * 1024 {
-                        break;
+                }
+                if !collected.is_empty() {
+                    let text = String::from_utf8_lossy(&collected);
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            eprintln!("[cantd] runner stderr: {trimmed}");
+                        }
                     }
                 }
             });

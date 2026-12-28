@@ -83,7 +83,7 @@ impl CodexAppProcess {
         env.apply_to(&mut cmd);
         let managed_cant =
             if env.launch.is_some() && env.repl_guest == crate::config::GuestId::PsychoScript {
-                env.apply_js_mcp(&mut cmd, cwd);
+                env.apply_managed_mcp(&mut cmd, cwd);
                 Some(managed::configure(&mut cmd)?)
             } else {
                 None

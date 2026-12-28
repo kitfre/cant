@@ -488,9 +488,12 @@ fn build_manager(
                 manager
             }
         }
-        Prepared::Mixed { janet, js } => ReplManager::with_mixed_guests(
-            janet,
-            js,
+        Prepared::Mixed {
+            primary,
+            additional,
+        } => ReplManager::with_mixed_guests_list(
+            primary,
+            additional,
             catalog,
             adapters,
             jobs,
@@ -661,12 +664,22 @@ async fn run(cli: Cli) -> Result<(), String> {
                 || std::env::var_os("CANT_REPL_GUEST").is_some();
             let target = match (configured, driver.as_deref(), session) {
                 (GuestId::Janet, Some(driver @ ("agy" | "codex")), None) if js_bridge => {
-                    if language.is_some_and(|id| id != GuestId::PsychoScript) {
-                        return Err("Managed MCP language differs from PsychoScript".into());
+                    let target = McpTarget::managed_guest(driver, &socket)?;
+                    if language.is_some_and(|id| Some(id) != target.managed_guest_id()) {
+                        return Err("Managed MCP language differs from launch guest".into());
                     }
-                    McpTarget::managed_psychoscript(driver, &socket)?
+                    target
                 }
-                _ if js_bridge => return Err("Invalid managed PsychoScript MCP target".into()),
+                (GuestId::Monty, Some("agy"), None) if js_bridge => {
+                    let target = McpTarget::managed_guest("agy", &socket)?;
+                    if target.managed_guest_id() != Some(GuestId::Monty)
+                        || language.is_some_and(|id| id != GuestId::Monty)
+                    {
+                        return Err("Invalid managed MCP target".into());
+                    }
+                    target
+                }
+                _ if js_bridge => return Err("Invalid managed MCP target".into()),
                 (guest @ (GuestId::Janet | GuestId::Monty), Some("agy"), None) if use_agy => {
                     if guest == GuestId::Janet {
                         cfg.require_full_config(GuestId::Janet)?;

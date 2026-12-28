@@ -113,9 +113,16 @@ impl Client {
 
     pub(super) fn managed(target: managed::Target) -> Self {
         Self {
-            guest: GuestId::PsychoScript,
+            guest: target.guest,
             binding: Binding::Managed(target),
             discovery: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn managed_guest_id(&self) -> Option<GuestId> {
+        match &self.binding {
+            Binding::Managed(target) => Some(target.guest),
+            _ => None,
         }
     }
 
@@ -159,7 +166,7 @@ impl Client {
     ) -> Result<(), String> {
         match &self.binding {
             Binding::Agy(target) => target.check_aux(stream, self.guest, guest).await,
-            Binding::Managed(target) if guest == GuestId::Janet => {
+            Binding::Managed(target) if guest == GuestId::Janet || guest == target.guest => {
                 // As for REPL, verify mixed support before sending any launch ID.
                 self.tool_info(stream, disabled).await?;
                 match exchange(stream, &target.check()).await? {
@@ -178,11 +185,18 @@ impl Client {
     ) -> Result<(UnixStream, Value), String> {
         tokio::time::timeout(DISCOVERY_TIMEOUT, async {
             let mut stream = connect(socket).await?;
-            let primary = match self.binding {
-                Binding::Managed(_) => GuestId::Janet,
-                _ => self.guest,
-            };
-            check_guest(&mut stream, primary).await?;
+            match &self.binding {
+                Binding::Managed(target) => {
+                    let observed = pong_guest(exchange(&mut stream, &DaemonRequest::Ping).await?)?;
+                    if observed != GuestId::Janet && observed != target.guest {
+                        let name = target.guest.name();
+                        return Err(format!(
+                            "{name} managed MCP requires a Janet mixed or {name} daemon."
+                        ));
+                    }
+                }
+                _ => check_guest(&mut stream, self.guest).await?,
+            }
             let entry = self.tool_info(&mut stream, disabled).await?;
             Ok((stream, entry))
         })

@@ -123,12 +123,26 @@ def validate_candidate(cand_dir: Path, bin_dir: Path, manifest_path: Path | None
         )
         require(expected == cand_hashes, "candidate binary digests do not match manifest")
 
-    # Smoke-check candidate host binary in a clean environment before touching bin_dir.
+    # Smoke-check candidate host + sibling Janet runner in an isolated temp dir
+    # before touching bin_dir so any host/runner contract skew fails staging.
     with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": tmp,
+            "TMPDIR": tmp,
+            "LC_ALL": "C",
+            "XDG_CONFIG_HOME": str(tmp_path / "config"),
+            "XDG_DATA_HOME": str(tmp_path / "data"),
+            "XDG_STATE_HOME": str(tmp_path / "state"),
+            "XDG_RUNTIME_DIR": str(tmp_path / "run"),
+        }
+        for sub in ("config", "data", "state", "run"):
+            (tmp_path / sub).mkdir(mode=0o700, parents=True, exist_ok=True)
         res = subprocess.run(
             [str(cand_dir / "cant"), "--version"],
             cwd=tmp,
-            env={"PATH": "/usr/bin:/bin", "HOME": tmp, "TMPDIR": tmp, "LC_ALL": "C"},
+            env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -136,6 +150,90 @@ def validate_candidate(cand_dir: Path, bin_dir: Path, manifest_path: Path | None
         )
         require(res.returncode == 0 and bool(res.stdout.strip()),
                 f"candidate smoke check failed ({res.returncode}): {res.stderr.strip()}")
+
+        sock = tmp_path / "run/smoke.sock"
+        daemon = subprocess.Popen(
+            [str(cand_dir / "cant"), "--socket", str(sock), "daemon"],
+            cwd=tmp,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 15.0
+            ready = False
+            while time.monotonic() < deadline:
+                if daemon.poll() is not None:
+                    break
+                ping = subprocess.run(
+                    [str(cand_dir / "cant"), "--socket", str(sock), "ping"],
+                    cwd=tmp,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if ping.returncode == 0:
+                    ready = True
+                    break
+                time.sleep(0.05)
+            if not ready:
+                daemon.terminate()
+                _, derr = daemon.communicate(timeout=5)
+                raise ValueError(f"candidate daemon failed smoke startup: {derr.strip()}")
+
+            ev = subprocess.run(
+                [
+                    str(cand_dir / "cant"),
+                    "--socket",
+                    str(sock),
+                    "repl",
+                    "--session",
+                    "smoke",
+                    "--cwd",
+                    tmp,
+                    "(+ 1 1)",
+                ],
+                cwd=tmp,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            combined = f"{ev.stdout}\n{ev.stderr}"
+            require(
+                ev.returncode == 0
+                and "2" in ev.stdout
+                and "lost" not in combined.lower()
+                and "unavailable" not in combined.lower(),
+                f"candidate Janet smoke eval failed ({ev.returncode}): {combined.strip()}",
+            )
+        finally:
+            try:
+                subprocess.run(
+                    [str(cand_dir / "cant"), "--socket", str(sock), "shutdown"],
+                    cwd=tmp,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if daemon.poll() is None:
+                daemon.terminate()
+                try:
+                    daemon.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    daemon.wait(timeout=5)
+            if daemon.stderr is not None:
+                daemon.stderr.close()
     return cand_hashes
 
 

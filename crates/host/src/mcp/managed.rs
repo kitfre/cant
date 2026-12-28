@@ -7,6 +7,7 @@ use std::ffi::OsString;
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Target {
     pub driver: &'static str,
+    pub guest: GuestId,
     socket: OsString,
     session_id: String,
     cwd: String,
@@ -23,7 +24,7 @@ impl Target {
         socket: &Path,
         get: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self, String> {
-        const INVALID: &str = "Invalid managed PsychoScript MCP launch.";
+        const INVALID: &str = "Invalid managed MCP launch.";
         let driver = match driver {
             "agy" => "agy",
             "codex" => "codex",
@@ -34,8 +35,12 @@ impl Target {
         let cwd = required("CANT_MCP_CWD")?;
         let launch = required("CANT_REPL_LAUNCH")?;
         let uuid = uuid::Uuid::parse_str(&launch).map_err(|_| INVALID)?;
-        if required("CANT_REPL_GUEST")? != GuestId::PsychoScript.as_str()
-            || required("CANT_WORKER")? != "1"
+        let guest = match required("CANT_REPL_GUEST")?.as_str() {
+            "psychoscript" => GuestId::PsychoScript,
+            "monty" if driver == "agy" => GuestId::Monty,
+            _ => return Err(INVALID.into()),
+        };
+        if required("CANT_WORKER")? != "1"
             || !socket.is_absolute()
             || get("CANT_SOCKET").as_deref() != Some(socket.as_os_str())
             || [
@@ -62,6 +67,7 @@ impl Target {
         }
         Ok(Self {
             driver,
+            guest,
             socket: socket.as_os_str().to_owned(),
             session_id,
             cwd,
@@ -84,7 +90,7 @@ impl Target {
         }
         let fields = args.as_object_mut()?;
         for (name, expected) in [
-            ("language", GuestId::PsychoScript.as_str()),
+            ("language", self.guest.as_str()),
             ("sessionId", self.session_id.as_str()),
             ("cwd", self.cwd.as_str()),
         ] {
@@ -215,6 +221,21 @@ mod tests {
                 "{key}"
             );
         }
+        // Monty managed MCP is accepted for agy and rejected for codex.
+        let monty_env = |k: &str| {
+            if k == "CANT_REPL_GUEST" {
+                Some(OsString::from("monty"))
+            } else {
+                launch(k)
+            }
+        };
+        let monty = Target::select("agy", socket, monty_env).unwrap();
+        assert_eq!(monty.guest, GuestId::Monty);
+        assert!(Target::select("codex", socket, monty_env).is_err());
+        let mut monty_args = json!({"sessionId":"sess_demo", "cwd":"/workspace/demo", "language":"monty", "op":"history"});
+        assert!(monty.scope(&mut monty_args).is_some());
+        let mut wrong_lang = json!({"sessionId":"sess_demo", "cwd":"/workspace/demo", "language":"psychoscript", "op":"history"});
+        assert!(monty.scope(&mut wrong_lang).is_none());
     }
 
     #[test]

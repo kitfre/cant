@@ -60,7 +60,7 @@ async fn native_bounce_refreshes_the_next_real_turn_once_without_repinning() {
         None,
         Arc::new(JobManager::new(Default::default())),
         TEST_MONTY,
-        Some(TEST_JANET),
+        vec![TEST_JANET],
     ));
     let mut events = mgr.subscribe_events();
     let started = mgr

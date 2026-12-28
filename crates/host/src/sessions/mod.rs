@@ -931,7 +931,7 @@ pub struct SessionManager {
     pub(crate) daemon_socket: OnceLock<PathBuf>,
     janet_launches: OnceLock<crate::repl::ManagedWorkspaces>,
     pub(crate) language: Language,
-    additional_guest: Option<Language>,
+    additional_guests: Vec<Language>,
     pub(crate) preludes: preludes::Registry,
     pool: Arc<PoolRuntime>,
     pub(crate) reply_routes: reply_routes::Routes,
@@ -1093,7 +1093,7 @@ impl SessionManager {
         jobs: Arc<JobManager>,
         language: Language,
     ) -> Self {
-        Self::build_with_languages(comms, launch, store, jobs, language, None)
+        Self::build_with_languages(comms, launch, store, jobs, language, Vec::new())
     }
 
     // Resolve availability before hydration: boot recovery must neither lose
@@ -1104,7 +1104,7 @@ impl SessionManager {
         store: Option<Arc<StateStore>>,
         jobs: Arc<JobManager>,
         language: Language,
-        additional_guest: Option<Language>,
+        additional_guests: Vec<Language>,
     ) -> Self {
         jobs.bind_inbox(&comms);
         let mut sessions_inner = SessionsInner::default();
@@ -1157,7 +1157,7 @@ impl SessionManager {
                             strict_imports.insert(sid.clone());
                         }
                         let auto_paused =
-                            durable::resolve_guest(language, additional_guest, ps.row.repl_guest)
+                            durable::resolve_guest(language, &additional_guests, ps.row.repl_guest)
                                 .is_err()
                                 || hydrated_summary.last_error.as_deref().is_some_and(|error| {
                                     error.starts_with(coordination::QUOTA_PAUSE)
@@ -1233,12 +1233,14 @@ impl SessionManager {
             }
         }
         let (event_tx, _) = broadcast::channel(512);
+        let preludes =
+            preludes::Registry::with_secondary(store.as_deref(), language, &additional_guests);
         Self {
             language,
-            additional_guest,
+            additional_guests,
             daemon_socket: OnceLock::new(),
             janet_launches: OnceLock::new(),
-            preludes: preludes::Registry::new(store.as_deref(), language),
+            preludes,
             pool: Default::default(),
             reply_routes: Default::default(),
             adapters: Arc::default(),
@@ -1905,21 +1907,20 @@ impl SessionManager {
         match backend {
             Backend::Janet => GuestId::Janet,
             Backend::PsychoScript => GuestId::PsychoScript,
+            Backend::Monty => GuestId::Monty,
         }
     }
 
     fn available_backends_for_driver(&self, driver: InteractiveDriver) -> Vec<Backend> {
         let mut out = Vec::new();
-        for lang in [Some(self.language), self.additional_guest]
-            .into_iter()
-            .flatten()
-        {
+        for lang in std::iter::once(self.language).chain(self.additional_guests.iter().copied()) {
             if lang.check_managed_driver(driver.name()).is_err() {
                 continue;
             }
             let backend = match lang.id {
                 "janet" => Backend::Janet,
                 "psychoscript" => Backend::PsychoScript,
+                "monty" => Backend::Monty,
                 _ => continue,
             };
             if !out.contains(&backend) {
@@ -1996,6 +1997,7 @@ impl SessionManager {
             (Some(guest), _) => guest,
             (None, Some(Backend::Janet)) => GuestId::Janet,
             (None, Some(Backend::PsychoScript)) => GuestId::PsychoScript,
+            (None, Some(Backend::Monty)) => GuestId::Monty,
             (None, None) => self.language.id.parse().map_err(str::to_owned)?,
         };
         self.check_janet_start(opts, driver, guest)?;

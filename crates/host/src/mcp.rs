@@ -169,9 +169,16 @@ fn check_mcp_guest(guest: GuestId) -> Result<(), String> {
 }
 
 impl McpTarget {
-    pub fn managed_psychoscript(driver: &str, socket: &Path) -> Result<Self, String> {
+    pub fn managed_guest(driver: &str, socket: &Path) -> Result<Self, String> {
         let target = managed::Target::from_env(driver, socket)?;
         Ok(Self(Route::Janet(durable::Client::managed(target))))
+    }
+
+    pub fn managed_guest_id(&self) -> Option<GuestId> {
+        match &self.0 {
+            Route::Janet(client) => client.managed_guest_id(),
+            Route::Legacy { .. } => None,
+        }
     }
 
     pub fn agy() -> Result<Self, String> {
