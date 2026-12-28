@@ -137,8 +137,10 @@ def validate_candidate(cand_dir: Path, bin_dir: Path, manifest_path: Path | None
             "XDG_STATE_HOME": str(tmp_path / "state"),
             "XDG_RUNTIME_DIR": str(tmp_path / "run"),
         }
-        for sub in ("config", "data", "state", "run"):
-            (tmp_path / sub).mkdir(mode=0o700, parents=True, exist_ok=True)
+        for sub in ("config/cant", "data/cant", "state/cant", "run"):
+            d = tmp_path / sub
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(d, 0o700)
         res = subprocess.run(
             [str(cand_dir / "cant"), "--version"],
             cwd=tmp,
