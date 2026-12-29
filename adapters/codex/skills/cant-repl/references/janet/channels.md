@@ -28,9 +28,12 @@ automatic reply.
   [room bindings](room-env.md). Opening with `:message` sends immediately.
 - For public coordination, use `channels/send` with the room ID or `#name`.
   Use a direct thread for private messages. Normally join before posting, only
-  with permission. Live stewards can post without joining between active,
-  persistent ungrouped public rooms or from an active public hub to an active
-  public sibling. These posts show the source room, even for members.
+  with permission. Live stewards can post without joining between top-level
+  persistent public rooms (ungrouped or group hubs) or from an active public
+  hub to an active public sibling in its own group. These posts show the source
+  room, even for members. The first active room in a group is auto-elected its
+  hub, so update the parent room into the group first (`channels/update`,
+  verify `:hub true`) before opening nested subchannels.
 
 Read recent history sparingly. Even `:unread false` can advance your read
 cursor. Omit that option for unread messages only.

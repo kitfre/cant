@@ -123,7 +123,7 @@ pub(super) struct Add {
     #[arg(long)]
     base_ref: Option<String>,
     /// Relative ignored file or directory (repeatable; defaults to copy)
-    #[arg(long, value_name = "PATH[:copy|symlink]", value_parser = parse_overlay)]
+    #[arg(long, value_name = "PATH[:copy|symlink|seed]", value_parser = parse_overlay)]
     overlay: Vec<OverlayEntry>,
     /// Link an adjacent directory (repeatable; writes through)
     #[arg(long, value_name = "NAME=PATH")]
@@ -185,7 +185,8 @@ fn parse_overlay(arg: &str) -> Result<OverlayEntry, String> {
         None => (arg, OverlayMode::Copy),
         Some((path, "copy")) => (path, OverlayMode::Copy),
         Some((path, "symlink")) => (path, OverlayMode::Symlink),
-        Some(_) => return Err("Expected overlay mode copy or symlink.".into()),
+        Some((path, "seed")) => (path, OverlayMode::Seed),
+        Some(_) => return Err("Expected overlay mode copy, symlink, or seed.".into()),
     };
     Ok(OverlayEntry {
         path: path.into(),
@@ -665,5 +666,50 @@ mod tests {
             }
             _ => panic!("expected Land command"),
         }
+    }
+
+    #[test]
+    fn pool_add_parses_copy_symlink_and_seed_overlays() {
+        let parsed = CliHarness::try_parse_from([
+            "pool",
+            "add",
+            "/workspace/demo",
+            "--overlay",
+            ".env",
+            "--overlay",
+            "config.local:copy",
+            "--overlay",
+            "shared:symlink",
+            "--overlay",
+            "extensions/plugin.wasm:seed",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            PoolCommand::Add(add) => {
+                assert_eq!(
+                    add.overlay,
+                    vec![
+                        OverlayEntry {
+                            path: ".env".into(),
+                            mode: OverlayMode::Copy,
+                        },
+                        OverlayEntry {
+                            path: "config.local".into(),
+                            mode: OverlayMode::Copy,
+                        },
+                        OverlayEntry {
+                            path: "shared".into(),
+                            mode: OverlayMode::Symlink,
+                        },
+                        OverlayEntry {
+                            path: "extensions/plugin.wasm".into(),
+                            mode: OverlayMode::Seed,
+                        },
+                    ]
+                );
+            }
+            _ => panic!("expected Add command"),
+        }
+        assert!(parse_overlay("bad:unknown").is_err());
     }
 }

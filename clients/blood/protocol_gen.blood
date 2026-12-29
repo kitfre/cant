@@ -2382,6 +2382,7 @@ pub struct OverlayEntry {
 pub enum OverlayMode {
     @std.Json(rename: "copy") Copy,
     @std.Json(rename: "symlink") Symlink,
+    @std.Json(rename: "seed") Seed,
 }
 
 @derive(std.Json, Copy, Eq)

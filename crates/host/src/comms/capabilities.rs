@@ -686,7 +686,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_open".into(),
             api_path: vec!["channels".into(), "open".into()],
-            description: "Open a direct channel using `to` or named room using `name` with other local agents, optionally sending an initial message.".into(),
+            description: "Open a direct channel using `to` or named room using `name` with other local agents, optionally sending an initial message. Note: the first active room in a group is auto-elected its hub; to nest a subchannel under an existing room, update the parent room into the group via channels/update first and verify hub is true.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -720,7 +720,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_update".into(),
             api_path: vec!["channels".into(), "update".into()],
-            description: "Update one or more settings of an open room as its steward or a local operator. Set `group` to null or an empty string to clear it. Making a room public exposes its history and Room Env.".into(),
+            description: "Update one or more settings of an open room as its steward, its group's active hub steward (for public non-hub subchannels, excluding visibility/hub/group changes), or a local operator. Set `group` to null or an empty string to clear it. Making a room public exposes its history and Room Env.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -798,7 +798,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_send".into(),
             api_path: vec!["channels".into(), "send".into()],
-            description: "Send by channel ID or #room name. For public coordination, target the room; for private messages, use a direct thread. Live public-room stewards can post without joining between active, persistent ungrouped public rooms or from a public hub to active public siblings. These posts show the source room. Reports per-recipient transport (pushed, woken, queued) or managed turn status (persisted, deferred, notAddressed, failed).".into(),
+            description: "Send by channel ID or #room name. For public coordination, target the room; for private messages, use a direct thread. Live public-room stewards can post without joining between top-level persistent public rooms (ungrouped or group hubs) or from a public hub to active public siblings in its own group. These posts show the source room. Reports per-recipient transport (pushed, woken, queued) or managed turn status (persisted, deferred, notAddressed, failed).".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,

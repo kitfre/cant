@@ -5883,7 +5883,8 @@
     "OverlayMode": {
       "enum": [
         "copy",
-        "symlink"
+        "symlink",
+        "seed"
       ],
       "type": "string"
     },

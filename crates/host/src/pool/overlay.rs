@@ -450,11 +450,33 @@ const COPY_BUF_BYTES: usize = 64 << 10;
 // entries before creating any destination, without buffering file bytes in RAM.
 type CopyManifest = BTreeMap<PathBuf, bool>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeAccess {
+    /// Source repository tree: regular files/dirs (may carry normal umask permissions).
+    Source,
+    /// Immutable managed `Copy` overlay in a slot: owned by euid with exact 0700/0600 mode.
+    SlotStrict,
+    /// Mutable `Seed` overlay in a slot: owned by euid, regular files/dirs with nlink == 1,
+    /// allowing build scripts to overwrite with normal permissions (e.g. 0644/0755).
+    SlotSeed,
+}
+
+fn check_tree_access(m: &std::fs::Metadata, access: TreeAccess) -> Result<()> {
+    match access {
+        TreeAccess::Source => Ok(()),
+        TreeAccess::SlotStrict => ensure(
+            m.uid() == unsafe { libc::geteuid() }
+                && m.mode() & 0o7777 == if m.is_dir() { 0o700 } else { 0o600 },
+        ),
+        TreeAccess::SlotSeed => ensure(m.uid() == unsafe { libc::geteuid() }),
+    }
+}
+
 fn inspect_entry(
     dir: &File,
     name: &Path,
     path: &Path,
-    private: bool,
+    access: TreeAccess,
     entries: &mut CopyManifest,
     remaining: &mut Option<u64>,
 ) -> Result<()> {
@@ -462,15 +484,11 @@ fn inspect_entry(
     ensure(entries.len() < 16384 && path.components().count() < 128)?;
     let child = open(dir, name, OFlags::RDONLY)?;
     let m = safe(child.metadata())?;
-    ensure(
-        !private
-            || (m.uid() == unsafe { libc::geteuid() }
-                && m.mode() & 0o7777 == if m.is_dir() { 0o700 } else { 0o600 }),
-    )?;
+    check_tree_access(&m, access)?;
     if m.is_dir() {
         entries.insert(path.to_owned(), true);
         for n in names(&child)? {
-            inspect_entry(&child, &n, &path.join(&n), private, entries, remaining)?;
+            inspect_entry(&child, &n, &path.join(&n), access, entries, remaining)?;
         }
     } else {
         ensure(m.is_file() && m.nlink() == 1)?;
@@ -482,18 +500,12 @@ fn inspect_entry(
     Ok(())
 }
 
-fn inspect_copy_tree(root: &File, e: &OverlayEntry, private: bool) -> Result<CopyManifest> {
+fn inspect_copy_tree(root: &File, e: &OverlayEntry, access: TreeAccess) -> Result<CopyManifest> {
     let (parent, name) = parent(root, &e.path, false)?;
     let mut entries = BTreeMap::new();
-    let mut remaining = (e.mode == OverlayMode::Copy).then_some(COPY_MAX_BYTES);
-    inspect_entry(
-        &parent,
-        name,
-        &e.path,
-        private,
-        &mut entries,
-        &mut remaining,
-    )?;
+    let mut remaining =
+        matches!(e.mode, OverlayMode::Copy | OverlayMode::Seed).then_some(COPY_MAX_BYTES);
+    inspect_entry(&parent, name, &e.path, access, &mut entries, &mut remaining)?;
     Ok(entries)
 }
 
@@ -521,11 +533,15 @@ fn stream_hash_file(
     Ok(())
 }
 
-/// Stream-hash a validated `OverlayMode::Copy` tree in deterministic `PathBuf`
+/// Stream-hash a validated `Copy` or `Seed` tree in deterministic `PathBuf`
 /// order using a bounded 64 KiB buffer (byte-for-byte identical BLAKE3 manifest
 /// digest without buffering whole files in RAM).
-fn hash_copy_tree(root: &File, e: &OverlayEntry, private: bool) -> Result<(CopyManifest, String)> {
-    let entries = inspect_copy_tree(root, e, private)?;
+fn hash_copy_tree(
+    root: &File,
+    e: &OverlayEntry,
+    access: TreeAccess,
+) -> Result<(CopyManifest, String)> {
+    let entries = inspect_copy_tree(root, e, access)?;
     let mut remaining = COPY_MAX_BYTES;
     let mut h = blake3::Hasher::new();
     let mut buf = vec![0u8; COPY_BUF_BYTES];
@@ -537,13 +553,34 @@ fn hash_copy_tree(root: &File, e: &OverlayEntry, private: bool) -> Result<(CopyM
             let mut file = open(&parent_fd, name, OFlags::RDONLY)?;
             let m = safe(file.metadata())?;
             ensure(m.is_file() && m.nlink() == 1)?;
-            ensure(
-                !private || (m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o7777 == 0o600),
-            )?;
+            check_tree_access(&m, access)?;
             stream_hash_file(&mut file, m.len(), &mut remaining, &mut h, &mut buf)?;
         }
     }
     Ok((entries, h.finalize().to_hex().to_string()))
+}
+
+fn stat_entry_nofollow(root_fd: &File, rel: &Path) -> Result<Option<at::Stat>> {
+    let parent_rel = rel.parent().ok_or(PoolError::Unsafe)?;
+    let leaf = Path::new(rel.file_name().ok_or(PoolError::Unsafe)?);
+    let Some(parent_fd) = descend_if_exists(root_fd, parent_rel)? else {
+        return Ok(None);
+    };
+    match at::statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => Ok(Some(st)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(_) => Err(PoolError::Unsafe),
+    }
+}
+
+fn hash_seed_tree_if_present(
+    dest: &File,
+    e: &OverlayEntry,
+) -> Result<Option<(CopyManifest, String)>> {
+    match stat_entry_nofollow(dest, &e.path)? {
+        Some(_) => hash_copy_tree(dest, e, TreeAccess::SlotSeed).map(Some),
+        None => Ok(None),
+    }
 }
 
 fn copy_and_hash_file(
@@ -657,9 +694,11 @@ pub(super) async fn incoming_for(
     for e in entries {
         let r = repo.source.clone();
         let entry = e.clone();
-        let files = blocking(move || inspect_copy_tree(&root(&r)?, &entry, false)).await?;
+        let files =
+            blocking(move || inspect_copy_tree(&root(&r)?, &entry, TreeAccess::Source)).await?;
         for (path, is_dir) in files {
-            let directory = is_dir && (path != e.path || e.mode == OverlayMode::Copy);
+            let directory = is_dir
+                && (path != e.path || matches!(e.mode, OverlayMode::Copy | OverlayMode::Seed));
             ensure(ignored(&rules, &path, directory))?;
             paths.insert(path);
         }
@@ -823,6 +862,7 @@ pub(super) async fn check_rules_for(entries: &[OverlayEntry], p: &Path, slot: bo
     let entries = entries.to_vec();
     let p = p.to_owned();
     blocking(move || {
+        let base_fd = root(&p)?;
         for e in entries {
             let mut rules = Vec::new();
             for base in e
@@ -839,8 +879,14 @@ pub(super) async fn check_rules_for(entries: &[OverlayEntry], p: &Path, slot: bo
                 }
                 rules.push((base.to_owned(), matcher(&metadata_bytes(&ignore)?)?));
             }
-            let directory = (!slot || e.mode == OverlayMode::Copy)
-                && safe(p.join(&e.path).symlink_metadata())?.is_dir();
+            let st = match stat_entry_nofollow(&base_fd, &e.path)? {
+                Some(st) => st,
+                None if slot && e.mode == OverlayMode::Seed => continue,
+                None => return Err(PoolError::Unsafe),
+            };
+            let is_dir = at::FileType::from_raw_mode(st.st_mode) == at::FileType::Directory;
+            let directory =
+                (!slot || matches!(e.mode, OverlayMode::Copy | OverlayMode::Seed)) && is_dir;
             ensure(ignored(&rules, &e.path, directory))?;
         }
         Ok(())
@@ -850,6 +896,19 @@ pub(super) async fn check_rules_for(entries: &[OverlayEntry], p: &Path, slot: bo
 fn is_link_hash(hash: &str) -> bool {
     hash.starts_with("link:")
 }
+fn is_seed_hash(hash: &str) -> bool {
+    hash.starts_with("seed:")
+}
+fn seed_hash(content_hash: &str) -> String {
+    format!("seed:{content_hash}")
+}
+fn manifest_matches_mode(mode: OverlayMode, hash: &str) -> bool {
+    match mode {
+        OverlayMode::Symlink => is_link_hash(hash),
+        OverlayMode::Seed => is_seed_hash(hash),
+        OverlayMode::Copy => !is_link_hash(hash) && !is_seed_hash(hash),
+    }
+}
 fn link_hash(target: &Path) -> String {
     format!(
         "link:{}",
@@ -858,12 +917,13 @@ fn link_hash(target: &Path) -> String {
 }
 fn managed(src: &Path, dest: &File, e: &OverlayEntry) -> Result<String> {
     match e.mode {
-        OverlayMode::Copy => Ok(hash_copy_tree(dest, e, true)?.1),
+        OverlayMode::Copy => Ok(hash_copy_tree(dest, e, TreeAccess::SlotStrict)?.1),
+        OverlayMode::Seed => Err(PoolError::Unsafe),
         OverlayMode::Symlink => {
             let (d, n) = parent(dest, &e.path, false)?;
             let target = src.join(&e.path);
             link(&d, n, &target)?;
-            inspect_copy_tree(&root(src)?, e, false)?;
+            inspect_copy_tree(&root(src)?, e, TreeAccess::Source)?;
             Ok(link_hash(&target))
         }
     }
@@ -885,19 +945,43 @@ fn cleanup_staged(dir: &File, created: &[(PathBuf, bool)]) {
     }
 }
 
+enum ExistingCopy<'a> {
+    None,
+    StrictHash(&'a str),
+    MutableSeed,
+}
+
+struct StagedCleanup<'a> {
+    dir: &'a File,
+    created: Vec<(PathBuf, bool)>,
+    armed: bool,
+}
+
+impl Drop for StagedCleanup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            cleanup_staged(self.dir, &self.created);
+        }
+    }
+}
+
 fn install_copy_tree(
     src: &Path,
     dest: &File,
     e: &OverlayEntry,
-    old: Option<&String>,
+    existing_mode: ExistingCopy<'_>,
     expected_hash: &str,
 ) -> Result<String> {
     let src_root = root(src)?;
-    let entries = inspect_copy_tree(&src_root, e, false)?;
+    let entries = inspect_copy_tree(&src_root, e, TreeAccess::Source)?;
     let (dir, name) = parent(dest, &e.path, true)?;
     let temp = PathBuf::from(format!(".cant-{}", uuid::Uuid::new_v4()));
-    let mut created: Vec<(PathBuf, bool)> = Vec::new();
-    let staged = (|| -> Result<String> {
+    let mut staged_guard = StagedCleanup {
+        dir: &dir,
+        created: Vec::new(),
+        armed: true,
+    };
+    let staged_hash = {
         let mut remaining = COPY_MAX_BYTES;
         let mut h = blake3::Hasher::new();
         let mut buf = vec![0u8; COPY_BUF_BYTES];
@@ -913,14 +997,14 @@ fn install_copy_tree(
             let (d, n) = parent(&dir, &stage, false)?;
             if *is_dir {
                 safe(at::mkdirat(&d, n, Mode::RWXU))?;
-                created.push((stage, true));
+                staged_guard.created.push((stage, true));
             } else {
                 let (src_parent, src_name) = parent(&src_root, path, false)?;
                 let mut src_file = open(&src_parent, src_name, OFlags::RDONLY)?;
                 let src_m = safe(src_file.metadata())?;
                 ensure(src_m.is_file() && src_m.nlink() == 1)?;
                 let mut dst_file = open(&d, n, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL)?;
-                created.push((stage, false));
+                staged_guard.created.push((stage, false));
                 copy_and_hash_file(
                     &mut src_file,
                     &mut dst_file,
@@ -931,44 +1015,46 @@ fn install_copy_tree(
                 )?;
             }
         }
-        Ok(h.finalize().to_hex().to_string())
-    })();
-    let staged_hash = match staged {
-        Ok(hash) if hash == expected_hash => hash,
-        Ok(_) => {
-            cleanup_staged(&dir, &created);
-            return Err(PoolError::Unsafe);
-        }
-        Err(err) => {
-            cleanup_staged(&dir, &created);
-            return Err(err);
-        }
+        h.finalize().to_hex().to_string()
     };
-    if let Some(old) = old {
-        let (existing, existing_hash) = match hash_copy_tree(dest, e, true) {
-            Ok(res) if res.1 == *old => res,
-            Ok(_) => {
-                cleanup_staged(&dir, &created);
-                return Err(PoolError::Unsafe);
+    ensure(staged_hash == expected_hash)?;
+    match existing_mode {
+        ExistingCopy::None => {}
+        ExistingCopy::StrictHash(old) => {
+            let (existing, existing_hash) = hash_copy_tree(dest, e, TreeAccess::SlotStrict)?;
+            ensure(existing_hash == old)?;
+            // Only remove the names in the verified manifest, never recursive rm.
+            for (path, is_dir) in existing.iter().rev() {
+                let (d, n) = parent(dest, path, false)?;
+                safe(at::unlinkat(
+                    &d,
+                    n,
+                    if *is_dir {
+                        AtFlags::REMOVEDIR
+                    } else {
+                        AtFlags::empty()
+                    },
+                ))?;
             }
-            Err(err) => {
-                cleanup_staged(&dir, &created);
-                return Err(err);
+        }
+        ExistingCopy::MutableSeed => {
+            if let Some((existing, _)) = hash_seed_tree_if_present(dest, e)? {
+                let uid = unsafe { libc::geteuid() };
+                for (path, is_dir) in existing.iter().rev() {
+                    let (d, n) = parent(dest, path, false)?;
+                    if *is_dir {
+                        safe(at::unlinkat(&d, n, AtFlags::REMOVEDIR))?;
+                    } else {
+                        let st = safe(at::statat(&d, n, AtFlags::SYMLINK_NOFOLLOW))?;
+                        ensure(
+                            at::FileType::from_raw_mode(st.st_mode) == at::FileType::RegularFile
+                                && st.st_nlink == 1
+                                && st.st_uid == uid,
+                        )?;
+                        safe(at::unlinkat(&d, n, AtFlags::empty()))?;
+                    }
+                }
             }
-        };
-        ensure(existing_hash == *old)?;
-        // Only remove the names in the verified manifest, never recursive rm.
-        for (path, is_dir) in existing.iter().rev() {
-            let (d, n) = parent(dest, path, false)?;
-            safe(at::unlinkat(
-                &d,
-                n,
-                if *is_dir {
-                    AtFlags::REMOVEDIR
-                } else {
-                    AtFlags::empty()
-                },
-            ))?;
         }
     }
     safe(at::renameat_with(
@@ -978,7 +1064,8 @@ fn install_copy_tree(
         name,
         RenameFlags::NOREPLACE,
     ))?;
-    ensure(managed(src, dest, e)? == staged_hash)?;
+    staged_guard.armed = false;
+    ensure(hash_copy_tree(dest, e, TreeAccess::SlotStrict)?.1 == staged_hash)?;
     Ok(staged_hash)
 }
 fn install_entry(
@@ -987,6 +1074,26 @@ fn install_entry(
     e: &OverlayEntry,
     old: Option<&String>,
 ) -> Result<String> {
+    if e.mode == OverlayMode::Seed {
+        if let Some(old) = old {
+            ensure(is_seed_hash(old))?;
+        }
+        let (_, source_hash) = hash_copy_tree(&root(src)?, e, TreeAccess::Source)?;
+        if old.is_some() {
+            if let Some((_, disk_hash)) = hash_seed_tree_if_present(dest, e)? {
+                if disk_hash == source_hash {
+                    return Ok(seed_hash(&source_hash));
+                }
+            }
+        }
+        let existing_mode = if old.is_some() {
+            ExistingCopy::MutableSeed
+        } else {
+            ExistingCopy::None
+        };
+        let installed = install_copy_tree(src, dest, e, existing_mode, &source_hash)?;
+        return Ok(seed_hash(&installed));
+    }
     if let Some(old) = old {
         ensure(managed(src, dest, e)? == *old)?;
     }
@@ -997,11 +1104,15 @@ fn install_entry(
         }
         return managed(src, dest, e);
     }
-    let (_, hash) = hash_copy_tree(&root(src)?, e, false)?;
+    let (_, hash) = hash_copy_tree(&root(src)?, e, TreeAccess::Source)?;
     if old == Some(&hash) {
         return Ok(hash);
     }
-    install_copy_tree(src, dest, e, old, &hash)
+    let existing_mode = match old {
+        Some(old) => ExistingCopy::StrictHash(old.as_str()),
+        None => ExistingCopy::None,
+    };
+    install_copy_tree(src, dest, e, existing_mode, &hash)
 }
 pub(super) async fn install(
     repo: &Repository,
@@ -1052,6 +1163,50 @@ pub(super) async fn install_journaled(
                 .await?;
                 continue;
             }
+            if e.mode == OverlayMode::Seed {
+                ensure(is_seed_hash(&old_hash))?;
+                let dest = safe(reservation.dir.try_clone())?;
+                let src_read = src.clone();
+                let entry_read = entry.clone();
+                let (disk_hash, new_hash) = blocking(move || {
+                    let disk = hash_seed_tree_if_present(&dest, &entry_read)?.map(|(_, h)| h);
+                    let (_, source) =
+                        hash_copy_tree(&root(&src_read)?, &entry_read, TreeAccess::Source)?;
+                    Ok((disk, source))
+                })
+                .await?;
+                let new_manifest = seed_hash(&new_hash);
+                if disk_hash.as_deref() == Some(new_hash.as_str()) {
+                    if new_manifest != old_hash {
+                        j.begin_overlay_replacement(
+                            e.path.clone(),
+                            old_hash.clone(),
+                            new_manifest.clone(),
+                        )
+                        .await?;
+                        j.finish_overlay_replacement(e.path.clone(), new_manifest)
+                            .await?;
+                    }
+                    continue;
+                }
+                j.begin_overlay_replacement(e.path.clone(), old_hash.clone(), new_manifest.clone())
+                    .await?;
+                let dest = safe(reservation.dir.try_clone())?;
+                let new_for_replace = new_hash.clone();
+                blocking(move || {
+                    install_copy_tree(
+                        &src,
+                        &dest,
+                        &entry,
+                        ExistingCopy::MutableSeed,
+                        &new_for_replace,
+                    )
+                })
+                .await?;
+                j.finish_overlay_replacement(e.path.clone(), new_manifest)
+                    .await?;
+                continue;
+            }
             // Retained Copy overlay: verify old bytes and stream-hash source first.
             // If source changed, journal old + intended new digests before
             // replacing so crashes on either side of rename recover cleanly.
@@ -1061,7 +1216,7 @@ pub(super) async fn install_journaled(
             let old_check = old_hash.clone();
             let new_hash = blocking(move || {
                 ensure(managed(&src_read, &dest, &entry_read)? == old_check)?;
-                let (_, hash) = hash_copy_tree(&root(&src_read)?, &entry_read, false)?;
+                let (_, hash) = hash_copy_tree(&root(&src_read)?, &entry_read, TreeAccess::Source)?;
                 Ok(hash)
             })
             .await?;
@@ -1078,7 +1233,7 @@ pub(super) async fn install_journaled(
                     &src,
                     &dest,
                     &entry,
-                    Some(&old_for_replace),
+                    ExistingCopy::StrictHash(old_for_replace.as_str()),
                     &new_for_replace,
                 )
             })
@@ -1097,7 +1252,7 @@ pub(super) async fn install_journaled(
                 let src_check = src.clone();
                 let entry_check = entry.clone();
                 blocking(move || {
-                    inspect_copy_tree(&root(&src_check)?, &entry_check, false)?;
+                    inspect_copy_tree(&root(&src_check)?, &entry_check, TreeAccess::Source)?;
                     Ok(())
                 })
                 .await?;
@@ -1111,14 +1266,35 @@ pub(super) async fn install_journaled(
                 let src_read = src.clone();
                 let entry_read = entry.clone();
                 let expected = blocking(move || {
-                    let (_, hash) = hash_copy_tree(&root(&src_read)?, &entry_read, false)?;
+                    let (_, hash) =
+                        hash_copy_tree(&root(&src_read)?, &entry_read, TreeAccess::Source)?;
                     Ok(hash)
                 })
                 .await?;
                 j.checkpoint_overlay_entry(e.path.clone(), expected.clone())
                     .await?;
                 let dest = safe(reservation.dir.try_clone())?;
-                blocking(move || install_copy_tree(&src, &dest, &entry, None, &expected)).await?;
+                blocking(move || {
+                    install_copy_tree(&src, &dest, &entry, ExistingCopy::None, &expected)
+                })
+                .await?;
+            }
+            OverlayMode::Seed => {
+                let src_read = src.clone();
+                let entry_read = entry.clone();
+                let expected = blocking(move || {
+                    let (_, hash) =
+                        hash_copy_tree(&root(&src_read)?, &entry_read, TreeAccess::Source)?;
+                    Ok(hash)
+                })
+                .await?;
+                j.checkpoint_overlay_entry(e.path.clone(), seed_hash(&expected))
+                    .await?;
+                let dest = safe(reservation.dir.try_clone())?;
+                blocking(move || {
+                    install_copy_tree(&src, &dest, &entry, ExistingCopy::None, &expected)
+                })
+                .await?;
             }
         }
     }
@@ -1487,21 +1663,28 @@ pub(super) async fn plan_reset(
     let plan = blocking(move || {
         let resolved_pending = if let Some(p) = &pending {
             valid(&p.path)?;
-            ensure(
-                !is_link_hash(&p.old_hash)
-                    && !is_link_hash(&p.new_hash)
-                    && old_manifest.get(&p.path) == Some(&p.old_hash),
-            )?;
+            let is_seed = is_seed_hash(&p.old_hash) && is_seed_hash(&p.new_hash);
+            let is_copy = manifest_matches_mode(OverlayMode::Copy, &p.old_hash)
+                && manifest_matches_mode(OverlayMode::Copy, &p.new_hash);
+            ensure((is_copy || is_seed) && old_manifest.get(&p.path) == Some(&p.old_hash))?;
             let parent_rel = p.path.parent().ok_or(PoolError::Unsafe)?;
             let leaf = Path::new(p.path.file_name().ok_or(PoolError::Unsafe)?);
             if let Some(parent_fd) = descend_if_exists(&dest, parent_rel)? {
                 match at::statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(_) if is_seed => {
+                        let seed = OverlayEntry {
+                            path: p.path.clone(),
+                            mode: OverlayMode::Seed,
+                        };
+                        let (_, disk_hash) = hash_copy_tree(&dest, &seed, TreeAccess::SlotSeed)?;
+                        Some((p.path.clone(), seed_hash(&disk_hash)))
+                    }
                     Ok(_) => {
                         let copy = OverlayEntry {
                             path: p.path.clone(),
                             mode: OverlayMode::Copy,
                         };
-                        let (_, disk_hash) = hash_copy_tree(&dest, &copy, true)?;
+                        let (_, disk_hash) = hash_copy_tree(&dest, &copy, TreeAccess::SlotStrict)?;
                         ensure(disk_hash == p.old_hash || disk_hash == p.new_hash)?;
                         Some((p.path.clone(), disk_hash))
                     }
@@ -1521,9 +1704,9 @@ pub(super) async fn plan_reset(
             valid(path)?;
             let parent_rel = path.parent().ok_or(PoolError::Unsafe)?;
             let leaf = Path::new(path.file_name().ok_or(PoolError::Unsafe)?);
-            let retained = configured.iter().find(|e| {
-                e.path == *path && (e.mode == OverlayMode::Symlink) == is_link_hash(old_hash)
-            });
+            let retained = configured
+                .iter()
+                .find(|e| e.path == *path && manifest_matches_mode(e.mode, old_hash));
             if let Some(entry) = retained {
                 let Some(parent_fd) = descend_if_exists(&dest, parent_rel)? else {
                     continue;
@@ -2073,11 +2256,22 @@ pub(super) async fn inventory_for_detailed(
     let clean = matches!(mode, Inventory::Clean);
     let expected = (repo.vcs == Vcs::Jj && clean).then_some(head.blobs);
     if repo.vcs == Vcs::Git {
-        let managed = active
-            .entries
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect();
+        let slot_for_ignore = slot_path.to_owned();
+        let entries_for_ignore = active.entries.clone();
+        let managed = blocking(move || {
+            let slot_root = root(&slot_for_ignore)?;
+            let mut paths = Paths::new();
+            for entry in &entries_for_ignore {
+                if entry.mode == OverlayMode::Seed
+                    && stat_entry_nofollow(&slot_root, &entry.path)?.is_none()
+                {
+                    continue;
+                }
+                paths.insert(entry.path.clone());
+            }
+            Ok(paths)
+        })
+        .await?;
         check_ignore(slot_path, &managed).await?;
         let others = git::git(
             slot_path,
@@ -2097,9 +2291,21 @@ pub(super) async fn inventory_for_detailed(
         let dest = root(&slot)?;
         ensure(entries.len() == manifest.len())?;
         for e in &entries {
-            let hash = managed(&src, &dest, e)?;
-            ensure(manifest.get(&e.path) == Some(&hash))?;
-            hash_field(&mut h, hash.as_bytes());
+            match e.mode {
+                OverlayMode::Seed => {
+                    ensure(manifest.get(&e.path).is_some_and(|h| is_seed_hash(h)))?;
+                    let state = match hash_seed_tree_if_present(&dest, e)? {
+                        Some((_, disk_hash)) => seed_hash(&disk_hash),
+                        None => "seed:absent".to_owned(),
+                    };
+                    hash_field(&mut h, state.as_bytes());
+                }
+                OverlayMode::Copy | OverlayMode::Symlink => {
+                    let hash = managed(&src, &dest, e)?;
+                    ensure(manifest.get(&e.path) == Some(&hash))?;
+                    hash_field(&mut h, hash.as_bytes());
+                }
+            }
         }
         if let Some(blobs) = &expected {
             ensure(known.iter().eq(blobs.keys()))?;

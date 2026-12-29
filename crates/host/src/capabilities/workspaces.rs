@@ -704,7 +704,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         (
             "upsertRepo",
             "upsert_repo",
-            "Enroll or update a repository's live workspace pool configuration without restarting Cant.",
+            "Enroll or update a repository's live workspace pool configuration without restarting Cant. Overlay entries accept mode `copy` (immutable), `seed` (rebuildable copy re-seeded on reset/recycle), or `symlink`.",
             "repo slots baseRef sccache overlay runCmd",
             "repo",
         ),

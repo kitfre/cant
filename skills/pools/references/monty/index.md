@@ -19,7 +19,7 @@ cant pool status --repo /workspace/demo --json
 ```
 
 - Keep `poolDir` private, persistent and outside the source, data and config directories. `CANT_POOL_DIR` overrides it. `pool.slots` defaults to 5 (1–64 per repo, 256 total). `pool.sccache` accepts `auto` or `off`.
-- Key `pool.repos` by canonical absolute source. Override `slots` and set `baseRef` to a local branch or bookmark (default search: `trunk`, `main`, `master`). `overlay` copies or symlinks ignored files; symlinks and adjacent `siblings` write through. Put `--run-cmd` last: remaining arguments form the repo’s `runCmd` array.
+- Key `pool.repos` by canonical absolute source. Override `slots` and set `baseRef` to a local branch or bookmark (default search: `trunk`, `main`, `master`). `overlay` copies (`copy`, immutable), seeds (`seed`, rebuildable copy re-seeded on reset/recycle), or symlinks (`symlink`) ignored files; symlinks and adjacent `siblings` write through. Put `--run-cmd` last: remaining arguments form the repo’s `runCmd` array.
 - `cant pool remove /workspace/demo` removes configuration only. Don't move an initialized root or remove a repo with recorded slots; this can block startup.
 
 ### External Git worktrees

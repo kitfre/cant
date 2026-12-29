@@ -5528,3 +5528,223 @@ async fn large_copy_overlay_streams_within_256mib_cap_stays_isolated_and_rejects
         pool.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn seed_overlay_supports_rebuild_delete_warm_skip_land_reset_and_safety_boundaries() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    for kind in ["git", "no-colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+        let (mut f, r) = init(kind);
+        put(&r, ".gitignore", "local/libdemo.a\nlocal/out/\n");
+        if kind == "git" {
+            cmd(&r, "git add .gitignore");
+            cmd(&r, "git commit -m ignore-local");
+        } else {
+            cmd(&r, "jj commit -m ignore-local");
+            cmd(&r, "jj bookmark move trunk --to @-");
+        }
+
+        fs::create_dir_all(r.join("local/out")).unwrap();
+        put(&r, "local/libdemo.a", "seed-v1");
+        put(&r, "local/out/plugin.wasm", "wasm-v1");
+        let repo_cfg = f.config.pool.repos.get_mut(&r).unwrap();
+        repo_cfg
+            .overlay
+            .push(entry("local/libdemo.a", OverlayMode::Seed));
+        repo_cfg.overlay.push(entry("local/out", OverlayMode::Seed));
+
+        let pool = start(&f).await;
+
+        // 1. Rebuild Seed overlays in-place with 0644 perms + commit work -> ReadyToLand -> Land -> next Acquire re-seeds.
+        let g = grant(&pool).await.unwrap();
+        let dst_lib = g.path.join("local/libdemo.a");
+        let dst_wasm = g.path.join("local/out/plugin.wasm");
+        assert_eq!(fs::read_to_string(&dst_lib).unwrap(), "seed-v1");
+        assert_eq!(fs::read_to_string(&dst_wasm).unwrap(), "wasm-v1");
+
+        put(&g.path, "feature.txt", "work-1");
+        if kind == "git" {
+            cmd(&g.path, "git add feature.txt");
+            cmd(&g.path, "git commit -m work-1");
+        } else {
+            cmd(&g.path, "jj commit -m work-1");
+        }
+        fs::write(&dst_lib, "rebuilt-in-slot").unwrap();
+        fs::set_permissions(&dst_lib, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&dst_wasm, "rebuilt-wasm").unwrap();
+        fs::set_permissions(&dst_wasm, fs::Permissions::from_mode(0o644)).unwrap();
+        // Source repo artifacts remain untouched.
+        assert_eq!(
+            fs::read_to_string(r.join("local/libdemo.a")).unwrap(),
+            "seed-v1"
+        );
+
+        let released = release(&pool, &g).await.unwrap();
+        let head = ready(&released);
+        let landed = pool.land(fence(&g, released.version), head).await.unwrap();
+        assert_eq!(landed.state, SlotState::Idle);
+
+        // Next acquire re-seeds fresh source bytes.
+        let g2 = grant(&pool).await.unwrap();
+        assert_eq!(fs::read_to_string(&dst_lib).unwrap(), "seed-v1");
+        assert_eq!(fs::read_to_string(&dst_wasm).unwrap(), "wasm-v1");
+        let warm_ino = fs::symlink_metadata(&dst_lib).unwrap().ino();
+
+        // 2. Untouched Seed overlay skips recopying across release + next Acquire (warm inode preserved).
+        assert_eq!(release(&pool, &g2).await.unwrap().state, SlotState::Idle);
+        let g3 = grant(&pool).await.unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&dst_lib).unwrap().ino(),
+            warm_ino,
+            "{kind}: unchanged Seed overlay should skip recopy"
+        );
+
+        // 3. Deleting Seed files & parent dir inside slot still allows ReadyToLand + Discard, and next Acquire re-seeds.
+        fs::remove_file(&dst_lib).unwrap();
+        fs::remove_dir_all(g3.path.join("local/out")).unwrap();
+        put(&g3.path, "discarded.txt", "tmp");
+        if kind == "git" {
+            cmd(&g3.path, "git add discarded.txt");
+            cmd(&g3.path, "git commit -m tmp");
+        } else {
+            cmd(&g3.path, "jj commit -m tmp");
+        }
+        let released3 = release(&pool, &g3).await.unwrap();
+        let _ = ready(&released3);
+        let discarded = pool
+            .discard(fence(&g3, released3.version), true)
+            .await
+            .unwrap();
+        assert_eq!(discarded.state, SlotState::Idle);
+
+        // Next acquire after Discard re-seeds deleted Seed files cleanly.
+        let g4 = grant(&pool).await.unwrap();
+        assert_eq!(fs::read_to_string(&dst_lib).unwrap(), "seed-v1");
+        assert_eq!(fs::read_to_string(&dst_wasm).unwrap(), "wasm-v1");
+
+        // 4. Overwritten Seed + uncommitted edits -> Dirty -> confirmed Reset re-seeds cleanly.
+        fs::write(&dst_lib, "rebuilt-dirty").unwrap();
+        fs::set_permissions(&dst_lib, fs::Permissions::from_mode(0o644)).unwrap();
+        put(&g4.path, "uncommitted.txt", "dirty");
+        let dirty4 = release(&pool, &g4).await.unwrap();
+        assert!(matches!(dirty4.state, SlotState::Dirty { .. }));
+        let reset4 = pool
+            .reset(g4.slot_id.clone(), dirty4.version, true)
+            .await
+            .unwrap();
+        assert_eq!(reset4.state, SlotState::Idle);
+        assert_eq!(fs::read_to_string(&dst_lib).unwrap(), "seed-v1");
+
+        // 5. Security boundaries: symlink or hardlink at a Seed path must fail closed (Unsafe).
+        let outside = f.dir.path().join(format!("outside-{kind}"));
+        fs::write(&outside, "secret").unwrap();
+
+        let g5 = grant(&pool).await.unwrap();
+        fs::remove_file(&dst_lib).unwrap();
+        std::os::unix::fs::symlink(&outside, &dst_lib).unwrap();
+        let _ = release(&pool, &g5).await;
+        let s5 = pool.snapshot().repos[0].slots[0].clone();
+        assert_eq!(dirty_reason(&s5.state), DirtyReason::Unsafe);
+        assert_eq!(
+            pool.reset(g5.slot_id.clone(), s5.version, true).await,
+            Err(PoolError::Unsafe)
+        );
+        assert!(fs::symlink_metadata(&dst_lib)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        fs::remove_file(&dst_lib).unwrap();
+        let s5_ver = pool.snapshot().repos[0].slots[0].version;
+        assert_eq!(
+            pool.reset(g5.slot_id.clone(), s5_ver, true)
+                .await
+                .unwrap()
+                .state,
+            SlotState::Idle
+        );
+
+        let g6 = grant(&pool).await.unwrap();
+        fs::remove_file(&dst_lib).unwrap();
+        fs::hard_link(&outside, &dst_lib).unwrap();
+        let _ = release(&pool, &g6).await;
+        let s6 = pool.snapshot().repos[0].slots[0].clone();
+        assert_eq!(dirty_reason(&s6.state), DirtyReason::Unsafe);
+        assert_eq!(
+            pool.reset(g6.slot_id.clone(), s6.version, true).await,
+            Err(PoolError::Unsafe)
+        );
+        assert_eq!(fs::symlink_metadata(&dst_lib).unwrap().nlink(), 2);
+        fs::remove_file(&dst_lib).unwrap();
+        let s6_ver = pool.snapshot().repos[0].slots[0].version;
+        assert_eq!(
+            pool.reset(g6.slot_id.clone(), s6_ver, true)
+                .await
+                .unwrap()
+                .state,
+            SlotState::Idle
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+
+        pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn copy_to_seed_config_upgrade_auto_heals_poisoned_slot_on_reset() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for kind in ["git", "no-colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+        let (mut f, r) = init(kind);
+        put(&r, ".gitignore", "local/\n");
+        if kind == "git" {
+            cmd(&r, "git add .gitignore");
+            cmd(&r, "git commit -m ignore-local");
+        } else {
+            cmd(&r, "jj commit -m ignore-local");
+            cmd(&r, "jj bookmark move trunk --to @-");
+        }
+        fs::create_dir_all(r.join("local")).unwrap();
+        put(&r, "local/libdemo.a", "v1");
+        f.config
+            .pool
+            .repos
+            .get_mut(&r)
+            .unwrap()
+            .overlay
+            .push(entry("local/libdemo.a", OverlayMode::Copy));
+
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let dst_lib = g.path.join("local/libdemo.a");
+        // Overwriting a strict Copy overlay poisons the slot as Dirty(Unsafe) and blocks reset.
+        fs::write(&dst_lib, "rebuilt-under-copy").unwrap();
+        fs::set_permissions(&dst_lib, fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = release(&pool, &g).await;
+        let poisoned = pool.snapshot().repos[0].slots[0].clone();
+        assert_eq!(dirty_reason(&poisoned.state), DirtyReason::Unsafe);
+        assert_eq!(
+            pool.reset(g.slot_id.clone(), poisoned.version, true).await,
+            Err(PoolError::Unsafe)
+        );
+        pool.shutdown().await.unwrap();
+
+        // Switching config from Copy -> Seed lets confirmed reset auto-heal with zero manual rm.
+        f.config.pool.repos.get_mut(&r).unwrap().overlay =
+            vec![entry("local/libdemo.a", OverlayMode::Seed)];
+        let pool2 = start(&f).await;
+        let slot = pool2.snapshot().repos[0].slots[0].clone();
+        let healed = pool2
+            .reset(slot.id.clone(), slot.version, true)
+            .await
+            .unwrap();
+        assert_eq!(healed.state, SlotState::Idle);
+        assert_eq!(fs::read_to_string(&dst_lib).unwrap(), "v1");
+        pool2.shutdown().await.unwrap();
+    }
+}

@@ -132,6 +132,7 @@ pub enum OverlayMode {
     #[default]
     Copy,
     Symlink,
+    Seed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
