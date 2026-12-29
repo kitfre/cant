@@ -855,6 +855,17 @@ fn pool_snapshot_schema() -> Value {
                         "baseRef": { "type": ["string", "null"] },
                         "sccache": { "type": ["string", "null"] },
                         "overlay": { "type": "array", "items": { "type": "string" } },
+                        "overlayEntries": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["path", "mode"],
+                                "properties": {
+                                    "path": { "type": "string" },
+                                    "mode": { "type": "string", "enum": ["copy", "symlink", "seed"] }
+                                }
+                            }
+                        },
                         "runCmd": { "type": ["array", "null"], "items": { "type": "string" } },
                         "slots": { "type": "array", "items": slot_summary_schema() }
                     }
@@ -986,7 +997,11 @@ fn slot_schemas_match_pool_replies() {
             limit: 4,
             base_ref: None,
             sccache: None,
-            overlay: vec![],
+            overlay: vec!["local/libdemo.a".into()],
+            overlay_entries: vec![crate::config::OverlayEntry {
+                path: "local/libdemo.a".into(),
+                mode: crate::config::OverlayMode::Seed,
+            }],
             run_cmd: None,
             slots: slots.into(),
         }],

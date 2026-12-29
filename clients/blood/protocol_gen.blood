@@ -2678,6 +2678,7 @@ pub struct RepoSummary {
     id: str,
     limit: u32,
     overlay: Vec<str>,
+    @std.Json(omit_empty, rename: "overlayEntries") overlay_entries: Vec<OverlayEntry> = [],
     repo: str,
     @std.Json(rename: "runCmd") run_cmd: Option<Vec<str>> = .None,
     sccache: Option<SccacheMode> = .None,

@@ -7103,6 +7103,12 @@
           },
           "type": "array"
         },
+        "overlayEntries": {
+          "items": {
+            "$ref": "#/$defs/OverlayEntry"
+          },
+          "type": "array"
+        },
         "repo": {
           "type": "string"
         },

@@ -5557,6 +5557,18 @@ async fn seed_overlay_supports_rebuild_delete_warm_skip_land_reset_and_safety_bo
         repo_cfg.overlay.push(entry("local/out", OverlayMode::Seed));
 
         let pool = start(&f).await;
+        let snap_repo = &pool.snapshot().repos[0];
+        assert_eq!(
+            snap_repo.overlay,
+            vec![PathBuf::from("local/libdemo.a"), PathBuf::from("local/out")]
+        );
+        assert_eq!(
+            snap_repo.overlay_entries,
+            vec![
+                entry("local/libdemo.a", OverlayMode::Seed),
+                entry("local/out", OverlayMode::Seed),
+            ]
+        );
 
         // 1. Rebuild Seed overlays in-place with 0644 perms + commit work -> ReadyToLand -> Land -> next Acquire re-seeds.
         let g = grant(&pool).await.unwrap();

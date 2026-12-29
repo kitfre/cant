@@ -177,6 +177,8 @@ pub struct RepoSummary {
     #[serde(default)]
     pub sccache: Option<SccacheMode>,
     pub overlay: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_entries: Vec<OverlayEntry>,
     pub run_cmd: Option<Vec<String>>,
     pub slots: Vec<SlotSummary>,
 }
