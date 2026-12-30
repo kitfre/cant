@@ -258,14 +258,19 @@ fn raw_tail_keeps_omission_nil_and_duplicates_distinct() {
     let one = || Json(json!(1));
     assert_eq!(wire(&read, &[path()]), json!({"path":"README.md"}));
     assert_eq!(
+        wire(&read, &[path(), kw("limit"), Nil]),
+        json!({"path":"README.md"})
+    );
+    assert_eq!(
         wire(&read, &[path(), kw("limit"), one()]),
         json!({"path":"README.md", "limit":1})
     );
     for args in [
         vec![],
         vec![path(), kw("limit")],
-        vec![path(), kw("limit"), Nil],
         vec![path(), kw("limit"), one(), kw("limit"), Nil],
+        vec![path(), kw("limit"), Nil, kw("limit"), one()],
+        vec![path(), kw("limit"), Nil, kw("limit"), Nil],
         vec![path(), kw("limit"), one(), kw("limit"), one()],
         vec![path(), Json(json!("limit")), one()],
         vec![path(), kw("path"), path()],
@@ -337,7 +342,12 @@ fn open_room_json_is_not_a_record_and_cas_is_never_defaulted() {
         wire(&put, &[name(), Json(Value::Null)]),
         json!({"name":"room/report", "value":null})
     );
-    for bad in [Nil, Json(Value::Null), Json(json!(-1))] {
+    assert_eq!(
+        wire(&put, &[name(), value(), kw("based-on"), Nil]),
+        json!({"name":"room/report", "value":data})
+    );
+    assert!(put.encode(&[name(), Nil]).is_err());
+    for bad in [Json(Value::Null), Json(json!(-1))] {
         assert!(put.encode(&[name(), value(), kw("based-on"), bad]).is_err());
     }
     let get = route("room/get");
@@ -363,7 +373,14 @@ fn room_get_preserves_explicit_fallback_and_open_metadata() {
     let get = route("room/get");
     let key = || Json(json!("room/report"));
     assert_eq!(wire(&get, &[key()]), json!({"key":"room/report"}));
-    assert!(get.encode(&[key(), kw("default"), Nil]).is_err());
+    assert_eq!(
+        wire(&get, &[key(), kw("default"), Nil]),
+        json!({"key":"room/report"})
+    );
+    assert_eq!(
+        wire(&get, &[key(), kw("channel"), Nil, kw("public-only"), Nil]),
+        json!({"key":"room/report"})
+    );
     for flag in [true, false] {
         assert_eq!(
             wire(
@@ -379,7 +396,7 @@ fn room_get_preserves_explicit_fallback_and_open_metadata() {
             json!({"key":"room/report","channel":"ch-demo","publicOnly":flag})
         );
     }
-    for bad in [Nil, Json(Value::Null), Json(json!("true")), Json(json!(1))] {
+    for bad in [Json(Value::Null), Json(json!("true")), Json(json!(1))] {
         assert!(get.encode(&[key(), kw("public-only"), bad]).is_err());
     }
     for default in [json!(false), Value::Null] {
@@ -600,4 +617,95 @@ fn files_edit_doc_explains_json_string_key_edit_shape() {
         doc.contains(r#"(files/edit "README.md" [{"oldText" "old" "newText" "new"}])"#),
         "missing files/edit example in doc: {doc}"
     );
+}
+
+#[test]
+fn optional_keyword_nil_is_omitted_while_required_nil_fails() {
+    let put = route("room/put");
+    assert_eq!(
+        wire(
+            &put,
+            &[
+                Json(json!("room/demo")),
+                Json(json!({"ok": true})),
+                kw("channel"),
+                Nil,
+                kw("based-on"),
+                Nil,
+            ]
+        ),
+        json!({"name": "room/demo", "value": {"ok": true}})
+    );
+    assert!(put.encode(&[Json(json!("room/demo")), Nil]).is_err());
+
+    let discard = route("workspaces/discard");
+    assert!(discard
+        .encode(&[
+            Json(json!("slot-1")),
+            kw("confirm"),
+            Nil,
+            kw("expected-version"),
+            Json(json!(1)),
+        ])
+        .is_err());
+}
+
+#[test]
+fn overview_includes_janet_gotchas_and_key_rules() {
+    let overview = language().project(vec![]).tool_description();
+    assert!(overview.contains("string or keyword keys"));
+    assert!(overview.contains("baseRef"));
+    assert!(overview.contains("cant/null"));
+    assert!(overview.contains("long-strings"));
+    assert!(overview.contains("(all pred xs)"));
+    assert!(overview.contains("take-last"));
+    assert!(overview.contains("second"));
+    assert!(overview.contains("select-keys"));
+    assert!(overview.contains("dissoc"));
+    assert!(
+        overview.len() < 1200,
+        "overview bloated to {} bytes",
+        overview.len()
+    );
+}
+
+#[test]
+fn error_hint_matches_common_janet_traps_without_false_positives() {
+    for (msg, needle) in [
+        ("unknown symbol select-keys", "from-pairs"),
+        ("unknown symbol take-last", "slice xs"),
+        ("unknown symbol second", "(get xs 1)"),
+        ("unknown symbol member?", "index-of"),
+        ("unknown symbol dissoc", "table/clone"),
+        ("unknown symbol assoc", "(merge m {k v})"),
+        ("unknown symbol conj", "array/push"),
+        ("unknown symbol into", "array/concat"),
+        (
+            "<function every?> expects at most 1 argument, got 2",
+            "(all pred xs)",
+        ),
+        (
+            "<function every?> expects at most 1 argument, got at least 2",
+            "(all pred xs)",
+        ),
+        ("every? expects 1 argument, got 2", "(all pred xs)"),
+        ("invalid string escape sequence", "long-strings `...`"),
+        ("invalid hex digit in hex escape", "long-strings `...`"),
+        ("invalid hex digit in unicode escape", "long-strings `...`"),
+    ] {
+        let hint = crate::error_hint(msg).unwrap_or_else(|| panic!("expected hint for {msg:?}"));
+        assert!(hint.starts_with("Hint: "), "{hint}");
+        assert!(hint.contains(needle), "{msg:?} -> {hint:?}");
+    }
+
+    for msg in [
+        "unknown symbol select-keys-extra",
+        "unknown symbol foo/second",
+        "unknown symbol my-helper",
+        "<function every?> expects at least 1 argument, got 0",
+        "<function map> expects at least 2 arguments, got 1",
+        "unexpected closing delimiter",
+    ] {
+        assert_eq!(crate::error_hint(msg), None, "unexpected hint for {msg:?}");
+    }
 }

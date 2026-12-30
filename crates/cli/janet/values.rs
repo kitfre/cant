@@ -93,10 +93,7 @@ fn json(v: Value) -> Result<Json, String> {
         Value::Struct(pairs) => {
             let mut obj = Map::new();
             for (key, value) in pairs {
-                let key = match key {
-                    Key::String(s) => s,
-                    _ => return Err("JSON object keys must be strings".into()),
-                };
+                let (Key::String(key) | Key::Keyword(key)) = key;
                 if obj.insert(key, json(value)?).is_some() {
                     return Err("Conflicting object keys".into());
                 }
@@ -235,5 +232,82 @@ pub fn failure(value: Value) -> SerializedError {
         }
         _ => (),
     }
-    super::error(&diagnostic(name, 128), diagnostic(message, 8192))
+    let name = diagnostic(name, 128);
+    let mut formatted = diagnostic(message, 8192);
+    if name == "JanetError" && formatted == message {
+        if let Some(hint) = cant_lang_janet::error_hint(message) {
+            formatted.push('\n');
+            formatted.push_str(hint);
+        }
+    }
+    super::error(&name, formatted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_accepts_keyword_keys_rejects_conflicts_and_keeps_null_explicit() {
+        let ok = argument(Value::Struct(vec![
+            (
+                Key::Keyword("baseRef".into()),
+                Value::String("trunk".into()),
+            ),
+            (
+                Key::String("nested".into()),
+                Value::Struct(vec![
+                    (Key::Keyword("flag".into()), Value::Bool(true)),
+                    (Key::Keyword("empty".into()), Value::Null),
+                ]),
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(
+            ok,
+            Arg::Json(json!({
+                "baseRef": "trunk",
+                "nested": {"flag": true, "empty": null}
+            }))
+        );
+
+        let conflict = argument(Value::Struct(vec![
+            (Key::Keyword("a".into()), Value::I64(1)),
+            (Key::String("a".into()), Value::I64(2)),
+        ]));
+        assert_eq!(conflict.unwrap_err(), "Conflicting object keys");
+
+        let nil_value = argument(Value::Struct(vec![(Key::Keyword("a".into()), Value::Nil)]));
+        assert!(nil_value.is_err());
+
+        let kw_value = argument(Value::Struct(vec![(
+            Key::Keyword("a".into()),
+            Value::Keyword("b".into()),
+        )]));
+        assert!(kw_value.is_err());
+    }
+
+    #[test]
+    fn failure_appends_hint_only_for_clean_janet_errors() {
+        let err = failure(Value::String("unknown symbol select-keys".into()));
+        assert_eq!(err.name, "JanetError");
+        assert!(err.message.contains("unknown symbol select-keys"));
+        assert!(err.message.contains("Hint: Janet has no select-keys"));
+
+        let tool_err = failure(Value::Struct(vec![
+            (
+                Key::Keyword("name".into()),
+                Value::String("RoomEnvError".into()),
+            ),
+            (
+                Key::Keyword("message".into()),
+                Value::String("unknown symbol select-keys".into()),
+            ),
+        ]));
+        assert_eq!(tool_err.name, "RoomEnvError");
+        assert!(!tool_err.message.contains("Hint:"));
+
+        let hostile = failure(Value::String("unknown symbol select-keys\nforged".into()));
+        assert!(!hostile.message.contains("Hint:"));
+    }
 }

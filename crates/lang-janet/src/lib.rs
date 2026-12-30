@@ -10,6 +10,7 @@ mod vocabulary;
 
 pub use cant_host::capability::semantic::{ArgumentError, Type};
 pub use codec::{Arg, CheckedResult};
+pub use help::error_hint;
 pub use plan::{validate_snapshot, CheckedBinding};
 pub use vocabulary::field_keyword;
 

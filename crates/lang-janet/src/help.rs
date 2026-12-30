@@ -85,7 +85,7 @@ pub(super) fn document(
             "\n:notify defaults to :active. :passive queues without waking; :off or explicit cancellation suppresses notice. The receipt's :notify is a string.",
         ),
         "files.edit" => doc.push_str(
-            "\nedits is a vector of JSON maps using exact string keys: {\"oldText\" \"...\" \"newText\" \"...\"} or {\"startText\" \"...\" \"endText\" \"...\" \"newText\" \"...\"}. Keyword keys like :old-text are rejected.",
+            "\nedits is a vector of JSON maps using exact camelCase keys (string or keyword): {\"oldText\" \"...\" \"newText\" \"...\"} or {\"startText\" \"...\" \"endText\" \"...\" \"newText\" \"...\"}. Kebab-case keys like :old-text are rejected.",
         ),
         "jobs.tail" => doc.push_str("\nUse the receipt's :id. Reading :output does not advance the cursor."),
         _ => (),
@@ -132,9 +132,12 @@ pub(super) fn overview(bindings: &[CheckedBinding]) -> String {
     let mut text = format!(
         "{SOURCE} {INPUTS} Search by purpose with op=search (empty query maps host namespaces). \
          (doc \"text\") searches names; (doc symbol) or op=describe gives exact help. \
-         Brackets mark optional operands. Pass :keyword value pairs, not an options map. \
-         Records use keyword keys; JSON uses exact string keys. Native get returns nil for a missing key. JSON null is cant/null, distinct from false. \
-         (protect expr) returns [ok value-or-error]. Tool errors have :name, :message and :binding.",
+         Brackets mark optional operands. Pass :keyword value pairs, not an options map (:opt nil omits optional args). \
+         Records use keyword keys; JSON objects accept string or keyword keys (exact casing still matters, e.g. \"baseRef\" vs :base-ref). Native get returns nil for a missing key. JSON null is cant/null, distinct from false. \
+         (protect expr) returns [ok value-or-error]. Tool errors have :name, :message and :binding.\n\
+         Janet gotchas:\n\
+         - Use `...` long-strings for regexes, shell commands, and backslashes (\"...\" rejects \\d, \\|, etc.).\n\
+         - Janet ≠ Clojure: (all pred xs) not 2-arg every?, (slice xs (- n)) not take-last, (get xs 1) not second, no select-keys/dissoc.",
     );
     if bindings.iter().any(|b| b.name() == "capabilities/search") {
         text.push_str(" For host calls only, use (capabilities/search \"terminal\"). User definitions can shadow host names.");
@@ -150,4 +153,49 @@ pub(super) fn overview(bindings: &[CheckedBinding]) -> String {
         write!(text, "\n- {}", binding.signature()).unwrap();
     }
     text
+}
+
+fn unknown_symbol(message: &str) -> Option<&str> {
+    let (_, rest) = message.split_once("unknown symbol ")?;
+    let symbol = rest.split_whitespace().next()?;
+    let symbol = symbol.trim_end_matches([',', '.', ';', ':', ')']);
+    (!symbol.is_empty()).then_some(symbol)
+}
+
+pub fn error_hint(message: &str) -> Option<&'static str> {
+    if let Some(symbol) = unknown_symbol(message) {
+        return match symbol {
+            "select-keys" => {
+                Some("Hint: Janet has no select-keys; build {:a (get m :a)} or (from-pairs ...).")
+            }
+            "take-last" => {
+                Some("Hint: use (slice xs (- (length xs) n)) or (array/slice xs (- n)).")
+            }
+            "second" => Some("Hint: use (get xs 1) or (xs 1)."),
+            "member?" => Some("Hint: use (index-of val xs) or (has-value? xs val)."),
+            "dissoc" => Some("Hint: use (put (table/clone m) k nil) or build a new struct."),
+            "assoc" => Some("Hint: use (merge m {k v}) or (put tbl k v)."),
+            "conj" => Some("Hint: use (array/push arr v) or [;xs v]."),
+            "into" => Some("Hint: use (array/concat @[] ...) or (from-pairs ...)."),
+            _ => None,
+        };
+    }
+    if message.contains("every?")
+        && (message.contains("expects at most 1 argument")
+            || message.contains("expects 1 argument"))
+        && !message.contains("got 0")
+    {
+        return Some(
+            "Hint: Janet every? takes 1 arg (truthiness); use (all pred xs) for a predicate.",
+        );
+    }
+    if message.contains("escape sequence")
+        || message.contains("hex escape")
+        || message.contains("unicode escape")
+    {
+        return Some(
+            "Hint: use Janet long-strings `...` for regexes, shell scripts, or backslashes.",
+        );
+    }
+    None
 }

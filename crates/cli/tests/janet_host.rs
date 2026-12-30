@@ -311,9 +311,9 @@ async fn host_gate() {
         ":limit",
         ":limit 1 :limit 2",
         ":limit 1 :limit nil",
+        ":limit nil :limit 1",
         ":unknown 1",
         "\"limit\" 1",
-        ":limit nil",
         ":limit 0",
         ":limit 2001",
         ":offset 0",
@@ -324,8 +324,9 @@ async fn host_gate() {
         )
         .await;
     }
-    g.denied("(tools/demo/read {:bad 1})", "ToolArgumentError")
+    g.denied(r#"(tools/demo/read {:a 1 "a" 2})"#, "ToolArgumentError")
         .await;
+    g.denied("(tools/demo/read nil)", "ToolArgumentError").await;
     g.counts(0, 0);
 
     g.ok("(def page (files/read \"index.txt\" :limit 1))").await;
@@ -1171,8 +1172,12 @@ fn room_cas_and_open_objects() {
     let data = json!({"nextOffset":9_007_199_254_740_993_u64,"next-offset":false,"details":{"basedOn":null}});
     let frames = script(
         &[
-            workflow(r#"(room/put "room/demo" {} :based-on nil)"#),
+            workflow(r#"(room/put "room/demo" nil)"#),
             workflow(r#"(room/put "room/demo" {} :based-on cant/null)"#),
+            workflow(
+                r#"(room/put "room/demo" {:baseRef "trunk" :nested {:empty cant/null}} :based-on nil)"#,
+            ),
+            answer(receipt.clone()),
             workflow(r#"(def raw (room/get "room/demo"))"#),
             answer(data.clone()),
             workflow(r#"(get (room/put "room/demo" raw :based-on 0) :channel-id)"#),
@@ -1182,23 +1187,29 @@ fn room_cas_and_open_objects() {
         ],
         true,
     );
-    assert_eq!(frames.len(), 8, "{frames:?}");
+    assert_eq!(frames.len(), 10, "{frames:?}");
     for denied in &frames[..2] {
         assert_eq!(denied["error"]["name"], "ToolArgumentError");
     }
-    assert_eq!(frames[2]["request"]["path"], json!(["room", "get"]));
-    assert_eq!(frames[3]["value"]["type"], "struct");
-    assert_eq!(frames[4]["request"]["path"], json!(["room", "set"]));
+    assert_eq!(frames[2]["request"]["path"], json!(["room", "set"]));
     assert_eq!(
-        frames[4]["request"]["args"],
-        json!({"name":"room/demo","value":data,"basedOn":0})
+        frames[2]["request"]["args"],
+        json!({"name":"room/demo","value":{"baseRef":"trunk","nested":{"empty":null}}})
     );
-    assert_eq!(frames[5]["value"]["preview"], r#""ch-demo""#);
+    assert_eq!(frames[3]["ok"], true);
+    assert_eq!(frames[4]["request"]["path"], json!(["room", "get"]));
+    assert_eq!(frames[5]["value"]["type"], "struct");
+    assert_eq!(frames[6]["request"]["path"], json!(["room", "set"]));
     assert_eq!(
         frames[6]["request"]["args"],
+        json!({"name":"room/demo","value":data,"basedOn":0})
+    );
+    assert_eq!(frames[7]["value"]["preview"], r#""ch-demo""#);
+    assert_eq!(
+        frames[8]["request"]["args"],
         json!({"name":"room/demo","value":null})
     );
-    assert_eq!(frames[7]["ok"], true);
+    assert_eq!(frames[9]["ok"], true);
 }
 
 #[test]
@@ -1352,4 +1363,44 @@ fn room_roundtrip_and_caught_conflict() {
         frames[8]["value"]["preview"],
         r#"("already present" false "RoomEnvError")"#
     );
+}
+
+#[test]
+fn janet_error_hints_surface_for_real_vm_errors() {
+    let cases = [
+        (
+            "(select-keys {:a 1} [:a])",
+            Some("Hint: Janet has no select-keys; build {:a (get m :a)} or (from-pairs ...)."),
+        ),
+        (
+            "(take-last 2 [1 2 3])",
+            Some("Hint: use (slice xs (- (length xs) n)) or (array/slice xs (- n))."),
+        ),
+        ("(second [1 2])", Some("Hint: use (get xs 1) or (xs 1).")),
+        (
+            "(every? even? [2 4])",
+            Some("Hint: Janet every? takes 1 arg (truthiness); use (all pred xs) for a predicate."),
+        ),
+        (
+            r#""\d+""#,
+            Some("Hint: use Janet long-strings `...` for regexes, shell scripts, or backslashes."),
+        ),
+        ("(unknown-custom-symbol 1)", None),
+    ];
+    let mut requests: Vec<_> = cases.iter().map(|(code, _)| execute(code, false)).collect();
+    requests.push(execute("(all even? [2 4])", false));
+    let frames = script(&requests, true);
+    assert_eq!(frames.len(), cases.len() + 1, "{frames:?}");
+    for (frame, (code, expected_hint)) in frames.iter().zip(cases.iter()) {
+        assert_eq!(frame["ok"], false, "{code}: {frame:?}");
+        assert_eq!(frame["error"]["name"], "JanetError", "{code}: {frame:?}");
+        let msg = frame["error"]["message"].as_str().unwrap();
+        match expected_hint {
+            Some(hint) => assert!(msg.contains(hint), "{code}: missing hint in {msg:?}"),
+            None => assert!(!msg.contains("Hint:"), "{code}: unexpected hint in {msg:?}"),
+        }
+    }
+    let valid = frames.last().unwrap();
+    assert_eq!(valid["ok"], true);
+    assert_eq!(valid["value"]["preview"], "true");
 }

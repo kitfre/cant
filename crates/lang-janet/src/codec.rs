@@ -2,9 +2,11 @@ use crate::plan::{Call, Slot};
 use crate::{ArgumentError, CheckedBinding, Type};
 use cant_protocol::runner::HostCallRequest;
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 
 /// Ordered, before any Janet struct packing (which would erase duplicates
-/// and nil). Only Json(Null) represents cant/null; omission has no element.
+/// and nil). Only Json(Null) represents cant/null; optional keyword options
+/// given Nil are omitted while required parameters still reject Nil.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Arg {
     Nil,
@@ -51,6 +53,7 @@ fn options(
     slots: &[Slot],
     mut tail: &[Arg],
 ) -> Result<Value, ArgumentError> {
+    let mut seen = HashSet::new();
     while let [key, value, rest @ ..] = tail {
         let Arg::Keyword(word) = key else {
             return Err(ArgumentError::Type(
@@ -61,6 +64,13 @@ fn options(
             .iter()
             .find(|s| &s.keyword == word)
             .ok_or_else(|| ArgumentError::Type(format!("unknown option :{word:.128}")))?;
+        if !seen.insert(slot.wire.as_str()) {
+            return Err(ArgumentError::Type(format!("duplicate :{}", slot.keyword)));
+        }
+        if !slot.required && matches!(value, Arg::Nil) {
+            tail = rest;
+            continue;
+        }
         slot.set(&mut object, value)?;
         tail = rest;
     }
