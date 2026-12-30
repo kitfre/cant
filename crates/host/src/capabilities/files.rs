@@ -161,7 +161,7 @@ fn read_single_file(
     if !(1..=MAX_CHUNK_LINES).contains(&req_limit) {
         return Err(CapabilityError::invalid_args(
             "files.read",
-            format!("limit must be between 1 and {MAX_CHUNK_LINES}"),
+            format!("limit must be between 1 and {MAX_CHUNK_LINES} (got {req_limit})"),
         ));
     }
     let raw = fs::read(&target)
@@ -479,6 +479,19 @@ impl Capability for FilesReplace {
 fn apply_edits(mut text: String, path: &str, edits: &[Value]) -> Result<String, CapabilityError> {
     let mut spans = Vec::with_capacity(edits.len());
     for (i, edit) in edits.iter().enumerate() {
+        let has_alias = |keys: &[&str]| keys.iter().any(|k| edit.get(*k).is_some());
+        let alias_hint = if has_alias(&[
+            "old",
+            "new",
+            "old_text",
+            "new_text",
+            "target",
+            "replacement",
+        ]) {
+            " (use {oldText, newText}, not old/new)"
+        } else {
+            ""
+        };
         let invalid = |reason: &str| {
             CapabilityError::invalid_args("files.edit", format!("edits[{i}] {reason}"))
         };
@@ -486,7 +499,9 @@ fn apply_edits(mut text: String, path: &str, edits: &[Value]) -> Result<String, 
             let anchor = edit[field]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| invalid(&format!("{field} must be a non-empty string.")))?;
+                .ok_or_else(|| {
+                    invalid(&format!("{field} must be a non-empty string.{alias_hint}"))
+                })?;
             let start = text.find(anchor).ok_or_else(|| {
                 CapabilityError::exec(
                     "FileEditError",
@@ -504,7 +519,7 @@ fn apply_edits(mut text: String, path: &str, edits: &[Value]) -> Result<String, 
         };
         let replacement = edit["newText"]
             .as_str()
-            .ok_or_else(|| invalid("newText must be a string."))?;
+            .ok_or_else(|| invalid(&format!("newText must be a string.{alias_hint}")))?;
         let range = if edit.get("oldText").is_some() {
             if edit.get("startText").is_some() || edit.get("endText").is_some() {
                 return Err(invalid("cannot mix oldText with boundary anchors."));
@@ -995,8 +1010,8 @@ pub fn register(catalog: &CapabilityCatalog) {
             "required": ["path"],
             "properties": {
                 "path": { "type": "string" },
-                "offset": { "type": "integer", "minimum": 1 },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
+                "offset": { "type": "integer", "minimum": 1, "description": "1-based starting line number for chunked reads." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Max lines to return in a chunked read (1..=2000, default 400; chunk also capped at 128 KiB)." }
             }
         }),
         result_schema: json!({
@@ -1066,8 +1081,8 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "literal": { "type": "boolean" },
                 "countOnly": { "type": "boolean" },
                 "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": MAX_BATCH_ITEMS },
-                "context": { "type": "integer", "minimum": 0, "maximum": 20 },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 10000 }
+                "context": { "type": "integer", "minimum": 0, "maximum": 20, "description": "Lines of before/after context per match (0..=20; cannot be > 0 with countOnly)." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Max matches to return (1..=10000, default 200), or max files when countOnly is true (1..=2000, default 2000)." }
             }
         }),
         result_schema: json!({
@@ -1289,7 +1304,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(FilesEdit(CapabilityMeta {
         tool_name: "edit".into(),
         api_path: vec!["files".into(), "edit".into()],
-        description: "Apply non-overlapping edits to unique literal anchors.".into(),
+        description: "Apply non-overlapping edits to unique literal anchors using {oldText, newText} or {startText, endText, newText} objects.".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -1299,16 +1314,17 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "edits": {
                     "type": "array",
                     "minItems": 1,
+                    "description": "Non-empty list of edits; each item uses {oldText, newText} (exact literal match) or {startText, endText, newText} (replace between anchors).",
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
                         "required": ["newText"],
                         "oneOf": [{"required":["oldText"]}, {"required":["startText","endText"]}],
                         "properties": {
-                            "oldText": { "type": "string" },
-                            "startText": { "type": "string" },
-                            "endText": { "type": "string" },
-                            "newText": { "type": "string" }
+                            "oldText": { "type": "string", "description": "Unique literal text to replace (use {oldText, newText}, not old/new)." },
+                            "startText": { "type": "string", "description": "Unique opening anchor kept in place (paired with endText)." },
+                            "endText": { "type": "string", "description": "Unique closing anchor kept in place (paired with startText)." },
+                            "newText": { "type": "string", "description": "Replacement text (use {oldText, newText}, not old/new)." }
                         }
                     }
                 },
@@ -1417,5 +1433,108 @@ mod tests {
             &[json!({"oldText":"éé", "newText":""})]
         )
         .is_err());
+    }
+
+    #[test]
+    fn edit_errors_hint_old_new_and_target_replacement_without_breaking_substrings() {
+        let err = apply_edits(
+            "hello world".into(),
+            "demo",
+            &[json!({"old": "hello", "new": "hi"})],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("newText must be a string."), "{err}");
+        assert!(
+            err.contains("(use {oldText, newText}, not old/new)"),
+            "{err}"
+        );
+
+        let err_tr = apply_edits(
+            "hello world".into(),
+            "demo",
+            &[json!({"target": "hello", "replacement": "hi"})],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_tr.contains("newText must be a string."), "{err_tr}");
+        assert!(
+            err_tr.contains("(use {oldText, newText}, not old/new)"),
+            "{err_tr}"
+        );
+
+        let err_partial = apply_edits(
+            "hello world".into(),
+            "demo",
+            &[json!({"old": "hello", "newText": "hi"})],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_partial.contains("startText must be a non-empty string."),
+            "{err_partial}"
+        );
+        assert!(
+            err_partial.contains("(use {oldText, newText}, not old/new)"),
+            "{err_partial}"
+        );
+
+        // Unrelated type error does not attach the old/new alias hint.
+        let err_plain = apply_edits(
+            "hello world".into(),
+            "demo",
+            &[json!({"oldText": "hello", "newText": 42})],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_plain.contains("newText must be a string."),
+            "{err_plain}"
+        );
+        assert!(!err_plain.contains("not old/new"), "{err_plain}");
+    }
+
+    #[test]
+    fn grep_and_read_schemas_surface_bounds_and_reject_excessive_context() {
+        let catalog = CapabilityCatalog::new();
+        register(&catalog);
+
+        let grep_cap = catalog.get_by_tool_name("grep").unwrap();
+        let grep_meta = grep_cap.meta();
+        let ctx_desc = grep_meta.params_schema["properties"]["context"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(ctx_desc.contains("20"), "{ctx_desc}");
+        let limit_desc = grep_meta.params_schema["properties"]["limit"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(limit_desc.contains("2000"), "{limit_desc}");
+
+        let read_cap = catalog.get_by_tool_name("read").unwrap();
+        let read_meta = read_cap.meta();
+        let read_limit_desc = read_meta.params_schema["properties"]["limit"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(read_limit_desc.contains("2000"), "{read_limit_desc}");
+
+        let edit_cap = catalog.get_by_tool_name("edit").unwrap();
+        let edit_meta = edit_cap.meta();
+        let edit_desc = edit_meta.params_schema["properties"]["edits"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            edit_desc.contains("oldText") && edit_desc.contains("newText"),
+            "{edit_desc}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let err = grep::search(dir.path(), &json!({ "pattern": "demo", "context": 25 }))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("context must be an integer between 0 and 20"),
+            "{err}"
+        );
+        assert!(err.contains("25"), "{err}");
     }
 }

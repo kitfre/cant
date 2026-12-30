@@ -61,11 +61,11 @@ pub(super) fn search(cwd: &Path, args: &Value) -> Result<Value, CapabilityError>
     };
     let context = match args.get("context") {
         None => 0,
-        Some(value) => value
-            .as_u64()
-            .filter(|&n| n <= 20)
-            .ok_or_else(|| invalid("context must be an integer between 0 and 20"))?
-            as usize,
+        Some(value) => value.as_u64().filter(|&n| n <= 20).ok_or_else(|| {
+            invalid(format!(
+                "context must be an integer between 0 and 20 (got {value})"
+            ))
+        })? as usize,
     };
     if count_only && context > 0 {
         return Err(invalid("countOnly cannot be combined with context > 0."));

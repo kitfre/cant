@@ -150,6 +150,17 @@ pub struct SessionsSnapshot {
     pub sessions: Vec<PersistedSession>,
 }
 
+/// Privacy-safe aggregate REPL evaluation metrics for a single session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionReplEvalSummary {
+    pub evals: u64,
+    pub ok: u64,
+    pub errors: u64,
+    pub retry_evals: u64,
+    pub max_error_streak: u64,
+    pub language: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompactionCeilingKey {
     pub driver: String,
@@ -371,6 +382,10 @@ enum StoreCmd {
         session_id: String,
         limit: usize,
         reply: Sender<Result<Vec<PersistedActivity>, String>>,
+    },
+    SummarizeSessionReplEvals {
+        session_id: String,
+        reply: Sender<Result<SessionReplEvalSummary, String>>,
     },
     ReconcileEpoch {
         current_epoch: String,
@@ -672,6 +687,18 @@ impl StateStore {
         self.ask(|reply| StoreCmd::LoadActivities {
             session_id: session_id.to_string(),
             limit,
+            reply,
+        })
+    }
+
+    /// Compute privacy-safe aggregate REPL eval counters for `session_id` without
+    /// loading prompts, code bodies, or error text.
+    pub fn summarize_session_repl_evals(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionReplEvalSummary, String> {
+        self.ask(|reply| StoreCmd::SummarizeSessionReplEvals {
+            session_id: session_id.to_string(),
             reply,
         })
     }
@@ -1129,6 +1156,10 @@ fn handle_control(
             reply,
         } => {
             let _ = reply.send(load_activities(conn, blobs, &session_id, limit));
+            false
+        }
+        StoreCmd::SummarizeSessionReplEvals { session_id, reply } => {
+            let _ = reply.send(summarize_session_repl_evals(conn, &session_id));
             false
         }
         StoreCmd::ReconcileEpoch {
@@ -3250,6 +3281,105 @@ fn load_activities(
         .collect();
     rows.reverse();
     Ok(rows)
+}
+
+fn summarize_eval_outcomes<I>(outcomes: I) -> SessionReplEvalSummary
+where
+    I: IntoIterator<Item = (bool, Option<String>)>,
+{
+    let mut summary = SessionReplEvalSummary::default();
+    let mut prev_error = false;
+    let mut current_error_streak: u64 = 0;
+    for (is_error, lang) in outcomes {
+        summary.evals = summary.evals.saturating_add(1);
+        if prev_error {
+            summary.retry_evals = summary.retry_evals.saturating_add(1);
+        }
+        if is_error {
+            summary.errors = summary.errors.saturating_add(1);
+            current_error_streak = current_error_streak.saturating_add(1);
+            summary.max_error_streak = summary.max_error_streak.max(current_error_streak);
+        } else {
+            summary.ok = summary.ok.saturating_add(1);
+            current_error_streak = 0;
+        }
+        prev_error = is_error;
+        if let Some(lang) = lang.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            summary.language = Some(lang);
+        }
+    }
+    summary
+}
+
+fn summarize_session_repl_evals(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<SessionReplEvalSummary, String> {
+    let mut act_stmt = conn
+        .prepare(
+            "SELECT is_error, language
+             FROM session_events
+             WHERE session_id = ?1
+               AND event_kind = 'activity'
+               AND activity_kind = 'repl eval'
+             ORDER BY id ASC",
+        )
+        .map_err(|e| format!("prepare summarize repl eval activities: {e}"))?;
+    let activity_rows: Vec<(bool, Option<String>)> = act_stmt
+        .query_map(params![session_id], |r| {
+            Ok((r.get::<_, i64>(0)? != 0, r.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|e| format!("query repl eval activities: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("read repl eval activity row: {e}"))?;
+
+    let mut summary = if !activity_rows.is_empty() {
+        summarize_eval_outcomes(activity_rows)
+    } else {
+        let mut frame_stmt = conn
+            .prepare(
+                "SELECT is_error, refs_json, language
+                 FROM session_events
+                 WHERE session_id = ?1
+                   AND event_kind = 'context_frame'
+                   AND frame_kind = 'repl_eval'
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| format!("prepare summarize repl eval frames: {e}"))?;
+        let frame_rows: Vec<(bool, Option<String>)> = frame_stmt
+            .query_map(params![session_id], |r| {
+                let col_err = r.get::<_, i64>(0)? != 0;
+                let refs_json: Option<String> = r.get(1)?;
+                let refs_err = refs_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    .and_then(|v| v.get("isError").and_then(|b| b.as_bool()))
+                    .unwrap_or(false);
+                let lang: Option<String> = r.get(2)?;
+                Ok((col_err || refs_err, lang))
+            })
+            .map_err(|e| format!("query repl eval frames: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("read repl eval frame row: {e}"))?;
+        summarize_eval_outcomes(frame_rows)
+    };
+
+    if summary.evals > 0 && summary.language.is_none() {
+        let guest: Option<String> = conn
+            .query_row(
+                "SELECT repl_guest FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("lookup session guest language: {e}"))?
+            .flatten()
+            .map(|s: String| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        summary.language = guest;
+    }
+
+    Ok(summary)
 }
 
 fn reconcile_epoch(

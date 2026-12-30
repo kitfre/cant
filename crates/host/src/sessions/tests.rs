@@ -21087,3 +21087,155 @@ done
         store.shutdown();
     }
 }
+
+#[tokio::test]
+async fn remove_session_persists_eval_summary_before_session_events_cascade() {
+    use crate::config::PersistenceConfig;
+    use crate::store::{SessionRow, StateStore, StoreOp};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = PersistenceConfig {
+        enabled: true,
+        data_dir: Some(dir.path().to_path_buf()),
+        ..PersistenceConfig::default()
+    };
+
+    let room_id = {
+        let (store, _) = StateStore::open(&cfg).expect("open store 1");
+        let store = Arc::new(store);
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let opened = comms
+            .open_channel(
+                "human",
+                Path::new("/workspace/demo"),
+                crate::comms::OpenChannelOpts {
+                    name: Some("eval-summary".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ch_id = opened.channel.id.clone();
+        comms
+            .join_channel("sess_eval_peer", Path::new("/workspace/demo"), &ch_id)
+            .unwrap();
+        store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+            repl_guest: Some(crate::config::GuestId::Monty),
+            summary: SessionSummary {
+                id: "sess_eval_peer".into(),
+                channel_id: Some(ch_id.clone()),
+                parent_session_id: None,
+                driver: "pi".into(),
+                cwd: "/workspace/demo".into(),
+                model: Some("demo-model".into()),
+                available_models: Vec::new(),
+                handle: Some("worker-demo".into()),
+                role: AgentRole::Peer,
+                status: SessionStatus::Stopped,
+                last_error: None,
+                resume_mode: None,
+                interrupted_turn_seq: None,
+                last_turn_metrics: None,
+                context_usage: None,
+                active_checkpoint_id: None,
+                auto_rotate_percent: None,
+                last_checkpoint_stats: None,
+            },
+            daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
+            driver_handle_json: None,
+            in_flight_turn_seq: None,
+            interrupted_turn_seq: None,
+            resume_mode: None,
+            system_prompt: None,
+            checkpoint_seed_pending: false,
+            next_turn_seq: 1,
+            created_at: 100,
+            updated_at: 100,
+        })));
+        for (idx, (kind, is_error)) in [
+            ("repl eval", false),
+            ("repl eval", true),
+            ("repl eval", true),
+            ("repl inspect", true),
+            ("repl eval", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store.send(StoreOp::InsertActivity {
+                session_id: "sess_eval_peer".into(),
+                turn_seq: 1,
+                call_id: Some(format!("call-{idx}")),
+                kind: kind.into(),
+                summary: format!("{kind} summary"),
+                code: Some("SECRET_CODE_BODY".into()),
+                language: Some("python".into()),
+                output: Some("SECRET_ERROR_TEXT".into()),
+                display: None,
+                is_error,
+                timestamp_ms: 200 + idx as u64,
+            });
+        }
+        store.flush();
+        store.shutdown();
+        ch_id
+    };
+
+    let (store, _) = StateStore::open(&cfg).expect("open store 2");
+    let store = Arc::new(store);
+    let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+    let mgr = SessionManager::with_store(
+        Arc::clone(&comms),
+        InteractiveLaunchConfig::default(),
+        Arc::clone(&store),
+    );
+    assert_eq!(
+        store
+            .load_session_activities("sess_eval_peer", 50)
+            .unwrap()
+            .len(),
+        5
+    );
+
+    mgr.remove_session("sess_eval_peer").unwrap();
+    store.flush();
+
+    // Cascade trigger removed session_events from SQLite.
+    assert!(store
+        .load_session_activities("sess_eval_peer", 50)
+        .unwrap()
+        .is_empty());
+
+    // Privacy-safe eval summary was persisted to session-eval-summary/YYYY-MM.jsonl.
+    let summary_dir = dir.path().join("session-eval-summary");
+    let files: Vec<_> = fs::read_dir(&summary_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let text = fs::read_to_string(&files[0]).unwrap();
+    assert!(!text.contains("SECRET_CODE_BODY"));
+    assert!(!text.contains("SECRET_ERROR_TEXT"));
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    let row = &lines[0];
+    assert!(row["timestamp"].as_u64().unwrap() > 1_000_000_000_000);
+    assert_eq!(row["session_id"], "sess_eval_peer");
+    assert_eq!(row["handle"], "worker-demo");
+    assert_eq!(row["channel_id"], room_id);
+    assert_eq!(row["driver"], "pi");
+    assert_eq!(row["model"], "demo-model");
+    assert_eq!(row["role"], "peer");
+    assert_eq!(row["language"], "python");
+    assert_eq!(row["evals"], 4);
+    assert_eq!(row["ok"], 2);
+    assert_eq!(row["errors"], 2);
+    assert_eq!(row["retry_evals"], 2);
+    assert_eq!(row["max_error_streak"], 2);
+    // session-usage/ stays completely untouched.
+    assert!(!dir.path().join("session-usage").exists());
+
+    store.shutdown();
+}

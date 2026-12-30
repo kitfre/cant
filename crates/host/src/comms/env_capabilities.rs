@@ -99,6 +99,17 @@ fn publish(
     }))
 }
 
+fn req_binding_name<'a>(args: &'a Value, tool: &str) -> Result<&'a str, CapabilityError> {
+    req_str(args, "name", tool).map_err(|_| {
+        let hint = if args.get("key").is_some() {
+            " (room/set / room/put takes 'name', whereas room/get takes 'key')"
+        } else {
+            " (hint: room/set / room/put takes 'name', whereas room/get takes 'key')"
+        };
+        CapabilityError::invalid_args(tool, format!("missing non-empty 'name'{hint}"))
+    })
+}
+
 struct RoomSet {
     meta: CapabilityMeta,
 }
@@ -108,7 +119,7 @@ impl Capability for RoomSet {
         &self.meta
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
-        let name = req_str(&args, "name", "room/set")?;
+        let name = req_binding_name(&args, "room/set")?;
         let value = args.get("value").cloned().ok_or_else(|| {
             CapabilityError::invalid_args("room/set", "Missing required argument 'value'.")
         })?;
@@ -131,7 +142,7 @@ impl Capability for RoomSetFn {
         &self.meta
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
-        let name = req_str(&args, "name", "room/set-fn")?;
+        let name = req_binding_name(&args, "room/set-fn")?;
         let source = req_str(&args, "source", "room/set-fn")?.to_string();
         let params = opt_str_list(&args, "params", "room/set-fn")?;
         publish(
@@ -157,7 +168,16 @@ impl Capability for RoomGet {
         &self.meta
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
-        let key = req_str(&args, "key", "room/get")?;
+        let key = req_str(&args, "key", "room/get").map_err(|err| {
+            if args.get("name").is_some() {
+                CapabilityError::invalid_args(
+                    "room/get",
+                    "missing non-empty 'key' (room/get takes 'key', whereas room/set / room/put takes 'name')",
+                )
+            } else {
+                err
+            }
+        })?;
         let meta_only = args.get("meta").and_then(Value::as_bool).unwrap_or(false);
         let default_value = args.as_object().and_then(|m| m.get("default")).cloned();
         let resolved;
@@ -523,13 +543,13 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_room_set".into(),
             api_path: vec!["room".into(), "set".into()],
-            description: "Publish a JSON value to the room environment (defaults to <handle>/<name>; set `shared` to true or use 'room/<name>' for shared bindings and `basedOn` for optimistic concurrency).".into(),
+            description: "Publish a JSON value to the room environment using `name` (note: room/get takes `key`). Defaults to <handle>/<name>; set `shared` to true or use 'room/<name>' for shared bindings and `basedOn` for optimistic concurrency.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["name", "value"],
                 "properties": {
-                    "name": { "type": "string", "description": "Binding name (bare or qualified 'namespace/name')." },
+                    "name": { "type": "string", "description": "Binding name (bare or qualified 'namespace/name'; room/set / room/put takes 'name', whereas room/get takes 'key')." },
                     "value": { "description": "JSON-serializable value to store." },
                     "doc": { "type": "string", "description": "Optional short 1-line description." },
                     "shared": { "type": "boolean", "description": "Publish into the shared 'room/' namespace." },

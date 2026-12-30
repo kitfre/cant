@@ -3385,22 +3385,28 @@ impl SessionManager {
         archived_at: u64,
     ) -> Result<(), String> {
         let _wake = self.gate();
-        let removed = {
+        let (removed, eval_summaries) = {
             let mut inner = self.inner.lock().unwrap();
             Self::check_local_kea(&inner, viewer)?;
-            self.comms
-                .delete_archived(viewer, id, expected_name, archived_at)?;
             let ids: Vec<_> = inner
                 .sessions
                 .values()
                 .filter(|entry| entry.summary.channel_id.as_deref() == Some(id))
                 .map(|entry| entry.summary.id.clone())
                 .collect();
-            ids.into_iter()
+            let eval_summaries = self.capture_eval_summaries(ids.iter().map(String::as_str));
+            self.comms
+                .delete_archived(viewer, id, expected_name, archived_at)?;
+            let removed = ids
+                .into_iter()
                 .filter_map(|sid| self.take_session(&mut inner, &sid))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (removed, eval_summaries)
         };
         for entry in removed {
+            if let Some(summary) = eval_summaries.get(&entry.summary.id) {
+                self.record_eval_summary(&entry, summary);
+            }
             self.comms.retire_managed(&entry.summary.id);
             self.finish_removal(entry);
         }
@@ -3409,22 +3415,28 @@ impl SessionManager {
 
     pub(crate) fn delete_ephemeral_channel(&self, viewer: &str, id: &str) -> Result<(), String> {
         let _wake = self.gate();
-        let removed = {
+        let (removed, eval_summaries) = {
             let mut inner = self.inner.lock().unwrap();
             Self::check_local_kea(&inner, viewer)?;
-            self.comms.delete_ephemeral(viewer, id)?;
-            inner.recovery.rooms.remove(id);
             let ids: Vec<_> = inner
                 .sessions
                 .values()
                 .filter(|entry| entry.summary.channel_id.as_deref() == Some(id))
                 .map(|entry| entry.summary.id.clone())
                 .collect();
-            ids.into_iter()
+            let eval_summaries = self.capture_eval_summaries(ids.iter().map(String::as_str));
+            self.comms.delete_ephemeral(viewer, id)?;
+            inner.recovery.rooms.remove(id);
+            let removed = ids
+                .into_iter()
                 .filter_map(|sid| self.take_session(&mut inner, &sid))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (removed, eval_summaries)
         };
         for entry in removed {
+            if let Some(summary) = eval_summaries.get(&entry.summary.id) {
+                self.record_eval_summary(&entry, summary);
+            }
             self.comms.retire_managed(&entry.summary.id);
             self.finish_removal(entry);
         }
@@ -3637,7 +3649,15 @@ impl SessionManager {
         keep_key: Option<&str>,
     ) -> Result<(ChannelSummary, Vec<String>, Vec<SessionSummary>), String> {
         let _wake = self.gate();
-        let (channel, pruned_entries, pruned_ids, reset_stops, reset_perms, reset_summaries) = {
+        let (
+            channel,
+            pruned_entries,
+            eval_summaries,
+            pruned_ids,
+            reset_stops,
+            reset_perms,
+            reset_summaries,
+        ) = {
             let mut inner = self.inner.lock().unwrap();
             Self::check_local_kea(&inner, viewer)?;
             let mut room_sessions: Vec<(String, AgentRole, SessionStatus)> = Vec::new();
@@ -3683,6 +3703,7 @@ impl SessionManager {
                     pruned_ids.push(sid);
                 }
             }
+            let eval_summaries = self.capture_eval_summaries(pruned_ids.iter().map(String::as_str));
             // Commit SQLite + CommsHub first so a storage or access failure leaves sessions untouched.
             let channel = self.comms.reset_channel(
                 viewer,
@@ -3713,6 +3734,7 @@ impl SessionManager {
             (
                 channel,
                 pruned_entries,
+                eval_summaries,
                 pruned_ids,
                 reset_stops,
                 reset_perms,
@@ -3737,6 +3759,9 @@ impl SessionManager {
             );
         }
         for entry in pruned_entries {
+            if let Some(summary) = eval_summaries.get(&entry.summary.id) {
+                self.record_eval_summary(&entry, summary);
+            }
             self.comms.retire_managed(&entry.summary.id);
             self.finish_removal(entry);
         }
@@ -3751,13 +3776,78 @@ impl SessionManager {
         Ok((channel, pruned_ids, reset_summaries))
     }
 
+    fn capture_eval_summary(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::store::SessionReplEvalSummary> {
+        let store = self.store.as_ref()?;
+        store.data_dir()?;
+        store
+            .summarize_session_repl_evals(session_id)
+            .ok()
+            .filter(|s| s.evals > 0)
+    }
+
+    fn capture_eval_summaries<'a>(
+        &self,
+        session_ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, crate::store::SessionReplEvalSummary> {
+        let mut out = HashMap::new();
+        let Some(store) = self.store.as_ref() else {
+            return out;
+        };
+        if store.data_dir().is_none() {
+            return out;
+        }
+        for sid in session_ids {
+            if let Ok(summary) = store.summarize_session_repl_evals(sid) {
+                if summary.evals > 0 {
+                    out.insert(sid.to_string(), summary);
+                }
+            }
+        }
+        out
+    }
+
+    fn record_eval_summary(
+        &self,
+        entry: &SessionEntry,
+        summary: &crate::store::SessionReplEvalSummary,
+    ) {
+        let Some(data_dir) = self.data_dir() else {
+            return;
+        };
+        let language = summary
+            .language
+            .as_deref()
+            .or_else(|| entry.repl_guest.map(|g| g.as_str()))
+            .or(Some(self.language.id));
+        crate::usage_log::record_session_eval_summary(
+            Some(&data_dir),
+            crate::usage_log::SessionEvalSummaryRecord {
+                session_id: &entry.summary.id,
+                handle: entry.summary.handle.as_deref(),
+                channel_id: entry.summary.channel_id.as_deref(),
+                driver: &entry.summary.driver,
+                model: entry.summary.model.as_deref(),
+                role: entry.summary.role,
+                language,
+                evals: summary.evals,
+                ok: summary.ok,
+                errors: summary.errors,
+                retry_evals: summary.retry_evals,
+                max_error_streak: summary.max_error_streak,
+            },
+        );
+    }
+
     pub fn remove_session(&self, session_id: &str) -> Result<(), String> {
         self.remove_session_as(RemovalCaller::LocalAdmin, session_id)
     }
 
     fn remove_session_as(&self, caller: RemovalCaller<'_>, session_id: &str) -> Result<(), String> {
         let _wake = self.gate();
-        let entry = {
+        let (entry, eval_summary) = {
             let mut inner = self.inner.lock().unwrap();
             let unknown = || format!("Unknown session '{session_id}'.");
             let target = &inner.sessions.get(session_id).ok_or_else(unknown)?.summary;
@@ -3767,10 +3857,15 @@ impl SessionManager {
                     return Err(unknown());
                 }
             }
+            let eval_summary = self.capture_eval_summary(session_id);
             self.comms.revoke_managed(session_id, ManagedExit::Remove)?;
-            self.take_session(&mut inner, session_id).unwrap()
+            let entry = self.take_session(&mut inner, session_id).unwrap();
+            (entry, eval_summary)
         };
 
+        if let Some(summary) = eval_summary {
+            self.record_eval_summary(&entry, &summary);
+        }
         self.finish_removal(entry);
         Ok(())
     }

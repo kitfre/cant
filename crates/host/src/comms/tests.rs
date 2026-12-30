@@ -4318,3 +4318,59 @@ fn inherited_prompts_persist_across_store_reload() {
     }
     store.shutdown();
 }
+
+#[tokio::test]
+async fn room_set_and_get_hint_name_vs_key_mismatch() {
+    let hub = Arc::new(CommsHub::new());
+    let ctx = test_ctx(Arc::clone(&hub), "s-peer", "/workspace/demo");
+
+    let set_cap = ctx
+        .catalog
+        .get_by_api_path(&["room".into(), "set".into()])
+        .expect("room/set registered");
+    let set_err = set_cap
+        .call(&ctx, json!({ "key": "status", "value": "active" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(set_err.contains("missing non-empty 'name'"), "{set_err}");
+    assert!(
+        set_err.contains("takes 'name'") && set_err.contains("room/get takes 'key'"),
+        "{set_err}"
+    );
+    let set_desc = &set_cap.meta().description;
+    assert!(
+        set_desc.contains("name") && set_desc.contains("room/get"),
+        "{set_desc}"
+    );
+
+    let set_fn_cap = ctx
+        .catalog
+        .get_by_api_path(&["room".into(), "setFn".into()])
+        .expect("room/set-fn registered");
+    let set_fn_err = set_fn_cap
+        .call(&ctx, json!({ "key": "helper", "source": "() => 1" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        set_fn_err.contains("missing non-empty 'name'")
+            && set_fn_err.contains("room/get takes 'key'"),
+        "{set_fn_err}"
+    );
+
+    let get_cap = ctx
+        .catalog
+        .get_by_api_path(&["room".into(), "get".into()])
+        .expect("room/get registered");
+    let get_err = get_cap
+        .call(&ctx, json!({ "name": "status" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(get_err.contains("missing non-empty 'key'"), "{get_err}");
+    assert!(
+        get_err.contains("room/get takes 'key'") && get_err.contains("takes 'name'"),
+        "{get_err}"
+    );
+}

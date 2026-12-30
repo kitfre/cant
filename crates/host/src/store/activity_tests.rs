@@ -259,3 +259,99 @@ fn displays_require_complete_output_even_if_the_preview_has_the_same_length() {
     assert!(after[1].output.as_ref().unwrap().contains("output pruned"));
     assert!(after.iter().all(|row| row.display.is_none()));
 }
+
+#[test]
+fn summarize_session_repl_evals_aggregates_activities_and_avoids_double_counting() {
+    let mut db = open_in_memory().unwrap();
+    db.execute_batch(
+        "INSERT INTO sessions(id,driver,cwd,created_at,updated_at,repl_guest)
+         VALUES ('s_act','pi','/workspace/demo',1,1,'monty'),
+                ('s_frame','pi','/workspace/demo',1,1,'janet'),
+                ('s_empty','pi','/workspace/demo',1,1,'psychoscript');",
+    )
+    .unwrap();
+    let blobs = BlobStore::new(None, 1024, 4096);
+    let mk = |session_id: &str, kind: &str, is_error: bool, lang: Option<&str>| {
+        StoreOp::InsertActivity {
+            session_id: session_id.into(),
+            turn_seq: 1,
+            call_id: Some("c".into()),
+            kind: kind.into(),
+            summary: "summary".into(),
+            code: Some("secret-code-should-never-surface".into()),
+            language: lang.map(str::to_string),
+            output: Some("secret-error-output".into()),
+            display: None,
+            is_error,
+            timestamp_ms: 100,
+        }
+    };
+    apply_batch(
+        &mut db,
+        &blobs,
+        &[
+            mk("s_act", "repl eval", false, Some("python")),
+            mk("s_act", "repl inspect", true, Some("python")), // non-eval ignored
+            mk("s_act", "repl eval", true, Some("python")),
+            mk("s_act", "repl eval", true, None),
+            mk("s_act", "repl eval", false, Some("python")),
+            mk("s_act", "repl eval", true, Some("python")),
+            mk("s_act", "repl eval", false, None),
+        ],
+        10,
+    )
+    .unwrap();
+    // Also add a repl_eval context frame for s_act to verify no double-counting.
+    db.execute(
+        "INSERT INTO session_events(
+            session_id, event_kind, in_context, frame_id, frame_seq, frame_kind,
+            summary, refs_json, is_error, created_at_ms
+         ) VALUES ('s_act', 'context_frame', 1, 'f1', 1, 'repl_eval', 'eval', '{\"isError\":true}', 0, 200)",
+        [],
+    )
+    .unwrap();
+
+    let s = summarize_session_repl_evals(&db, "s_act").unwrap();
+    assert_eq!(
+        s,
+        SessionReplEvalSummary {
+            evals: 6,
+            ok: 3,
+            errors: 3,
+            retry_evals: 3,
+            max_error_streak: 2,
+            language: Some("python".into()),
+        }
+    );
+
+    // Fallback to repl_eval context_frames when no activity rows exist, and fallback
+    // language from sessions.repl_guest.
+    db.execute_batch(
+        "INSERT INTO session_events(
+            session_id, event_kind, in_context, frame_id, frame_seq, frame_kind,
+            summary, refs_json, is_error, created_at_ms
+         ) VALUES
+            ('s_frame', 'context_frame', 1, 'ff1', 1, 'repl_eval', 'e1', '{\"isError\":true}', 0, 10),
+            ('s_frame', 'context_frame', 1, 'ff2', 2, 'repl_eval', 'e2', '{\"isError\":true}', 0, 20),
+            ('s_frame', 'context_frame', 1, 'ff3', 3, 'repl_eval', 'e3', '{\"isError\":true}', 0, 30),
+            ('s_frame', 'context_frame', 1, 'ff4', 4, 'repl_eval', 'e4', '{\"isError\":false}', 0, 40),
+            ('s_frame', 'context_frame', 1, 'ff5', 5, 'user', 'u', NULL, 0, 50);",
+    )
+    .unwrap();
+    let sf = summarize_session_repl_evals(&db, "s_frame").unwrap();
+    assert_eq!(
+        sf,
+        SessionReplEvalSummary {
+            evals: 4,
+            ok: 1,
+            errors: 3,
+            retry_evals: 3,
+            max_error_streak: 3,
+            language: Some("janet".into()),
+        }
+    );
+
+    // Session with zero evals returns empty summary.
+    let se = summarize_session_repl_evals(&db, "s_empty").unwrap();
+    assert_eq!(se, SessionReplEvalSummary::default());
+}

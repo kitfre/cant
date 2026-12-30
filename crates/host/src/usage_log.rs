@@ -1,7 +1,7 @@
-//! Best-effort monthly JSONL token/cost logging for managed sessions
-//! (`<data_dir>/session-usage/YYYY-MM.jsonl`) and sub-LM calls
-//! (`<data_dir>/llm-usage/YYYY-MM.jsonl`), using `0700` dirs, `0600` files, and
-//! `O_NOFOLLOW` symlink protection.
+//! Best-effort monthly JSONL token/cost and REPL efficacy logging for managed sessions
+//! (`<data_dir>/session-usage/YYYY-MM.jsonl`, `<data_dir>/session-eval-summary/YYYY-MM.jsonl`)
+//! and sub-LM calls (`<data_dir>/llm-usage/YYYY-MM.jsonl`), using `0700` dirs, `0600` files,
+//! and `O_NOFOLLOW` symlink protection.
 
 use cant_protocol::daemon::AgentRole;
 use serde_json::{json, Value};
@@ -105,6 +105,25 @@ pub struct SessionUsageRecord<'a> {
     pub usage: TurnTokenUsage,
 }
 
+/// Privacy-safe per-session REPL evaluation efficacy summary appended to
+/// `<data_dir>/session-eval-summary/YYYY-MM.jsonl` before session removal deletes
+/// `session_events`.
+#[derive(Debug, Clone)]
+pub struct SessionEvalSummaryRecord<'a> {
+    pub session_id: &'a str,
+    pub handle: Option<&'a str>,
+    pub channel_id: Option<&'a str>,
+    pub driver: &'a str,
+    pub model: Option<&'a str>,
+    pub role: AgentRole,
+    pub language: Option<&'a str>,
+    pub evals: u64,
+    pub ok: u64,
+    pub errors: u64,
+    pub retry_evals: u64,
+    pub max_error_streak: u64,
+}
+
 /// Civil UTC `(year, month)` from Unix epoch seconds (Howard Hinnant's algorithm).
 pub fn utc_year_month(unix_secs: u64) -> (i64, u32) {
     let z = (unix_secs / 86_400) as i64 + 719_468;
@@ -201,6 +220,52 @@ pub fn record_session_usage(data_dir: Option<&Path>, rec: SessionUsageRecord<'_>
         }
     }
     append_monthly_jsonl(&base.join("session-usage"), ts, &row);
+}
+
+/// Best-effort append of one privacy-safe REPL evaluation efficacy summary row to
+/// `<data_dir>/session-eval-summary/YYYY-MM.jsonl`. Emits nothing when `evals == 0`.
+pub fn record_session_eval_summary(data_dir: Option<&Path>, rec: SessionEvalSummaryRecord<'_>) {
+    let Some(base) = data_dir else {
+        return;
+    };
+    if rec.evals == 0 {
+        return;
+    }
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return;
+    };
+    let ts_ms = now.as_millis() as u64;
+    let ts_secs = now.as_secs();
+    let role_str = match rec.role {
+        AgentRole::Steward => "steward",
+        AgentRole::Peer => "peer",
+    };
+    let mut row = json!({
+        "timestamp": ts_ms,
+        "session_id": rec.session_id,
+        "driver": rec.driver,
+        "role": role_str,
+        "evals": rec.evals,
+        "ok": rec.ok,
+        "errors": rec.errors,
+        "retry_evals": rec.retry_evals,
+        "max_error_streak": rec.max_error_streak,
+    });
+    if let Some(obj) = row.as_object_mut() {
+        if let Some(handle) = rec.handle.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("handle".into(), json!(handle));
+        }
+        if let Some(cid) = rec.channel_id.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("channel_id".into(), json!(cid));
+        }
+        if let Some(model) = rec.model.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("model".into(), json!(model));
+        }
+        if let Some(lang) = rec.language.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("language".into(), json!(lang));
+        }
+    }
+    append_monthly_jsonl(&base.join("session-eval-summary"), ts_secs, &row);
 }
 
 #[cfg(test)]
@@ -396,6 +461,154 @@ mod tests {
                         total_tokens: 10,
                         ..Default::default()
                     },
+                },
+            );
+            assert_eq!(std::fs::read_dir(outside_dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn session_eval_summary_jsonl_writes_schema_skips_zero_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        record_session_eval_summary(
+            Some(dir.path()),
+            SessionEvalSummaryRecord {
+                session_id: "sess_eval1",
+                handle: Some("worker-alpha"),
+                channel_id: Some("ch-34"),
+                driver: "pi",
+                model: Some("gpt-demo"),
+                role: AgentRole::Peer,
+                language: Some("python"),
+                evals: 7,
+                ok: 4,
+                errors: 3,
+                retry_evals: 3,
+                max_error_streak: 2,
+            },
+        );
+        record_session_eval_summary(
+            Some(dir.path()),
+            SessionEvalSummaryRecord {
+                session_id: "sess_eval2",
+                handle: None,
+                channel_id: None,
+                driver: "codex",
+                model: None,
+                role: AgentRole::Steward,
+                language: None,
+                evals: 2,
+                ok: 2,
+                errors: 0,
+                retry_evals: 0,
+                max_error_streak: 0,
+            },
+        );
+        // Zero evals must not write a row.
+        record_session_eval_summary(
+            Some(dir.path()),
+            SessionEvalSummaryRecord {
+                session_id: "sess_zero",
+                handle: Some("idle-peer"),
+                channel_id: Some("ch-34"),
+                driver: "agy",
+                model: Some("m"),
+                role: AgentRole::Peer,
+                language: Some("janet"),
+                evals: 0,
+                ok: 0,
+                errors: 0,
+                retry_evals: 0,
+                max_error_streak: 0,
+            },
+        );
+
+        assert!(!dir.path().join("session-usage").exists());
+        let summary_dir = dir.path().join("session-eval-summary");
+        let files: Vec<_> = std::fs::read_dir(&summary_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let text = std::fs::read_to_string(&files[0]).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+
+        assert!(lines[0]["timestamp"].as_u64().unwrap() > 1_000_000_000_000);
+        assert_eq!(lines[0]["session_id"], "sess_eval1");
+        assert_eq!(lines[0]["handle"], "worker-alpha");
+        assert_eq!(lines[0]["channel_id"], "ch-34");
+        assert_eq!(lines[0]["driver"], "pi");
+        assert_eq!(lines[0]["model"], "gpt-demo");
+        assert_eq!(lines[0]["role"], "peer");
+        assert_eq!(lines[0]["language"], "python");
+        assert_eq!(lines[0]["evals"], 7);
+        assert_eq!(lines[0]["ok"], 4);
+        assert_eq!(lines[0]["errors"], 3);
+        assert_eq!(lines[0]["retry_evals"], 3);
+        assert_eq!(lines[0]["max_error_streak"], 2);
+
+        assert_eq!(lines[1]["session_id"], "sess_eval2");
+        assert_eq!(lines[1]["role"], "steward");
+        assert!(lines[1].get("handle").is_none());
+        assert!(lines[1].get("channel_id").is_none());
+        assert!(lines[1].get("model").is_none());
+        assert!(lines[1].get("language").is_none());
+        assert_eq!(lines[1]["evals"], 2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let target = dir.path().join("outside-eval.txt");
+            std::fs::write(&target, "keep").unwrap();
+            std::fs::remove_file(&files[0]).unwrap();
+            std::os::unix::fs::symlink(&target, &files[0]).unwrap();
+            record_session_eval_summary(
+                Some(dir.path()),
+                SessionEvalSummaryRecord {
+                    session_id: "sess_sym",
+                    handle: None,
+                    channel_id: None,
+                    driver: "pi",
+                    model: None,
+                    role: AgentRole::Peer,
+                    language: Some("janet"),
+                    evals: 1,
+                    ok: 1,
+                    errors: 0,
+                    retry_evals: 0,
+                    max_error_streak: 0,
+                },
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+
+            let outside_dir = tempfile::tempdir().unwrap();
+            let sym_base = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(
+                outside_dir.path(),
+                sym_base.path().join("session-eval-summary"),
+            )
+            .unwrap();
+            record_session_eval_summary(
+                Some(sym_base.path()),
+                SessionEvalSummaryRecord {
+                    session_id: "sess_sym_dir",
+                    handle: None,
+                    channel_id: None,
+                    driver: "pi",
+                    model: None,
+                    role: AgentRole::Peer,
+                    language: Some("janet"),
+                    evals: 1,
+                    ok: 1,
+                    errors: 0,
+                    retry_evals: 0,
+                    max_error_streak: 0,
                 },
             );
             assert_eq!(std::fs::read_dir(outside_dir.path()).unwrap().count(), 0);
