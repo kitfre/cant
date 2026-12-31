@@ -4934,6 +4934,120 @@ async fn jj_repo_with_per_repo_config_id_boots_and_acquires_without_enotdir() {
 }
 
 #[tokio::test]
+async fn ignored_node_modules_release_and_reset_without_following_links() {
+    for kind in ["git", "no-colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+        let (f, r) = init(kind);
+        let runner = "crates/demo/runner";
+        fs::create_dir_all(r.join(runner)).unwrap();
+        put(&r.join(runner), ".gitignore", "node_modules/\n");
+        if kind == "git" {
+            cmd(&r, "git add .");
+            cmd(&r, "git commit -m runner");
+        } else {
+            cmd(&r, "jj commit -m runner");
+            cmd(&r, "jj bookmark move trunk --to @-");
+        }
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let deps = g.path.join(runner).join("node_modules");
+        fs::create_dir_all(deps.join(".bin")).unwrap();
+        fs::create_dir_all(deps.join("typescript/bin")).unwrap();
+        // Bun hardlinks the package from its store when on the same filesystem.
+        let store = f.dir.path().join("store");
+        fs::write(&store, "compiler").unwrap();
+        fs::hard_link(&store, deps.join("typescript/bin/tsc")).unwrap();
+        symlink("../typescript/bin/tsc", deps.join(".bin/tsc")).unwrap();
+        put(&g.path, "base", "change\n");
+        cmd(
+            &g.path,
+            if kind == "git" {
+                "git commit -am change"
+            } else {
+                "jj commit -m change"
+            },
+        );
+        let released = release(&pool, &g).await.unwrap();
+        ready(&released);
+        let reset = pool
+            .reset(g.slot_id.clone(), released.version, true)
+            .await
+            .unwrap();
+        assert_eq!(reset.state, SlotState::Idle);
+        assert!(!deps.exists());
+        assert_eq!(fs::read_to_string(&store).unwrap(), "compiler");
+        pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn node_modules_exception_rejects_escapes_and_unmanaged_links() {
+    let (f, r) = init("git");
+    put(&r, ".gitignore", "/ignored/node_modules/\n");
+    cmd(&r, "git commit -am ignore");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let deps = g.path.join("ignored/node_modules");
+    fs::create_dir_all(deps.join(".bin")).unwrap();
+    let outside = f.dir.path().join("outside");
+    let depth = deps
+        .join(".bin")
+        .strip_prefix(f.dir.path())
+        .unwrap()
+        .components()
+        .count();
+    let escape = PathBuf::from("../".repeat(depth)).join("outside");
+    fs::write(&outside, "untouched").unwrap();
+    let link = deps.join(".bin/escape");
+    symlink(&escape, &link).unwrap();
+    assert_eq!(fs::read_to_string(&link).unwrap(), "untouched");
+    assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+    assert_eq!(
+        dirty_reason(&pool.snapshot().repos[0].slots[0].state),
+        DirtyReason::Unsafe
+    );
+    fs::remove_file(&link).unwrap();
+    put(&deps, "file", "keep until validation succeeds");
+    symlink("file", deps.join("alias")).unwrap();
+    let unignored = g.path.join("node_modules");
+    fs::create_dir(&unignored).unwrap();
+    put(&unignored, "file", "not ignored");
+    for (path, target) in [
+        (link.clone(), outside.as_path()),
+        (link.clone(), escape.as_path()),
+        (link.clone(), Path::new("../missing")),
+        (link.clone(), Path::new("../alias")),
+        (link.clone(), Path::new("../alias/../file")),
+        (deps.join(".git"), Path::new("file")),
+        (deps.join(".jj"), Path::new("file")),
+        (unignored.join("link"), Path::new("file")),
+    ] {
+        symlink(target, &path).unwrap();
+        let version = pool.snapshot().repos[0].slots[0].version;
+        assert_eq!(
+            pool.reset(g.slot_id.clone(), version, true).await,
+            Err(PoolError::Unsafe),
+            "{path:?} -> {target:?}"
+        );
+        assert!(path.is_symlink());
+        assert!(deps.join("file").exists());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+        fs::remove_file(path).unwrap();
+    }
+    // Even a direct, in-tree link cannot use the exception once staged.
+    cmd(&g.path, "git add -f ignored/node_modules/alias");
+    let version = pool.snapshot().repos[0].slots[0].version;
+    assert_eq!(
+        pool.reset(g.slot_id.clone(), version, true).await,
+        Err(PoolError::Unsafe)
+    );
+    assert!(deps.join("alias").is_symlink());
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn blood_warm_cache_with_cas_hardlinks_lands_and_resets_safely() {
     for kind in ["git", "no-colocate"] {
         if kind == "no-colocate" && !jj_available() {

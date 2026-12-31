@@ -1302,15 +1302,133 @@ pub(super) async fn install_journaled(
     Ok(j.slot().overlay_manifest.clone())
 }
 
+// A dependency install isn't a warm cache: validate its entire contents on
+// observation and give reset the same, exact unlink plan. Bun may hardlink
+// every package file from a shared store. Never read or write those bytes.
+struct Worktree<'a> {
+    root: &'a File,
+    entries: &'a [OverlayEntry],
+    tracked: &'a Paths,
+}
+
+impl Worktree<'_> {
+    fn dependencies(
+        &self,
+        dir: &File,
+        path: &Path,
+    ) -> std::result::Result<Option<Removals>, PoolFailure> {
+        if !path.ends_with("node_modules")
+            || overlaps(self.entries, path)
+            || self.tracked.iter().any(|t| overlaps_path(t, path))
+            || !ignored_directory(self.root, path)?
+        {
+            return Ok(None);
+        }
+        let mut plan = Removals::new();
+        collect_dependencies(dir, path, &mut plan)?;
+        for (p, entry) in &plan {
+            if let StrayRemoval::Symlink(target) = entry {
+                check_dependency_link(path, p, target, &plan).map_err(|_| {
+                    PoolFailure::unsafe_path(
+                        p,
+                        "expected a relative link to a dependency in the same node_modules tree",
+                    )
+                })?;
+            }
+        }
+        Ok(Some(plan))
+    }
+}
+
+// Require a repository ignore rule for the directory itself, not just
+// individual ignored files or absence from the index. Use held dirs even
+// during reset, when the rest of the tree has not yet been validated.
+fn ignored_directory(root: &File, path: &Path) -> Result<bool> {
+    let mut rules = Vec::new();
+    for base in path.ancestors().skip(1) {
+        let ignore = base.join(".gitignore");
+        let Some(st) = stat_entry_nofollow(root, &ignore)? else {
+            continue;
+        };
+        ensure(
+            at::FileType::from_raw_mode(st.st_mode) == at::FileType::RegularFile
+                && st.st_nlink == 1,
+        )?;
+        let (dir, name) = parent(root, &ignore, false)?;
+        let file = open(&dir, name, OFlags::RDONLY)?;
+        let mut bytes = Vec::new();
+        safe(file.take(4 << 20).read_to_end(&mut bytes))?;
+        ensure(bytes.len() < 4 << 20)?;
+        rules.push((base.to_owned(), matcher(&bytes)?));
+    }
+    rules.reverse();
+    Ok(ignored(&rules, path, true))
+}
+
+fn collect_dependencies(
+    dir: &File,
+    path: &Path,
+    plan: &mut Removals,
+) -> std::result::Result<(), PoolFailure> {
+    let uid = unsafe { libc::geteuid() };
+    ensure(path.components().count() < 128 && safe(dir.metadata())?.uid() == uid)?;
+    plan.insert(path.to_owned(), StrayRemoval::Directory);
+    for name in names(dir)? {
+        let p = path.join(&name);
+        let st = safe(at::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW))?;
+        if valid(&p).is_err() || st.st_uid != uid {
+            return Err(PoolFailure::unsafe_path(
+                &p,
+                "invalid dependency path or owner",
+            ));
+        }
+        let entry = match at::FileType::from_raw_mode(st.st_mode) {
+            at::FileType::Directory => {
+                let child = open(dir, &name, OFlags::RDONLY | OFlags::DIRECTORY)?;
+                collect_dependencies(&child, &p, plan)?;
+                continue;
+            }
+            at::FileType::RegularFile => StrayRemoval::CacheFile,
+            at::FileType::Symlink if st.st_nlink == 1 => {
+                let target = safe(at::readlinkat(dir, &name, Vec::new()))?;
+                StrayRemoval::Symlink(PathBuf::from(safe(target.to_str())?))
+            }
+            _ => return Err(PoolFailure::unsafe_path(&p, "invalid dependency type")),
+        };
+        plan.insert(p, entry);
+    }
+    Ok(())
+}
+
+// Resolve against the no-follow inventory, not canonicalize or lexical
+// normalization: even a component immediately followed by '..' must be a
+// real directory. This rejects chains, dangling links and escape/re-entry.
+fn check_dependency_link(base: &Path, link: &Path, target: &Path, plan: &Removals) -> Result<()> {
+    let mut path = link.parent().ok_or(PoolError::Unsafe)?.to_owned();
+    for part in target.components() {
+        ensure(matches!(plan.get(&path), Some(StrayRemoval::Directory)))?;
+        match part {
+            Component::Normal(n) => path.push(n),
+            Component::CurDir => (),
+            Component::ParentDir => ensure(path != base && path.pop())?,
+            _ => return Err(PoolError::Unsafe),
+        }
+    }
+    ensure(matches!(
+        plan.get(&path),
+        Some(StrayRemoval::Directory | StrayRemoval::CacheFile)
+    ))
+}
+
 fn walk(
     dir: &File,
     path: &Path,
-    entries: &[OverlayEntry],
-    cache_disallowed: &Paths,
+    tree: &Worktree<'_>,
     mut known: Option<&mut Paths>,
     expected: Option<&Blobs>,
     h: &mut blake3::Hasher,
 ) -> std::result::Result<(), PoolFailure> {
+    let entries = tree.entries;
     if path.components().count() >= 128 {
         return Err(PoolFailure::unsafe_path(path, "path nesting exceeds limit"));
     }
@@ -1350,7 +1468,7 @@ fn walk(
         }
         if m.is_dir()
             && is_nested_cargo_cache_dir(&f, &p)
-            && !cache_disallowed.iter().any(|t| t.starts_with(&p))
+            && !tree.tracked.iter().any(|t| t.starts_with(&p))
             && !entries.iter().any(|e| e.path.starts_with(&p))
         {
             if m.uid() != unsafe { libc::geteuid() } {
@@ -1364,18 +1482,13 @@ fn walk(
         if valid(&p).is_err() {
             return Err(PoolFailure::unsafe_path(&p, "invalid workspace path"));
         }
+        if m.is_dir() && tree.dependencies(&f, &p)?.is_some() {
+            continue;
+        }
         hash_field(h, p.as_os_str().as_encoded_bytes());
         h.update(&m.mode().to_le_bytes());
         if m.is_dir() {
-            walk(
-                &f,
-                &p,
-                entries,
-                cache_disallowed,
-                known.as_deref_mut(),
-                expected,
-                h,
-            )?;
+            walk(&f, &p, tree, known.as_deref_mut(), expected, h)?;
         } else {
             if !m.is_file() {
                 return Err(PoolFailure::unsafe_path(
@@ -1861,10 +1974,13 @@ pub(super) async fn blocking_detailed<T: Send + 'static>(
         .map_err(|_| PoolFailure::new(PoolError::RecoveryRequired))?
 }
 
-#[derive(Clone, Copy)]
-struct StrayRemoval {
-    is_dir: bool,
-    allow_hardlink: bool,
+type Removals = BTreeMap<PathBuf, StrayRemoval>;
+
+enum StrayRemoval {
+    Directory,
+    File,
+    CacheFile,
+    Symlink(PathBuf),
 }
 
 struct ResetCachePlan {
@@ -1971,13 +2087,14 @@ async fn plan_reset_warm_caches(
 fn collect_stray_removals(
     dir: &File,
     path: &Path,
-    entries: &[OverlayEntry],
+    tree: &Worktree<'_>,
     protected: &Paths,
     caches: &ResetCachePlan,
     uid: u32,
     in_orphan_cache: bool,
-    removals: &mut BTreeMap<PathBuf, StrayRemoval>,
+    removals: &mut Removals,
 ) -> std::result::Result<(), PoolFailure> {
+    let entries = tree.entries;
     if path.components().count() >= 128 {
         return Err(PoolFailure::unsafe_path(path, "path nesting exceeds limit"));
     }
@@ -2019,16 +2136,8 @@ fn collect_stray_removals(
             {
                 let child = open(dir, &name, OFlags::RDONLY | OFlags::DIRECTORY)
                     .map_err(|_| PoolFailure::unsafe_path(&p, "cannot open directory safely"))?;
-                collect_stray_removals(
-                    &child, &p, entries, protected, caches, uid, true, removals,
-                )?;
-                removals.insert(
-                    p,
-                    StrayRemoval {
-                        is_dir: true,
-                        allow_hardlink: true,
-                    },
-                );
+                collect_stray_removals(&child, &p, tree, protected, caches, uid, true, removals)?;
+                removals.insert(p, StrayRemoval::Directory);
                 continue;
             }
         }
@@ -2053,16 +2162,8 @@ fn collect_stray_removals(
                 if caches.preserved.contains(&p) {
                     continue;
                 }
-                collect_stray_removals(
-                    &child, &p, entries, protected, caches, uid, true, removals,
-                )?;
-                removals.insert(
-                    p,
-                    StrayRemoval {
-                        is_dir: true,
-                        allow_hardlink: true,
-                    },
-                );
+                collect_stray_removals(&child, &p, tree, protected, caches, uid, true, removals)?;
+                removals.insert(p, StrayRemoval::Directory);
                 continue;
             }
         }
@@ -2083,10 +2184,16 @@ fn collect_stray_removals(
             at::FileType::Directory => {
                 let child = open(dir, &name, OFlags::RDONLY | OFlags::DIRECTORY)
                     .map_err(|_| PoolFailure::unsafe_path(&p, "cannot open directory safely"))?;
+                if !in_orphan_cache {
+                    if let Some(deps) = tree.dependencies(&child, &p)? {
+                        removals.extend(deps);
+                        continue;
+                    }
+                }
                 collect_stray_removals(
                     &child,
                     &p,
-                    entries,
+                    tree,
                     protected,
                     caches,
                     uid,
@@ -2100,13 +2207,7 @@ fn collect_stray_removals(
                         || entries.iter().any(|e| e.path.starts_with(&p))
                         || caches.preserved.iter().any(|c| c.starts_with(&p)));
                 if !has_protected {
-                    removals.insert(
-                        p,
-                        StrayRemoval {
-                            is_dir: true,
-                            allow_hardlink: in_orphan_cache,
-                        },
-                    );
+                    removals.insert(p, StrayRemoval::Directory);
                 }
             }
             at::FileType::RegularFile => {
@@ -2119,9 +2220,10 @@ fn collect_stray_removals(
                 if in_orphan_cache || !protected.contains(&p) {
                     removals.insert(
                         p,
-                        StrayRemoval {
-                            is_dir: false,
-                            allow_hardlink: in_orphan_cache,
+                        if in_orphan_cache {
+                            StrayRemoval::CacheFile
+                        } else {
+                            StrayRemoval::File
                         },
                     );
                 }
@@ -2165,10 +2267,16 @@ pub(super) async fn purge_stray_for_reset(
     blocking_detailed(move || {
         let uid = unsafe { libc::geteuid() };
         let mut removals = BTreeMap::new();
+        let mut tracked = caches.never_orphan_tracked.clone();
+        tracked.extend(protected.iter().cloned());
         collect_stray_removals(
             &root_fd,
             Path::new(""),
-            &entries,
+            &Worktree {
+                root: &root_fd,
+                entries: &entries,
+                tracked: &tracked,
+            },
             &protected,
             &caches,
             uid,
@@ -2176,7 +2284,7 @@ pub(super) async fn purge_stray_for_reset(
             &mut removals,
         )?;
         for (entry_path, removal) in removals.iter().rev() {
-            let resolved = if removal.allow_hardlink {
+            let resolved = if in_warm_cache(entry_path) {
                 parent_in_orphan_cache(&root_fd, entry_path)
             } else {
                 parent(&root_fd, entry_path, false)
@@ -2184,7 +2292,7 @@ pub(super) async fn purge_stray_for_reset(
             let (d, n) = resolved.map_err(|_| {
                 PoolFailure::unsafe_path(entry_path, "cannot resolve parent directory safely")
             })?;
-            if removal.is_dir {
+            if matches!(removal, StrayRemoval::Directory) {
                 match at::unlinkat(&d, n, AtFlags::REMOVEDIR) {
                     Ok(())
                     | Err(
@@ -2203,8 +2311,15 @@ pub(super) async fn purge_stray_for_reset(
                 let st = at::statat(&d, n, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| {
                     PoolFailure::unsafe_path(entry_path, "cannot re-verify stray file")
                 })?;
-                if at::FileType::from_raw_mode(st.st_mode) != at::FileType::RegularFile
-                    || (!removal.allow_hardlink && st.st_nlink != 1)
+                let kind = at::FileType::from_raw_mode(st.st_mode);
+                let valid_type = match removal {
+                    StrayRemoval::Symlink(target) => {
+                        kind == at::FileType::Symlink && link(&d, n, target).is_ok()
+                    }
+                    _ => kind == at::FileType::RegularFile,
+                };
+                if !valid_type
+                    || (!matches!(removal, StrayRemoval::CacheFile) && st.st_nlink != 1)
                     || st.st_uid != uid
                 {
                     return Err(PoolFailure::unsafe_path(
@@ -2313,8 +2428,11 @@ pub(super) async fn inventory_for_detailed(
         walk(
             &dest,
             Path::new(""),
-            &entries,
-            &cache_disallowed,
+            &Worktree {
+                root: &dest,
+                entries: &entries,
+                tracked: &cache_disallowed,
+            },
             (!matches!(mode, Inventory::BeforeSnapshot)).then_some(&mut known),
             expected.as_ref(),
             &mut h,
