@@ -341,7 +341,7 @@ async fn managed_rotation_preserves_caller_without_sid_fallback_or_discovery() {
     assert_ne!(old.workspace_id, ws.workspace_id);
     let (plan, contracts) = ws.snapshot_catalog(&Snapshot::default()).ok().unwrap();
     let ctx = ws.bind_catalog(plan, contracts, Default::default()).ctx;
-    for meta in [&old, &ctx.workspace] {
+    for meta in [&old, &ctx.execution().unwrap().workspace] {
         let (id, guard) = meta.managed_caller().unwrap();
         assert!(id == &launch && guard.same_epoch(&selected.scope));
         assert!(!json!(meta.snapshot()).to_string().contains(&launch.0));
@@ -459,7 +459,15 @@ async fn in_cell_stats_use_the_completed_frontier_until_dispatch_is_cancelled() 
         assert_eq!(stats["evaluations"], LAST.submission);
         assert!(stats["maxEvaluations"].is_null() && stats["maxSources"].is_null());
         drop(guard);
-        assert_eq!(ctx.workspace.snapshot().durability.as_deref(), Some("lost"));
+        assert_eq!(
+            ctx.execution()
+                .unwrap()
+                .workspace
+                .snapshot()
+                .durability
+                .as_deref(),
+            Some("lost")
+        );
         drop(ws);
         f.mgr.shutdown().await;
     }

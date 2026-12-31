@@ -170,8 +170,11 @@ enum Commands {
     Daemon(DaemonArgs),
     /// Run the stdio MCP server bridge
     Mcp {
-        /// Direct unbound Janet session on an already running daemon
-        #[arg(long, conflicts_with_all = ["driver", "background_tool"])]
+        /// Expose the REPL or only native control tools on a running daemon
+        #[arg(long, default_value = "repl", value_parser = ["repl", "native"])]
+        mode: String,
+        /// Direct unbound session on an already running daemon
+        #[arg(long, conflicts_with = "background_tool")]
         session: Option<String>,
         /// Disable capability namespaces or paths (repeatable, e.g. --disable web)
         #[arg(long = "disable")]
@@ -649,6 +652,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::Daemon(_) => unreachable!("handled in run_top"),
         Commands::Mcp {
+            mode,
             session,
             disable,
             driver,
@@ -656,6 +660,27 @@ async fn run(cli: Cli) -> Result<(), String> {
             background_tool,
         } => {
             require_local("mcp")?;
+            if mode == "native" {
+                if language.is_some() || background_tool {
+                    return Err(
+                        "--mode native cannot be combined with --language or --background-tool"
+                            .into(),
+                    );
+                }
+                return run_mcp_stdio(
+                    &socket,
+                    McpOptions {
+                        target: McpTarget::native(&socket, session)?,
+                        disabled_namespaces: merge_disabled(&cfg, disable),
+                        worker_driver: driver.unwrap_or_default(),
+                        enable_background_tool: false,
+                    },
+                )
+                .await;
+            }
+            if session.is_some() && driver.is_some() {
+                return Err("--session cannot be combined with --driver in REPL mode".into());
+            }
             let configured = guest::configured(&cfg)?;
             if session.is_some() || language == Some(GuestId::Janet) {
                 cfg.require_full_config(GuestId::Janet)?;
@@ -2238,8 +2263,8 @@ mod tests {
         args.validate(&cfg, data, config).unwrap();
     }
 
-    #[test]
-    fn language_flags_assert_a_guest_except_for_offline_render() {
+    #[tokio::test]
+    async fn language_flags_assert_a_guest_except_for_offline_render() {
         for command in ["mcp", "repl"] {
             let parse = |language| Cli::try_parse_from(["cant", command, "--language", language]);
             for guest in GuestId::ALL {
@@ -2253,9 +2278,14 @@ mod tests {
             ));
         }
         assert!(Cli::try_parse_from(["cant", "mcp", "--session", "demo"]).is_ok());
-        assert!(
-            Cli::try_parse_from(["cant", "mcp", "--session", "demo", "--driver", "agy"]).is_err()
-        );
+        // The session/driver conflict now depends on the mode, not just the flags.
+        for args in [
+            ["--session", "demo", "--driver", "agy"],
+            ["--mode", "native", "--language", "lua"],
+        ] {
+            let cli = Cli::try_parse_from(["cant", "mcp"].into_iter().chain(args)).unwrap();
+            assert!(run(cli).await.unwrap_err().contains("cannot be combined"));
+        }
         assert!(
             Cli::try_parse_from(["cant", "mcp", "--session", "demo", "--background-tool"]).is_err()
         );
@@ -2403,6 +2433,7 @@ mod tests {
         assert!(check_sub_llm_entry(&Commands::Ping, marker).is_err());
         assert!(check_sub_llm_entry(
             &Commands::Mcp {
+                mode: "repl".into(),
                 session: None,
                 disable: Vec::new(),
                 driver: None,

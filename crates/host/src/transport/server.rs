@@ -614,7 +614,9 @@ async fn handle_rpc(
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
-    let rollback = ReplySocketCleanup::from_response(&resp, outcome.pooled_start, &state.manager);
+    let rollback = outcome
+        .control_rollback
+        .or_else(|| ReplySocketCleanup::from_response(&resp, outcome.pooled_start, &state.manager));
     let guards = DeliveryGuards::new(outcome.ack, outcome.repl_response, rollback);
     let len = encoded.len();
     Response::builder()
@@ -1230,11 +1232,7 @@ async fn handle_ws_session(upgraded: Upgraded, state: Arc<ServerState>) {
                                     if let Some(guard) = idem_guard {
                                         guard.finish(&resp);
                                     }
-                                    let rollback = ReplySocketCleanup::from_response(
-                                        &resp,
-                                        outcome.pooled_start,
-                                        &st.manager,
-                                    );
+                                    let rollback = outcome.control_rollback.or_else(|| ReplySocketCleanup::from_response(&resp, outcome.pooled_start, &st.manager));
                                     let guards = DeliveryGuards::new(
                                         outcome.ack,
                                         outcome.repl_response,

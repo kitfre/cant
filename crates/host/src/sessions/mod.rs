@@ -1890,13 +1890,9 @@ impl SessionManager {
         let Some((language, channel_id)) = info else {
             return crate::usage_log::UsageAttribution::default();
         };
-        let channel_name = channel_id.as_deref().and_then(|cid| {
-            self.comms
-                .list_channels(None, true)
-                .into_iter()
-                .find(|c| c.id == cid)
-                .and_then(|c| c.name)
-        });
+        let channel_name = channel_id
+            .as_deref()
+            .and_then(|cid| self.usage_channel_name(cid));
         crate::usage_log::UsageAttribution {
             session_id: Some(session_id.to_string()),
             language: Some(language),
@@ -1905,64 +1901,12 @@ impl SessionManager {
         }
     }
 
-    pub(super) fn record_turn_usage(
-        &self,
-        session_id: &str,
-        turn_seq: u64,
-        driver: &str,
-        observed_model: Option<&str>,
-        usage: crate::usage_log::TurnTokenUsage,
-    ) {
-        if !usage.has_activity() {
-            return;
-        }
-        let Some(data_dir) = self.data_dir() else {
-            return;
-        };
-        let meta = {
-            let inner = self.inner.lock().unwrap();
-            inner.sessions.get(session_id).map(|entry| {
-                let lang = entry
-                    .repl_guest
-                    .map(|g| g.as_str().to_string())
-                    .unwrap_or_else(|| self.language.id.to_string());
-                let model = observed_model
-                    .filter(|m| !m.trim().is_empty())
-                    .map(ToString::to_string)
-                    .or_else(|| entry.summary.model.clone())
-                    .unwrap_or_default();
-                (
-                    entry.summary.role,
-                    model,
-                    lang,
-                    entry.summary.channel_id.clone(),
-                )
-            })
-        };
-        let Some((role, model, language, channel_id)) = meta else {
-            return;
-        };
-        let channel_name = channel_id.as_deref().and_then(|cid| {
-            self.comms
-                .list_channels(None, true)
-                .into_iter()
-                .find(|c| c.id == cid)
-                .and_then(|c| c.name)
-        });
-        crate::usage_log::record_session_usage(
-            Some(&data_dir),
-            crate::usage_log::SessionUsageRecord {
-                session_id,
-                turn_seq,
-                role,
-                driver,
-                model: &model,
-                language: &language,
-                channel_id: channel_id.as_deref(),
-                channel_name: channel_name.as_deref(),
-                usage,
-            },
-        );
+    fn usage_channel_name(&self, cid: &str) -> Option<String> {
+        self.comms
+            .list_channels(None, true)
+            .into_iter()
+            .find(|c| c.id == cid)
+            .and_then(|c| c.name)
     }
 
     pub async fn start_session(

@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlToolSpec {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
 /// Caller-supplied structured value projected as a top-level guest binding
 /// for stateless `DaemonRequest::EvalScript`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,6 +85,28 @@ pub enum DaemonRequest {
         key: WorkspaceKey,
         request: ReplRequest,
         workspace_id: String,
+    },
+    ControlTools {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch: Option<ReplLaunchId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default)]
+        disabled_namespaces: Vec<String>,
+    },
+    ControlCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch: Option<ReplLaunchId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default)]
+        disabled_namespaces: Vec<String>,
+        tool: String,
+        arguments: Value,
     },
     ListWorkspaces,
     ToolInfo {
@@ -956,6 +986,20 @@ pub enum DaemonResponse {
     SessionHistoryResp {
         session: SessionSummary,
         turns: Vec<SessionTurn>,
+    },
+    ControlTools {
+        tools: Vec<ControlToolSpec>,
+    },
+    ControlCall {
+        ok: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some_value"
+        )]
+        value: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     ToolInfo {
         name: String,

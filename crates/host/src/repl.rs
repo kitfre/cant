@@ -712,10 +712,12 @@ impl ReplWorkspace {
             file_coverage: Arc::clone(&self.file_coverage),
             outputs: Arc::clone(&self.outputs),
             pins: Arc::clone(&self.pins),
-            workspace: Arc::clone(&self.meta),
+            origin: crate::capability::CallOrigin::Execution(crate::capability::ExecutionContext {
+                workspace: Arc::clone(&self.meta),
+                bindings: projection,
+            }),
             catalog: Arc::clone(&self.catalog),
             extra_capabilities,
-            bindings: projection,
             jobs: Arc::clone(&self.jobs),
             comms: Arc::clone(&self.comms),
             sessions: Arc::clone(&self.sessions),
@@ -929,7 +931,13 @@ impl ReplWorkspace {
             (None, None)
         };
         let dispatch = self.bind_catalog(catalog, contracts, env);
-        let projection = Arc::clone(&dispatch.ctx.bindings);
+        let projection = Arc::clone(
+            &dispatch
+                .ctx
+                .execution()
+                .expect("execution dispatch")
+                .bindings,
+        );
         // Record only source, never the separate literal inputs. If this future is
         // cancelled, the runner is killed on drop and the attempt stays marked lost.
         if let (Some(id), Some(source)) = (submission_id, source) {
@@ -1942,10 +1950,12 @@ impl ReplManager {
             file_coverage: Arc::new(FileCoverageLedger::default()),
             outputs: Default::default(),
             pins: Default::default(),
-            workspace: meta,
+            origin: crate::capability::CallOrigin::Execution(crate::capability::ExecutionContext {
+                workspace: meta,
+                bindings: catalog.projection,
+            }),
             catalog: Arc::clone(&self.catalog),
             extra_capabilities: catalog.extra,
-            bindings: catalog.projection,
             jobs: Arc::clone(&self.jobs),
             comms: Arc::clone(&self.comms),
             sessions: Arc::clone(&self.sessions),
@@ -2134,7 +2144,7 @@ impl ReplManager {
         self.language.as_ref()
     }
 
-    pub fn catalog(&self) -> &CapabilityCatalog {
+    pub fn catalog(&self) -> &Arc<CapabilityCatalog> {
         &self.catalog
     }
 
@@ -3846,10 +3856,12 @@ mod tests {
             file_coverage: Arc::clone(&ws.file_coverage),
             outputs: Arc::clone(&ws.outputs),
             pins: Arc::clone(&ws.pins),
-            workspace: Arc::clone(&ws.meta),
+            origin: crate::capability::CallOrigin::Execution(crate::capability::ExecutionContext {
+                workspace: Arc::clone(&ws.meta),
+                bindings: ws.language.project(ws.catalog.metas()),
+            }),
             catalog: Arc::clone(&ws.catalog),
             extra_capabilities: vec![],
-            bindings: ws.language.project(ws.catalog.metas()),
             jobs: Arc::clone(&ws.jobs),
             comms: Arc::clone(&ws.comms),
             sessions: Arc::clone(&ws.sessions),

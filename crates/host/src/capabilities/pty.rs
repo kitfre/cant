@@ -154,14 +154,14 @@ impl Capability for Pty {
 
     fn delivery_rollback(&self, ctx: &CallContext, result: &Value) -> Option<DeliveryRollback> {
         let id = result.get("id")?.as_str()?.to_owned();
-        let workspace = ctx.workspace.clone();
+        let workspace = ctx.execution().ok()?.workspace.clone();
         Some(Box::new(move || {
             workspace.ptys.remove(&id);
         }))
     }
 
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, Error> {
-        let terminals = &ctx.workspace.ptys;
+        let terminals = &ctx.execution()?.workspace.ptys;
         let op = self.0.api_path[1].as_str();
         if op != "close"
             && is_path_disabled(&["system".into(), "exec".into()], &ctx.disabled_namespaces)

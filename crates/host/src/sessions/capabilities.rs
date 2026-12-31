@@ -303,7 +303,7 @@ impl Capability for SkillsList {
     async fn call(&self, ctx: &CallContext, _args: Value) -> Result<Value, CapabilityError> {
         let skills = ctx
             .sessions
-            .session_enabled_skills(&ctx.session_id, &ctx.cwd, ctx.workspace.language)
+            .session_enabled_skills(&ctx.session_id, &ctx.cwd, ctx.language())
             .map_err(|e| CapabilityError::exec("SkillError", e))?;
         Ok(Value::Array(
             skills
@@ -333,7 +333,7 @@ impl Capability for SkillsRead {
         let name = req_str(&args, "name", "skills/read")?;
         let skill = ctx
             .sessions
-            .read_session_skill(&ctx.session_id, &ctx.cwd, name, ctx.workspace.language)
+            .read_session_skill(&ctx.session_id, &ctx.cwd, name, ctx.language())
             .map_err(|e| CapabilityError::exec("SkillError", e))?;
         Ok(json!({
             "name": skill.name,

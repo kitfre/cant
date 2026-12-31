@@ -110,6 +110,7 @@ pub(super) fn valid_repl_selector(line: &str, target: ReplTarget<'_>) -> bool {
 }
 
 pub(crate) struct DispatchOutcome<'a> {
+    pub control_rollback: Option<ReplySocketCleanup>,
     pub response: DaemonResponse,
     pub ack: Option<TaskTrackerToken>,
     pub pooled_start: bool,
@@ -118,6 +119,7 @@ pub(crate) struct DispatchOutcome<'a> {
 }
 
 pub(crate) enum ReplySocketCleanup {
+    Control(crate::capability::DeliveryRollback),
     StopSession {
         manager: Arc<ReplManager>,
         session_id: String,
@@ -154,6 +156,7 @@ impl ReplySocketCleanup {
 
 pub(crate) async fn rollback_undelivered_response(cleanup: ReplySocketCleanup) {
     match cleanup {
+        ReplySocketCleanup::Control(rollback) => rollback(),
         ReplySocketCleanup::StopSession {
             manager,
             session_id,
@@ -214,7 +217,57 @@ pub(crate) async fn dispatch_rpc<'a>(
     )
     .then(|| manager.sessions().response_guard());
     let mut reply_socket = None;
+    let mut control_rollback = None;
+    let resolve = |sid, launch, cwd, disabled| {
+        crate::control::ControlTools::resolve(
+            manager.sessions(),
+            manager.catalog(),
+            sid,
+            launch,
+            cwd,
+            disabled,
+        )
+    };
     let resp = match req {
+        DaemonRequest::ControlTools {
+            session_id,
+            launch,
+            cwd,
+            disabled_namespaces,
+        } => match resolve(session_id, launch, cwd, disabled_namespaces) {
+            Ok(view) => DaemonResponse::ControlTools {
+                tools: view.specs(),
+            },
+            Err(message) => DaemonResponse::Error { message },
+        },
+        DaemonRequest::ControlCall {
+            session_id,
+            launch,
+            cwd,
+            disabled_namespaces,
+            tool,
+            arguments,
+        } => {
+            let result = match resolve(session_id, launch, cwd, disabled_namespaces) {
+                Ok(view) => view.call(&tool, arguments).await,
+                Err(message) => Err(message),
+            };
+            match result {
+                Ok((value, rollback)) => {
+                    control_rollback = rollback.map(ReplySocketCleanup::Control);
+                    DaemonResponse::ControlCall {
+                        ok: true,
+                        value: Some(value),
+                        error: None,
+                    }
+                }
+                Err(error) => DaemonResponse::ControlCall {
+                    ok: false,
+                    value: None,
+                    error: Some(error),
+                },
+            }
+        }
         DaemonRequest::Ping => DaemonResponse::Pong {
             version: env!("CARGO_PKG_VERSION").to_string(),
             pid: std::process::id(),
@@ -1343,6 +1396,7 @@ pub(crate) async fn dispatch_rpc<'a>(
         },
     };
     Some(DispatchOutcome {
+        control_rollback,
         response: resp,
         ack,
         pooled_start,

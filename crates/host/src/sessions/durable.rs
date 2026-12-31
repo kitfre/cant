@@ -116,6 +116,97 @@ impl SessionManager {
         resolve_guest(self.language, &self.additional_guests, pin)
     }
 
+    /// Resolve identity at the same live launch fence as managed execution. The
+    /// optional wire identity and cwd are assertions, never overrides.
+    pub(crate) fn control_context(
+        self: &std::sync::Arc<Self>,
+        catalog: &std::sync::Arc<crate::capability::CapabilityCatalog>,
+        sid: Option<String>,
+        launch: Option<ReplLaunchId>,
+        cwd: Option<String>,
+        disabled_namespaces: Vec<String>,
+    ) -> Result<
+        (
+            crate::capability::CallContext,
+            Option<cant_protocol::daemon::AgentRole>,
+        ),
+        String,
+    > {
+        use crate::capability::{CallContext, CallOrigin};
+        let (session_id, cwd, worker_driver, language, role) = if let Some(id) = &launch {
+            let sid = sid
+                .or_else(|| {
+                    self.inner
+                        .lock()
+                        .unwrap()
+                        .sessions
+                        .iter()
+                        .find_map(|(sid, entry)| {
+                            (entry.runtime.janet_launch.as_ref().map(|l| &l.id) == Some(id))
+                                .then(|| sid.clone())
+                        })
+                })
+                .ok_or("Stale managed REPL launch")?;
+            self.with_launch(&sid, id, |session, language, published| {
+                if cwd.as_deref().is_some_and(|c| c != published.cwd()) {
+                    return None;
+                }
+                if let Some(room) = &session.channel_id {
+                    self.comms
+                        .with_guest_policy_home(&sid, room, |_| Some(()))?;
+                } else if session.parent_session_id.is_some() {
+                    return None;
+                }
+                Some((
+                    sid.clone(),
+                    published.cwd().to_owned(),
+                    session.driver.clone(),
+                    language,
+                    Some(session.role),
+                ))
+            })?
+        } else {
+            let sid = sid.unwrap_or_else(|| "cli".into());
+            if sid.is_empty()
+                || sid.trim() != sid
+                || sid.len() > 512
+                || sid.chars().any(char::is_control)
+                || sid.starts_with("sess_")
+                || indirect(&sid)
+                || self.has_session(&sid)
+            {
+                return Err(
+                    "Invalid standalone control session; managed identities require a live launch"
+                        .into(),
+                );
+            }
+            let cwd = cwd.unwrap_or_else(|| "/".into());
+            if !Path::new(&cwd).is_absolute() || cwd.len() > 4096 || cwd.contains('\0') {
+                return Err("Expected an absolute control cwd".into());
+            }
+            (sid, cwd, String::new(), self.language, None)
+        };
+        Ok((
+            CallContext {
+                cwd: cwd.into(),
+                session_id,
+                worker_driver,
+                disabled_namespaces,
+                origin: CallOrigin::Control { launch, language },
+                catalog: catalog.clone(),
+                comms: self.comms.clone(),
+                jobs: self.jobs.clone(),
+                sessions: self.clone(),
+                env: Default::default(),
+                file_coverage: Default::default(),
+                outputs: Default::default(),
+                pins: Default::default(),
+                extra_capabilities: vec![],
+            },
+            role,
+        ))
+    }
+
     pub(crate) fn managed_launch_language(
         &self,
         sid: &str,

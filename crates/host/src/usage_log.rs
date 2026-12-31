@@ -91,6 +91,14 @@ pub struct UsageAttribution {
     pub channel_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RotationReason {
+    Usage,
+    Compacted,
+    Manual,
+}
+
 /// One completed managed-session turn record for `<data_dir>/session-usage/YYYY-MM.jsonl`.
 #[derive(Debug, Clone)]
 pub struct SessionUsageRecord<'a> {
@@ -103,6 +111,14 @@ pub struct SessionUsageRecord<'a> {
     pub channel_id: Option<&'a str>,
     pub channel_name: Option<&'a str>,
     pub usage: TurnTokenUsage,
+    pub handle_turn: Option<u64>,
+    pub rotated: Option<RotationReason>,
+    pub context_tokens: Option<u64>,
+    pub context_percent: Option<f64>,
+    pub tool_calls: Option<u32>,
+    pub tool_errors: Option<u32>,
+    pub turn_ms: Option<u64>,
+    pub tool_ms: Option<u64>,
 }
 
 /// Privacy-safe per-session REPL evaluation efficacy summary appended to
@@ -176,14 +192,39 @@ pub fn append_monthly_jsonl(dir: &Path, unix_secs: u64, row: &Value) {
 /// Best-effort append of one managed-session turn usage row to
 /// `<data_dir>/session-usage/YYYY-MM.jsonl`.
 pub fn record_session_usage(data_dir: Option<&Path>, rec: SessionUsageRecord<'_>) {
-    let Some(base) = data_dir else {
-        return;
-    };
+    drop(pending_session_usage(data_dir, rec));
+}
+
+/// Capture attribution before failover or removal. Every exit appends exactly once,
+/// even if the finalization future is dropped before the rotation decision.
+pub(crate) struct PendingSessionUsage {
+    dir: std::path::PathBuf,
+    ts: u64,
+    row: Value,
+}
+
+impl PendingSessionUsage {
+    pub(crate) fn rotated(&mut self, reason: RotationReason) {
+        self.row["rotated"] = json!(reason);
+    }
+}
+
+impl Drop for PendingSessionUsage {
+    fn drop(&mut self) {
+        append_monthly_jsonl(&self.dir, self.ts, &self.row);
+    }
+}
+
+pub(crate) fn pending_session_usage(
+    data_dir: Option<&Path>,
+    rec: SessionUsageRecord<'_>,
+) -> Option<PendingSessionUsage> {
+    let base = data_dir?;
     if !rec.usage.has_activity() {
-        return;
+        return None;
     }
     let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
-        return;
+        return None;
     };
     let ts = now.as_secs();
     let role_str = match rec.role {
@@ -195,6 +236,15 @@ pub fn record_session_usage(data_dir: Option<&Path>, rec: SessionUsageRecord<'_>
         "timestamp": ts,
         "session_id": rec.session_id,
         "turn_seq": rec.turn_seq,
+        "handle_turn": rec.handle_turn,
+        "rotated": rec.rotated,
+        "context_tokens": rec.context_tokens,
+        "context_percent": rec.context_percent,
+        "tool_calls": rec.tool_calls,
+        "tool_errors": rec.tool_errors,
+        "turn_ms": rec.turn_ms,
+        "tool_ms": rec.tool_ms,
+
         "role": role_str,
         "driver": rec.driver,
         "model": rec.model,
@@ -219,7 +269,14 @@ pub fn record_session_usage(data_dir: Option<&Path>, rec: SessionUsageRecord<'_>
             obj.insert("cost".into(), json!({ "total": total }));
         }
     }
-    append_monthly_jsonl(&base.join("session-usage"), ts, &row);
+    row.as_object_mut()
+        .unwrap()
+        .retain(|_, value| !value.is_null());
+    Some(PendingSessionUsage {
+        dir: base.join("session-usage"),
+        ts,
+        row,
+    })
 }
 
 /// Best-effort append of one privacy-safe REPL evaluation efficacy summary row to
@@ -323,6 +380,14 @@ mod tests {
         record_session_usage(
             Some(dir.path()),
             SessionUsageRecord {
+                handle_turn: None,
+                rotated: None,
+                context_tokens: None,
+                context_percent: None,
+                tool_calls: None,
+                tool_errors: None,
+                turn_ms: None,
+                tool_ms: None,
                 session_id: "sess_demo1",
                 turn_seq: 3,
                 role: AgentRole::Peer,
@@ -346,6 +411,14 @@ mod tests {
         record_session_usage(
             Some(dir.path()),
             SessionUsageRecord {
+                handle_turn: None,
+                rotated: None,
+                context_tokens: None,
+                context_percent: None,
+                tool_calls: None,
+                tool_errors: None,
+                turn_ms: None,
+                tool_ms: None,
                 session_id: "sess_demo2",
                 turn_seq: 1,
                 role: AgentRole::Steward,
@@ -369,6 +442,14 @@ mod tests {
         record_session_usage(
             Some(dir.path()),
             SessionUsageRecord {
+                handle_turn: None,
+                rotated: None,
+                context_tokens: None,
+                context_percent: None,
+                tool_calls: None,
+                tool_errors: None,
+                turn_ms: None,
+                tool_ms: None,
                 session_id: "sess_zero",
                 turn_seq: 1,
                 role: AgentRole::Peer,
@@ -425,6 +506,14 @@ mod tests {
             record_session_usage(
                 Some(dir.path()),
                 SessionUsageRecord {
+                    handle_turn: None,
+                    rotated: None,
+                    context_tokens: None,
+                    context_percent: None,
+                    tool_calls: None,
+                    tool_errors: None,
+                    turn_ms: None,
+                    tool_ms: None,
                     session_id: "sess_sym",
                     turn_seq: 1,
                     role: AgentRole::Peer,
@@ -449,6 +538,14 @@ mod tests {
             record_session_usage(
                 Some(sym_base.path()),
                 SessionUsageRecord {
+                    handle_turn: None,
+                    rotated: None,
+                    context_tokens: None,
+                    context_percent: None,
+                    tool_calls: None,
+                    tool_errors: None,
+                    turn_ms: None,
+                    tool_ms: None,
                     session_id: "sess_sym_dir",
                     turn_seq: 1,
                     role: AgentRole::Peer,

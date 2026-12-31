@@ -3,6 +3,7 @@ pub mod capabilities;
 pub mod capability;
 pub mod comms;
 pub mod config;
+mod control;
 pub mod daemon;
 mod driver_io;
 pub mod executor;

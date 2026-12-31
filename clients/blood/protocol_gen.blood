@@ -269,6 +269,13 @@ pub enum ContextUsageSource {
 }
 
 @derive(std.Json)
+pub struct ControlToolSpec {
+    description: str,
+    input_schema: std.json.Value,
+    name: str,
+}
+
+@derive(std.Json)
 @std.Json(tag: "op")
 pub enum ConversationRequest {
     @std.Json(rename: "history_page") HistoryPage {
@@ -438,6 +445,20 @@ pub enum DaemonRequest {
         key: WorkspaceKey,
         request: ReplRequest,
         workspace_id: str,
+    },
+    ControlTools {
+        cwd: Option<str> = .None,
+        disabled_namespaces: Vec<str> = [],
+        launch: Option<ReplLaunchId> = .None,
+        session_id: Option<str> = .None,
+    },
+    ControlCall {
+        arguments: std.json.Value,
+        cwd: Option<str> = .None,
+        disabled_namespaces: Vec<str> = [],
+        launch: Option<ReplLaunchId> = .None,
+        session_id: Option<str> = .None,
+        tool: str,
     },
     ListWorkspaces,
     ToolInfo {
@@ -860,7 +881,26 @@ priv enum DaemonRequestChunk0 {
         request: ReplRequest,
         workspace_id: str,
     },
+    @std.Json(rename: "control_tools") ControlTools {
+        @std.Json(omit_empty) cwd: Option<str> = .None,
+        disabled_namespaces: Vec<str> = [],
+        @std.Json(omit_empty) launch: Option<ReplLaunchId> = .None,
+        @std.Json(omit_empty) session_id: Option<str> = .None,
+    },
+    @std.Json(rename: "control_call") ControlCall {
+        arguments: std.json.Value,
+        @std.Json(omit_empty) cwd: Option<str> = .None,
+        disabled_namespaces: Vec<str> = [],
+        @std.Json(omit_empty) launch: Option<ReplLaunchId> = .None,
+        @std.Json(omit_empty) session_id: Option<str> = .None,
+        tool: str,
+    },
     @std.Json(rename: "list_workspaces") ListWorkspaces,
+}
+
+@derive(std.Json)
+@std.Json(tag: "type")
+priv enum DaemonRequestChunk1 {
     @std.Json(rename: "tool_info") ToolInfo {
         disabled_namespaces: Vec<str> = [],
         language: str = "janet",
@@ -869,11 +909,6 @@ priv enum DaemonRequestChunk0 {
     @std.Json(rename: "list_jobs") ListJobs {
         @std.Json(omit_empty) session_id: Option<str> = .None,
     },
-}
-
-@derive(std.Json)
-@std.Json(tag: "type")
-priv enum DaemonRequestChunk1 {
     @std.Json(rename: "job_tail") JobTail {
         id: str,
         max_bytes: u64 = 16384,
@@ -952,6 +987,11 @@ priv enum DaemonRequestChunk1 {
         @std.Json(omit_empty) topic: Option<str> = .None,
         @std.Json(omit_empty) workspaces: Vec<ChannelWorkspace> = [],
     },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type")
+priv enum DaemonRequestChunk2 {
     @std.Json(rename: "channel_set_prompts") ChannelSetPrompts {
         channel: str,
         @std.Json(omit_empty) prompts: Option<RoomPrompts> = .None,
@@ -963,11 +1003,6 @@ priv enum DaemonRequestChunk1 {
         path: str,
         @std.Json(omit_empty) session_id: Option<str> = .None,
     },
-}
-
-@derive(std.Json)
-@std.Json(tag: "type")
-priv enum DaemonRequestChunk2 {
     @std.Json(rename: "channel_remove_workspace") ChannelRemoveWorkspace {
         channel: str,
         path: str,
@@ -1036,16 +1071,16 @@ priv enum DaemonRequestChunk2 {
         channel: str,
         @std.Json(omit_empty) session_id: Option<str> = .None,
     },
-    @std.Json(rename: "search_messages") SearchMessages {
-        @std.Json(omit_empty) limit: Option<u64> = .None,
-        query: str,
-    },
-    @std.Json(rename: "storage_status") StorageStatus,
 }
 
 @derive(std.Json)
 @std.Json(tag: "type")
 priv enum DaemonRequestChunk3 {
+    @std.Json(rename: "search_messages") SearchMessages {
+        @std.Json(omit_empty) limit: Option<u64> = .None,
+        query: str,
+    },
+    @std.Json(rename: "storage_status") StorageStatus,
     @std.Json(rename: "storage_gc") StorageGc {
         dry_run: bool = false,
     },
@@ -1112,6 +1147,11 @@ priv enum DaemonRequestChunk3 {
     @std.Json(rename: "session_stop") SessionStop {
         session_id: str,
     },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type")
+priv enum DaemonRequestChunk4 {
     @std.Json(rename: "session_remove") SessionRemove {
         session_id: str,
     },
@@ -1119,11 +1159,6 @@ priv enum DaemonRequestChunk3 {
         retry_interrupted: bool = false,
         session_id: str,
     },
-}
-
-@derive(std.Json)
-@std.Json(tag: "type")
-priv enum DaemonRequestChunk4 {
     @std.Json(rename: "list_sessions") ListSessions,
     @std.Json(rename: "session_history") SessionHistory {
         session_id: str,
@@ -1207,6 +1242,11 @@ priv enum DaemonRequestChunk4 {
         session_id: str,
         @std.Json(omit_empty) worker_driver: Option<str> = .None,
     },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type")
+priv enum DaemonRequestChunk5 {
     @std.Json(rename: "update_managed_capabilities_v1") UpdateManagedCapabilitiesV1 {
         capabilities: Vec<ExternalCapabilitySpec>,
         revision: u64,
@@ -1215,11 +1255,6 @@ priv enum DaemonRequestChunk4 {
         capabilities: Vec<ExternalCapabilitySpec>,
         @std.Json(omit_empty) workbench_skills: Option<Vec<str>> = .None,
     },
-}
-
-@derive(std.Json)
-@std.Json(tag: "type")
-priv enum DaemonRequestChunk5 {
     @std.Json(rename: "request_daemon_restart") RequestDaemonRestart {
         @std.Json(omit_empty) drain_timeout_secs: Option<u64> = .None,
         @std.Json(omit_empty) reason: Option<str> = .None,
@@ -1269,9 +1304,11 @@ impl std.Json for DaemonRequest {
             .CheckAgyLaunchV1 { cwd, launch, session_id } => std.Json.to_json(DaemonRequestChunk0.CheckAgyLaunchV1 { cwd, launch, session_id }, mut out, mut at),
             .CheckManagedLaunchV1 { cwd, driver, launch, session_id } => std.Json.to_json(DaemonRequestChunk0.CheckManagedLaunchV1 { cwd, driver, launch, session_id }, mut out, mut at),
             .ReplAttached { key, request, workspace_id } => std.Json.to_json(DaemonRequestChunk0.ReplAttached { key, request, workspace_id }, mut out, mut at),
+            .ControlTools { cwd, disabled_namespaces, launch, session_id } => std.Json.to_json(DaemonRequestChunk0.ControlTools { cwd, disabled_namespaces, launch, session_id }, mut out, mut at),
+            .ControlCall { arguments, cwd, disabled_namespaces, launch, session_id, tool } => std.Json.to_json(DaemonRequestChunk0.ControlCall { arguments, cwd, disabled_namespaces, launch, session_id, tool }, mut out, mut at),
             .ListWorkspaces => std.Json.to_json(DaemonRequestChunk0.ListWorkspaces, mut out, mut at),
-            .ToolInfo { disabled_namespaces, language, session_id } => std.Json.to_json(DaemonRequestChunk0.ToolInfo { disabled_namespaces, language, session_id }, mut out, mut at),
-            .ListJobs { session_id } => std.Json.to_json(DaemonRequestChunk0.ListJobs { session_id }, mut out, mut at),
+            .ToolInfo { disabled_namespaces, language, session_id } => std.Json.to_json(DaemonRequestChunk1.ToolInfo { disabled_namespaces, language, session_id }, mut out, mut at),
+            .ListJobs { session_id } => std.Json.to_json(DaemonRequestChunk1.ListJobs { session_id }, mut out, mut at),
             .JobTail { id, max_bytes, session_id } => std.Json.to_json(DaemonRequestChunk1.JobTail { id, max_bytes, session_id }, mut out, mut at),
             .StartScriptJob { args, cwd, env, notify, script, session_id } => std.Json.to_json(DaemonRequestChunk1.StartScriptJob { args, cwd, env, notify, script, session_id }, mut out, mut at),
             .CancelJob { id, session_id } => std.Json.to_json(DaemonRequestChunk1.CancelJob { id, session_id }, mut out, mut at),
@@ -1285,8 +1322,8 @@ impl std.Json for DaemonRequest {
             .ChannelSend { body, cwd, handle, reply_capabilities, session_id, target } => std.Json.to_json(DaemonRequestChunk1.ChannelSend { body, cwd, handle, reply_capabilities, session_id, target }, mut out, mut at),
             .ChannelOpenPrivate { cwd, ephemeral, group, handle, name, prompts, session_id, workspaces } => std.Json.to_json(DaemonRequestChunk1.ChannelOpenPrivate { cwd, ephemeral: if ephemeral { .Some(true) } else { .None }, group, handle, name, prompts, session_id, workspaces }, mut out, mut at),
             .ChannelOpen { cwd, ephemeral, group, handle, message, name, prompts, session_id, topic, workspaces } => std.Json.to_json(DaemonRequestChunk1.ChannelOpen { cwd, ephemeral: if ephemeral { .Some(true) } else { .None }, group, handle, message, name, prompts, session_id, topic, workspaces }, mut out, mut at),
-            .ChannelSetPrompts { channel, prompts, session_id } => std.Json.to_json(DaemonRequestChunk1.ChannelSetPrompts { channel, prompts, session_id }, mut out, mut at),
-            .ChannelAddWorkspace { channel, label, path, session_id } => std.Json.to_json(DaemonRequestChunk1.ChannelAddWorkspace { channel, label, path, session_id }, mut out, mut at),
+            .ChannelSetPrompts { channel, prompts, session_id } => std.Json.to_json(DaemonRequestChunk2.ChannelSetPrompts { channel, prompts, session_id }, mut out, mut at),
+            .ChannelAddWorkspace { channel, label, path, session_id } => std.Json.to_json(DaemonRequestChunk2.ChannelAddWorkspace { channel, label, path, session_id }, mut out, mut at),
             .ChannelRemoveWorkspace { channel, path, session_id } => std.Json.to_json(DaemonRequestChunk2.ChannelRemoveWorkspace { channel, path, session_id }, mut out, mut at),
             .ChannelSetWorkspaces { channel_id, expected_workspaces_rev, session_id, workspaces } => std.Json.to_json(DaemonRequestChunk2.ChannelSetWorkspaces { channel_id, expected_workspaces_rev, session_id, workspaces }, mut out, mut at),
             .ChannelBouncePreview { channel_id } => std.Json.to_json(DaemonRequestChunk2.ChannelBouncePreview { channel_id }, mut out, mut at),
@@ -1300,8 +1337,8 @@ impl std.Json for DaemonRequest {
             .ChannelReset { channel_id, session_id } => std.Json.to_json(DaemonRequestChunk2.ChannelReset { channel_id, session_id }, mut out, mut at),
             .ChannelResetKeeping { channel_id, keep_key, session_id } => std.Json.to_json(DaemonRequestChunk2.ChannelResetKeeping { channel_id, keep_key, session_id }, mut out, mut at),
             .ChannelArchive { archived, channel, session_id } => std.Json.to_json(DaemonRequestChunk2.ChannelArchive { archived, channel, session_id }, mut out, mut at),
-            .SearchMessages { limit, query } => std.Json.to_json(DaemonRequestChunk2.SearchMessages { limit, query }, mut out, mut at),
-            .StorageStatus => std.Json.to_json(DaemonRequestChunk2.StorageStatus, mut out, mut at),
+            .SearchMessages { limit, query } => std.Json.to_json(DaemonRequestChunk3.SearchMessages { limit, query }, mut out, mut at),
+            .StorageStatus => std.Json.to_json(DaemonRequestChunk3.StorageStatus, mut out, mut at),
             .StorageGc { dry_run } => std.Json.to_json(DaemonRequestChunk3.StorageGc { dry_run }, mut out, mut at),
             .SessionStart { channel, cwd, driver, guest, handle, model, parent_session_id, role, system_prompt, workbench_skills } => std.Json.to_json(DaemonRequestChunk3.SessionStart { channel, cwd, driver, guest, handle, model, parent_session_id, role, system_prompt, workbench_skills }, mut out, mut at),
             .SessionStartPooled { channel, cwd, driver, guest, handle, model, parent_session_id, role, system_prompt, workbench_skills, workspace } => std.Json.to_json(DaemonRequestChunk3.SessionStartPooled { channel, cwd, driver, guest, handle, model, parent_session_id, role, system_prompt, workbench_skills, workspace }, mut out, mut at),
@@ -1315,8 +1352,8 @@ impl std.Json for DaemonRequest {
             .SessionReset { session_id } => std.Json.to_json(DaemonRequestChunk3.SessionReset { session_id }, mut out, mut at),
             .ModelsList { refresh } => std.Json.to_json(DaemonRequestChunk3.ModelsList { refresh }, mut out, mut at),
             .SessionStop { session_id } => std.Json.to_json(DaemonRequestChunk3.SessionStop { session_id }, mut out, mut at),
-            .SessionRemove { session_id } => std.Json.to_json(DaemonRequestChunk3.SessionRemove { session_id }, mut out, mut at),
-            .SessionResume { retry_interrupted, session_id } => std.Json.to_json(DaemonRequestChunk3.SessionResume { retry_interrupted, session_id }, mut out, mut at),
+            .SessionRemove { session_id } => std.Json.to_json(DaemonRequestChunk4.SessionRemove { session_id }, mut out, mut at),
+            .SessionResume { retry_interrupted, session_id } => std.Json.to_json(DaemonRequestChunk4.SessionResume { retry_interrupted, session_id }, mut out, mut at),
             .ListSessions => std.Json.to_json(DaemonRequestChunk4.ListSessions, mut out, mut at),
             .SessionHistory { session_id } => std.Json.to_json(DaemonRequestChunk4.SessionHistory { session_id }, mut out, mut at),
             .SessionActivities { limit, session_id } => std.Json.to_json(DaemonRequestChunk4.SessionActivities { limit, session_id }, mut out, mut at),
@@ -1330,8 +1367,8 @@ impl std.Json for DaemonRequest {
             .RoomEnvCompareAndSet { channel, doc, expected_rev, name, session_id, shared, value } => std.Json.to_json(DaemonRequestChunk4.RoomEnvCompareAndSet { channel, doc, expected_rev, name, session_id, shared, value }, mut out, mut at),
             .AttachAdapter { adapter_id, capabilities, guest_policy_v1, private_room_aware, rotation_policy_v1, scope, session_id, workbench_skills, worker_driver } => std.Json.to_json(DaemonRequestChunk4.AttachAdapter { adapter_id, capabilities, guest_policy_v1: if guest_policy_v1 { .Some(true) } else { .None }, private_room_aware, rotation_policy_v1: if rotation_policy_v1 { .Some(true) } else { .None }, scope, session_id, workbench_skills, worker_driver }, mut out, mut at),
             .AttachManagedV1 { adapter_id, capabilities, launch, private_room_aware, scope, session_id, worker_driver } => std.Json.to_json(DaemonRequestChunk4.AttachManagedV1 { adapter_id, capabilities, launch, private_room_aware, scope, session_id, worker_driver }, mut out, mut at),
-            .UpdateManagedCapabilitiesV1 { capabilities, revision } => std.Json.to_json(DaemonRequestChunk4.UpdateManagedCapabilitiesV1 { capabilities, revision }, mut out, mut at),
-            .UpdateCapabilities { capabilities, workbench_skills } => std.Json.to_json(DaemonRequestChunk4.UpdateCapabilities { capabilities, workbench_skills }, mut out, mut at),
+            .UpdateManagedCapabilitiesV1 { capabilities, revision } => std.Json.to_json(DaemonRequestChunk5.UpdateManagedCapabilitiesV1 { capabilities, revision }, mut out, mut at),
+            .UpdateCapabilities { capabilities, workbench_skills } => std.Json.to_json(DaemonRequestChunk5.UpdateCapabilities { capabilities, workbench_skills }, mut out, mut at),
             .RequestDaemonRestart { drain_timeout_secs, reason, session_id } => std.Json.to_json(DaemonRequestChunk5.RequestDaemonRestart { drain_timeout_secs, reason, session_id }, mut out, mut at),
             .BackendSettings { channel_id } => std.Json.to_json(DaemonRequestChunk5.BackendSettings { channel_id }, mut out, mut at),
             .SetBackend { change, channel_id, revision } => std.Json.to_json(DaemonRequestChunk5.SetBackend { change, channel_id, revision }, mut out, mut at),
@@ -1348,7 +1385,7 @@ impl std.Json for DaemonRequest {
         let pos = at
         let header: DaemonRequestTag = std.Json.from_json_at(bytes, mut pos, depth)?
         match header.kind {
-            "mount_prelude" | "list_preludes" | "unmount_prelude" | "skills" | "ping" | "status" | "repl" | "repl_room_v1" | "repl_managed_v1" | "check_agy_launch_v1" | "check_managed_launch_v1" | "repl_attached" | "list_workspaces" | "tool_info" | "list_jobs" => {
+            "mount_prelude" | "list_preludes" | "unmount_prelude" | "skills" | "ping" | "status" | "repl" | "repl_room_v1" | "repl_managed_v1" | "check_agy_launch_v1" | "check_managed_launch_v1" | "repl_attached" | "control_tools" | "control_call" | "list_workspaces" => {
                 let payload: DaemonRequestChunk0 = std.Json.from_json_at(bytes, mut at, depth)?
                 match move payload {
                     .MountPrelude { exports, language, name, preview_kinds, source } => .MountPrelude { exports, language, name, preview_kinds, source },
@@ -1363,14 +1400,16 @@ impl std.Json for DaemonRequest {
                     .CheckAgyLaunchV1 { cwd, launch, session_id } => .CheckAgyLaunchV1 { cwd, launch, session_id },
                     .CheckManagedLaunchV1 { cwd, driver, launch, session_id } => .CheckManagedLaunchV1 { cwd, driver, launch, session_id },
                     .ReplAttached { key, request, workspace_id } => .ReplAttached { key, request, workspace_id },
+                    .ControlTools { cwd, disabled_namespaces, launch, session_id } => .ControlTools { cwd, disabled_namespaces, launch, session_id },
+                    .ControlCall { arguments, cwd, disabled_namespaces, launch, session_id, tool } => .ControlCall { arguments, cwd, disabled_namespaces, launch, session_id, tool },
                     .ListWorkspaces => .ListWorkspaces,
-                    .ToolInfo { disabled_namespaces, language, session_id } => .ToolInfo { disabled_namespaces, language, session_id },
-                    .ListJobs { session_id } => .ListJobs { session_id },
                 }
             },
-            "job_tail" | "start_script_job" | "cancel_job" | "dismiss_notice" | "drain_notices" | "list_peers" | "list_channels" | "conversation" | "channel_read" | "channel_forget" | "channel_send" | "channel_open_private" | "channel_open" | "channel_set_prompts" | "channel_add_workspace" => {
+            "tool_info" | "list_jobs" | "job_tail" | "start_script_job" | "cancel_job" | "dismiss_notice" | "drain_notices" | "list_peers" | "list_channels" | "conversation" | "channel_read" | "channel_forget" | "channel_send" | "channel_open_private" | "channel_open" => {
                 let payload: DaemonRequestChunk1 = std.Json.from_json_at(bytes, mut at, depth)?
                 match move payload {
+                    .ToolInfo { disabled_namespaces, language, session_id } => .ToolInfo { disabled_namespaces, language, session_id },
+                    .ListJobs { session_id } => .ListJobs { session_id },
                     .JobTail { id, max_bytes, session_id } => .JobTail { id, max_bytes, session_id },
                     .StartScriptJob { args, cwd, env, notify, script, session_id } => .StartScriptJob { args, cwd, env, notify, script, session_id },
                     .CancelJob { id, session_id } => .CancelJob { id, session_id },
@@ -1384,13 +1423,13 @@ impl std.Json for DaemonRequest {
                     .ChannelSend { body, cwd, handle, reply_capabilities, session_id, target } => .ChannelSend { body, cwd, handle, reply_capabilities, session_id, target },
                     .ChannelOpenPrivate { cwd, ephemeral, group, handle, name, prompts, session_id, workspaces } => .ChannelOpenPrivate { cwd, ephemeral: ephemeral ?? false, group, handle, name, prompts, session_id, workspaces },
                     .ChannelOpen { cwd, ephemeral, group, handle, message, name, prompts, session_id, topic, workspaces } => .ChannelOpen { cwd, ephemeral: ephemeral ?? false, group, handle, message, name, prompts, session_id, topic, workspaces },
-                    .ChannelSetPrompts { channel, prompts, session_id } => .ChannelSetPrompts { channel, prompts, session_id },
-                    .ChannelAddWorkspace { channel, label, path, session_id } => .ChannelAddWorkspace { channel, label, path, session_id },
                 }
             },
-            "channel_remove_workspace" | "channel_set_workspaces" | "channel_bounce_preview" | "channel_bounce" | "channel_set_workbench_skills" | "channel_update" | "channel_close" | "channel_pin" | "channel_delete" | "channel_delete_ephemeral" | "channel_reset" | "channel_reset_keeping" | "channel_archive" | "search_messages" | "storage_status" => {
+            "channel_set_prompts" | "channel_add_workspace" | "channel_remove_workspace" | "channel_set_workspaces" | "channel_bounce_preview" | "channel_bounce" | "channel_set_workbench_skills" | "channel_update" | "channel_close" | "channel_pin" | "channel_delete" | "channel_delete_ephemeral" | "channel_reset" | "channel_reset_keeping" | "channel_archive" => {
                 let payload: DaemonRequestChunk2 = std.Json.from_json_at(bytes, mut at, depth)?
                 match move payload {
+                    .ChannelSetPrompts { channel, prompts, session_id } => .ChannelSetPrompts { channel, prompts, session_id },
+                    .ChannelAddWorkspace { channel, label, path, session_id } => .ChannelAddWorkspace { channel, label, path, session_id },
                     .ChannelRemoveWorkspace { channel, path, session_id } => .ChannelRemoveWorkspace { channel, path, session_id },
                     .ChannelSetWorkspaces { channel_id, expected_workspaces_rev, session_id, workspaces } => .ChannelSetWorkspaces { channel_id, expected_workspaces_rev, session_id, workspaces },
                     .ChannelBouncePreview { channel_id } => .ChannelBouncePreview { channel_id },
@@ -1404,13 +1443,13 @@ impl std.Json for DaemonRequest {
                     .ChannelReset { channel_id, session_id } => .ChannelReset { channel_id, session_id },
                     .ChannelResetKeeping { channel_id, keep_key, session_id } => .ChannelResetKeeping { channel_id, keep_key, session_id },
                     .ChannelArchive { archived, channel, session_id } => .ChannelArchive { archived, channel, session_id },
-                    .SearchMessages { limit, query } => .SearchMessages { limit, query },
-                    .StorageStatus => .StorageStatus,
                 }
             },
-            "storage_gc" | "session_start" | "session_start_pooled" | "workspace_pool" | "session_prompt" | "session_permission_respond" | "session_cancel" | "session_rename" | "session_set_model" | "session_set_cwd" | "session_reset" | "models_list" | "session_stop" | "session_remove" | "session_resume" => {
+            "search_messages" | "storage_status" | "storage_gc" | "session_start" | "session_start_pooled" | "workspace_pool" | "session_prompt" | "session_permission_respond" | "session_cancel" | "session_rename" | "session_set_model" | "session_set_cwd" | "session_reset" | "models_list" | "session_stop" => {
                 let payload: DaemonRequestChunk3 = std.Json.from_json_at(bytes, mut at, depth)?
                 match move payload {
+                    .SearchMessages { limit, query } => .SearchMessages { limit, query },
+                    .StorageStatus => .StorageStatus,
                     .StorageGc { dry_run } => .StorageGc { dry_run },
                     .SessionStart { channel, cwd, driver, guest, handle, model, parent_session_id, role, system_prompt, workbench_skills } => .SessionStart { channel, cwd, driver, guest, handle, model, parent_session_id, role, system_prompt, workbench_skills },
                     .SessionStartPooled { channel, cwd, driver, guest, handle, model, parent_session_id, role, system_prompt, workbench_skills, workspace } => .SessionStartPooled { channel, cwd, driver, guest, handle, model, parent_session_id, role, system_prompt, workbench_skills, workspace },
@@ -1424,13 +1463,13 @@ impl std.Json for DaemonRequest {
                     .SessionReset { session_id } => .SessionReset { session_id },
                     .ModelsList { refresh } => .ModelsList { refresh },
                     .SessionStop { session_id } => .SessionStop { session_id },
-                    .SessionRemove { session_id } => .SessionRemove { session_id },
-                    .SessionResume { retry_interrupted, session_id } => .SessionResume { retry_interrupted, session_id },
                 }
             },
-            "list_sessions" | "session_history" | "session_activities" | "session_previews" | "room_document" | "room_compute" | "room_compute_data" | "eval_script" | "room_env_snapshot" | "room_env_set" | "room_env_compare_and_set" | "attach_adapter" | "attach_managed_v1" | "update_managed_capabilities_v1" | "update_capabilities" => {
+            "session_remove" | "session_resume" | "list_sessions" | "session_history" | "session_activities" | "session_previews" | "room_document" | "room_compute" | "room_compute_data" | "eval_script" | "room_env_snapshot" | "room_env_set" | "room_env_compare_and_set" | "attach_adapter" | "attach_managed_v1" => {
                 let payload: DaemonRequestChunk4 = std.Json.from_json_at(bytes, mut at, depth)?
                 match move payload {
+                    .SessionRemove { session_id } => .SessionRemove { session_id },
+                    .SessionResume { retry_interrupted, session_id } => .SessionResume { retry_interrupted, session_id },
                     .ListSessions => .ListSessions,
                     .SessionHistory { session_id } => .SessionHistory { session_id },
                     .SessionActivities { limit, session_id } => .SessionActivities { limit, session_id },
@@ -1444,13 +1483,13 @@ impl std.Json for DaemonRequest {
                     .RoomEnvCompareAndSet { channel, doc, expected_rev, name, session_id, shared, value } => .RoomEnvCompareAndSet { channel, doc, expected_rev, name, session_id, shared, value },
                     .AttachAdapter { adapter_id, capabilities, guest_policy_v1, private_room_aware, rotation_policy_v1, scope, session_id, workbench_skills, worker_driver } => .AttachAdapter { adapter_id, capabilities, guest_policy_v1: guest_policy_v1 ?? false, private_room_aware, rotation_policy_v1: rotation_policy_v1 ?? false, scope, session_id, workbench_skills, worker_driver },
                     .AttachManagedV1 { adapter_id, capabilities, launch, private_room_aware, scope, session_id, worker_driver } => .AttachManagedV1 { adapter_id, capabilities, launch, private_room_aware, scope, session_id, worker_driver },
-                    .UpdateManagedCapabilitiesV1 { capabilities, revision } => .UpdateManagedCapabilitiesV1 { capabilities, revision },
-                    .UpdateCapabilities { capabilities, workbench_skills } => .UpdateCapabilities { capabilities, workbench_skills },
                 }
             },
-            "request_daemon_restart" | "backend_settings" | "set_backend" | "set_guest_language" | "client_signal" | "drain_shutdown" | "shutdown" => {
+            "update_managed_capabilities_v1" | "update_capabilities" | "request_daemon_restart" | "backend_settings" | "set_backend" | "set_guest_language" | "client_signal" | "drain_shutdown" | "shutdown" => {
                 let payload: DaemonRequestChunk5 = std.Json.from_json_at(bytes, mut at, depth)?
                 match move payload {
+                    .UpdateManagedCapabilitiesV1 { capabilities, revision } => .UpdateManagedCapabilitiesV1 { capabilities, revision },
+                    .UpdateCapabilities { capabilities, workbench_skills } => .UpdateCapabilities { capabilities, workbench_skills },
                     .RequestDaemonRestart { drain_timeout_secs, reason, session_id } => .RequestDaemonRestart { drain_timeout_secs, reason, session_id },
                     .BackendSettings { channel_id } => .BackendSettings { channel_id },
                     .SetBackend { change, channel_id, revision } => .SetBackend { change, channel_id, revision },
@@ -1663,6 +1702,14 @@ pub enum DaemonResponse {
     SessionHistoryResp {
         session: SessionSummary,
         turns: Vec<SessionTurn>,
+    },
+    ControlTools {
+        tools: Vec<ControlToolSpec>,
+    },
+    ControlCall {
+        error: Option<str> = .None,
+        ok: bool,
+        value: Option<std.json.Value> = .None,
     },
     ToolInfo {
         description: str,
@@ -1900,6 +1947,14 @@ priv enum DaemonResponseChunk3 {
         session: SessionSummary,
         turns: Vec<SessionTurn>,
     },
+    @std.Json(rename: "control_tools") ControlTools {
+        tools: Vec<ControlToolSpec>,
+    },
+    @std.Json(rename: "control_call") ControlCall {
+        @std.Json(omit_empty) error: Option<str> = .None,
+        ok: bool,
+        @std.Json(omit_empty) value: Option<std.json.Value> = .None,
+    },
     @std.Json(rename: "tool_info") ToolInfo {
         description: str,
         input_schema: std.json.Value,
@@ -1971,6 +2026,8 @@ impl std.Json for DaemonResponse {
             .ModelsList { models } => std.Json.to_json(DaemonResponseChunk2.ModelsList { models }, mut out, mut at),
             .Sessions { pending_permissions, sessions } => std.Json.to_json(DaemonResponseChunk3.Sessions { pending_permissions, sessions }, mut out, mut at),
             .SessionHistoryResp { session, turns } => std.Json.to_json(DaemonResponseChunk3.SessionHistoryResp { session, turns }, mut out, mut at),
+            .ControlTools { tools } => std.Json.to_json(DaemonResponseChunk3.ControlTools { tools }, mut out, mut at),
+            .ControlCall { error, ok, value } => std.Json.to_json(DaemonResponseChunk3.ControlCall { error, ok, value }, mut out, mut at),
             .ToolInfo { description, input_schema, name } => std.Json.to_json(DaemonResponseChunk3.ToolInfo { description, input_schema, name }, mut out, mut at),
             .AdapterAttached { adapter_id, guest_policy_v1, rejected_capabilities, rotation_policy_v1 } => std.Json.to_json(DaemonResponseChunk3.AdapterAttached { adapter_id, guest_policy_v1: if guest_policy_v1 { .Some(true) } else { .None }, rejected_capabilities, rotation_policy_v1: if rotation_policy_v1 { .Some(true) } else { .None } }, mut out, mut at),
             .ManagedCapabilitiesUpdated { revision } => std.Json.to_json(DaemonResponseChunk3.ManagedCapabilitiesUpdated { revision }, mut out, mut at),
@@ -2045,11 +2102,13 @@ impl std.Json for DaemonResponse {
                     .ModelsList { models } => .ModelsList { models },
                 }
             },
-            "sessions" | "session_history_resp" | "tool_info" | "adapter_attached" | "managed_capabilities_updated" | "ok" | "error" => {
+            "sessions" | "session_history_resp" | "control_tools" | "control_call" | "tool_info" | "adapter_attached" | "managed_capabilities_updated" | "ok" | "error" => {
                 let payload: DaemonResponseChunk3 = std.Json.from_json_at(bytes, mut at, depth)?
                 match move payload {
                     .Sessions { pending_permissions, sessions } => .Sessions { pending_permissions, sessions },
                     .SessionHistoryResp { session, turns } => .SessionHistoryResp { session, turns },
+                    .ControlTools { tools } => .ControlTools { tools },
+                    .ControlCall { error, ok, value } => .ControlCall { error, ok, value },
                     .ToolInfo { description, input_schema, name } => .ToolInfo { description, input_schema, name },
                     .AdapterAttached { adapter_id, guest_policy_v1, rejected_capabilities, rotation_policy_v1 } => .AdapterAttached { adapter_id, guest_policy_v1: guest_policy_v1 ?? false, rejected_capabilities, rotation_policy_v1: rotation_policy_v1 ?? false },
                     .ManagedCapabilitiesUpdated { revision } => .ManagedCapabilitiesUpdated { revision },

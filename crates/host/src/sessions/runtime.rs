@@ -1,6 +1,7 @@
 //! Interactive session turn loop (`run_session`) and per-turn timing tracker.
 
 use super::*;
+use crate::usage_log::RotationReason;
 
 impl SessionManager {
     #[allow(clippy::too_many_arguments)]
@@ -276,6 +277,9 @@ impl SessionManager {
         let started_from_checkpoint = mgr.has_pending_checkpoint_seed(&session_id);
         let mut seed_delivered_this_handle = false;
         let context_resume = is_resume && !init_outcome.resumed_natively;
+        // Seed delivery may retry without advancing turns_on_handle. Billing
+        // counts every harness attempt, including a first-turn quota retry.
+        let mut handle_turn = 0_u64;
         let mut turns_on_handle: u64 = 0;
         let syntax = pin_language.prompt_syntax();
         let mut skill_context = spawn_env.session_skills.format_prompt_context(syntax);
@@ -616,6 +620,7 @@ impl SessionManager {
                                     );
                                 }
                                 SessionEvent::Activity {
+                                    is_error,
                                     summary,
                                     active,
                                     call_id,
@@ -631,6 +636,7 @@ impl SessionManager {
                                         call_id.as_deref(),
                                         tool_name.as_deref(),
                                         active,
+                                        is_error,
                                     );
                                     let is_thought = is_thought_activity(
                                         call_id.as_deref(),
@@ -793,15 +799,50 @@ impl SessionManager {
                         )
                         .await;
 
-                    if turn_token_usage.has_activity() {
-                        mgr.record_turn_usage(
-                            &session_id,
-                            turn_seq,
-                            current_driver.name(),
-                            active_observed_model.as_deref(),
-                            turn_token_usage,
-                        );
-                    }
+                    let tool_errors = timing.tool_errors;
+                    let metrics = timing.finish(Instant::now(), turn_seq, pending_init_ms.take());
+                    // Snapshot the billing identity of this attempt, not a replacement
+                    // session/model after handoff. The entry may already be gone.
+                    handle_turn = handle_turn.saturating_add(1);
+                    let billed = mgr
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.data_dir())
+                        .filter(|_| turn_token_usage.has_activity())
+                        .and_then(|dir| {
+                            let channel_name = channel_id
+                                .as_deref()
+                                .and_then(|id| mgr.usage_channel_name(id));
+                            crate::usage_log::pending_session_usage(
+                                Some(dir),
+                                crate::usage_log::SessionUsageRecord {
+                                    session_id: &session_id,
+                                    turn_seq,
+                                    role,
+                                    driver: current_driver.name(),
+                                    model: active_observed_model
+                                        .as_deref()
+                                        .filter(|m| !m.trim().is_empty())
+                                        .or(summary.model.as_deref())
+                                        .unwrap_or_default(),
+                                    language: pin_language.id,
+                                    channel_id: channel_id.as_deref(),
+                                    channel_name: channel_name.as_deref(),
+                                    usage: turn_token_usage,
+                                    handle_turn: Some(handle_turn),
+                                    rotated: None,
+                                    context_tokens: exact_usage_this_turn.map(|(used, _)| used),
+                                    context_percent: exact_usage_this_turn.map(|(used, window)| {
+                                        (u128::from(used) * 10_000 / u128::from(window)) as f64
+                                            / 100.0
+                                    }),
+                                    tool_calls: Some(metrics.tool_calls),
+                                    tool_errors: Some(tool_errors),
+                                    turn_ms: Some(metrics.turn_total_ms),
+                                    tool_ms: Some(metrics.tool_exec_ms),
+                                },
+                            )
+                        });
 
                     ticket.set(DrainPhase::Finalizing, Some(turn_seq));
                     drop(reply_turn);
@@ -810,8 +851,6 @@ impl SessionManager {
                     let renew = matches!(&proc, InteractiveBackend::Pi(pi) if pi.retired);
                     match turn_res {
                         Ok(()) => {
-                            let metrics =
-                                timing.finish(Instant::now(), turn_seq, pending_init_ms.take());
                             let (text, stop_reason, error) = turn_outcome.unwrap_or_default();
                             let cancelled = renew
                                 || stop.is_cancelled()
@@ -962,7 +1001,8 @@ impl SessionManager {
                                                                 &session_id,
                                                                 runtime_gen,
                                                                 pending,
-                                                                true,
+                                                                RotationReason::Manual,
+                                                                billed,
                                                                 proc,
                                                                 push_guard,
                                                                 &stop,
@@ -1125,7 +1165,8 @@ impl SessionManager {
                                         &session_id,
                                         runtime_gen,
                                         pending,
-                                        true,
+                                        RotationReason::Manual,
+                                        billed,
                                         proc,
                                         push_guard,
                                         &stop,
@@ -1226,7 +1267,14 @@ impl SessionManager {
                                     &session_id,
                                     runtime_gen,
                                     rotation,
-                                    is_manual_rotation,
+                                    if is_manual_rotation {
+                                        RotationReason::Manual
+                                    } else if harness_compacted_this_turn {
+                                        RotationReason::Compacted
+                                    } else {
+                                        RotationReason::Usage
+                                    },
+                                    billed,
                                     proc,
                                     push_guard,
                                     &stop,
@@ -1320,7 +1368,8 @@ impl SessionManager {
                         &session_id,
                         runtime_gen,
                         PendingRotation::context(checkpoint_id),
-                        true,
+                        RotationReason::Manual,
+                        None,
                         proc,
                         push_guard,
                         &stop,
@@ -1484,6 +1533,7 @@ pub(super) struct TurnTimingTracker {
     ttft_ms: Option<u64>,
     first_text_ms: Option<u64>,
     tool_calls: u32,
+    pub(super) tool_errors: u32,
     active_tools: HashSet<String>,
     tool_span_started: Option<Instant>,
     tool_exec_ms: u64,
@@ -1528,6 +1578,7 @@ impl TurnTimingTracker {
             ttft_ms: None,
             first_text_ms: None,
             tool_calls: 0,
+            tool_errors: 0,
             active_tools: HashSet::new(),
             tool_span_started: None,
             tool_exec_ms: 0,
@@ -1555,6 +1606,7 @@ impl TurnTimingTracker {
         call_id: Option<&str>,
         tool_name: Option<&str>,
         active: bool,
+        is_error: bool,
     ) {
         if is_thought_activity(call_id, tool_name)
             || call_id == Some("plan")
@@ -1584,8 +1636,13 @@ impl TurnTimingTracker {
             }
         } else {
             if let Some(id) = call_id {
-                self.active_tools.remove(id);
+                if self.active_tools.remove(id) && is_error {
+                    self.tool_errors += 1;
+                }
             } else {
+                if is_error {
+                    self.tool_errors += 1;
+                }
                 self.active_tools.clear();
             }
             if self.active_tools.is_empty() {

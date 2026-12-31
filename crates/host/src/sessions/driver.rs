@@ -87,6 +87,7 @@ impl ActiveThoughtBurst {
     fn to_event(&self, active: bool) -> SessionEvent {
         let output = (!self.text.trim().is_empty()).then(|| self.text.clone());
         SessionEvent::Activity {
+            is_error: false,
             summary: summarize_thought(&self.text),
             active,
             call_id: Some(self.call_id.clone()),
@@ -303,6 +304,7 @@ pub enum SessionEvent {
     Activity {
         summary: String,
         active: bool,
+        is_error: bool,
         call_id: Option<String>,
         tool_name: Option<String>,
         code: Option<String>,
@@ -318,7 +320,7 @@ pub enum SessionEvent {
     ContextUsage(Option<cant_protocol::daemon::ContextUsage>),
     /// The harness reported an automatic context compaction event (e.g. Pi `auto_compaction_end`).
     HarnessAutoCompacted,
-    /// Per-turn billed token/cost totals reported by the harness (never cumulative context window).
+    /// Additive billed token/cost deltas reported by the harness (never cumulative context window).
     TurnTokenUsage(crate::usage_log::TurnTokenUsage),
     TurnComplete {
         assistant_text: String,

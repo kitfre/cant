@@ -86,7 +86,7 @@ impl Capability for WorkspaceOp {
 /// Usage is as of the last completed submission in this generation, so the
 /// submission asking does not count itself.
 async fn stats(ctx: &CallContext) -> Result<Value, CapabilityError> {
-    let summary = ctx.workspace.live_state();
+    let summary = ctx.execution()?.workspace.live_state();
     let restarts = match ctx.sessions.store() {
         Some(store) => {
             let store = Arc::clone(store);

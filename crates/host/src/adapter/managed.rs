@@ -89,6 +89,32 @@ impl AdapterHub {
         session.fail_all_pending("Harness adapter disconnected.");
     }
 
+    pub(crate) fn control_capabilities(
+        &self,
+        sid: &str,
+        launch: Option<&ReplLaunchId>,
+        private: bool,
+    ) -> Vec<Arc<dyn Capability>> {
+        let guard = self.inner.read().unwrap();
+        let registrations: Vec<_> = match launch {
+            Some(id) => guard.managed_registrations(id).collect(),
+            None => guard.registrations(Some(sid)).collect(),
+        };
+        let mut claims = Claims::default();
+        let winners: Vec<_> = registrations
+            .into_iter()
+            .filter(|(_, cap)| claims.register(&cap.meta))
+            .collect();
+        winners
+            .into_iter()
+            .filter(|(_, cap)| {
+                (!private || cap.adapter.private_room_aware)
+                    && !claims.fallbacks.contains(&cap.meta.api_path)
+            })
+            .map(|(_, cap)| cap.clone() as Arc<dyn Capability>)
+            .collect()
+    }
+
     pub(crate) fn managed_registrations(
         &self,
         id: &ReplLaunchId,
@@ -181,16 +207,17 @@ impl ExternalAdapterCapability {
         &self,
         ctx: &CallContext,
         launch: &ReplLaunchId,
-        scope: &ScopeGuard,
+        scope: Option<&ScopeGuard>,
         args: Value,
         name: &str,
     ) -> Result<Value, CapabilityError> {
         let unavailable = || CapabilityError::NotFound(self.meta.public_name());
-        let guest = ctx.workspace.language;
-        if scope.language() != guest.id
-            || scope.sid() != ctx.session_id
-            || scope.scope().owner.as_deref() != Some(ctx.session_id.as_str())
-        {
+        let guest = ctx.language();
+        if scope.is_some_and(|scope| {
+            scope.language() != guest.id
+                || scope.sid() != ctx.session_id
+                || scope.scope().owner.as_deref() != Some(ctx.session_id.as_str())
+        }) {
             return Err(unavailable());
         }
         let hub = self.adapter.hub.upgrade().ok_or_else(unavailable)?;
@@ -202,24 +229,26 @@ impl ExternalAdapterCapability {
         let (pending, closed) = ctx
             .sessions
             .with_adapter_caller(&ctx.session_id, launch, guest, target, |stop| {
-                let guard = hub.read().unwrap();
-                let closed = self.adapter.managed_closed().unwrap_or(stop);
-                let pending = self.enqueue(
-                    guard.managed_registrations(launch),
-                    &ctx.session_id,
-                    args,
-                    name,
-                    || !scope.is_revoked() && !closed.is_cancelled(),
-                )?;
-                Ok((pending, closed.clone()))
+                self.with_control_privacy(ctx, || {
+                    let guard = hub.read().unwrap();
+                    let closed = self.adapter.managed_closed().unwrap_or(stop);
+                    let pending = self.enqueue(
+                        guard.managed_registrations(launch),
+                        &ctx.session_id,
+                        args,
+                        name,
+                        || scope.is_none_or(|s| !s.is_revoked()) && !closed.is_cancelled(),
+                    )?;
+                    Ok((pending, closed.clone()))
+                })
             })
             .map_err(|_| unavailable())??;
         tokio::select! {
             biased;
             _ = closed.cancelled() => Err(CapabilityError::exec("AdapterDisconnectedError", STALE)),
-            _ = scope.revoked() => Err(unavailable()),
+            _ = async { if let Some(s) = scope { s.revoked().await } else { std::future::pending().await } } => Err(unavailable()),
             reply = pending.receive() => {
-                if scope.is_revoked() || closed.is_cancelled() {
+                if scope.is_some_and(|s| s.is_revoked()) || closed.is_cancelled() {
                     return Err(unavailable());
                 }
                 reply

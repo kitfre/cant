@@ -497,3 +497,158 @@ async fn full_queue_and_stalled_output_are_cancelled_without_replaying_frames() 
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn control_tools_bind_authority_and_filter_both_discovery_and_dispatch() {
+    let w = World::new(false, false);
+    w.db()
+        .execute(
+            "UPDATE channels SET private=1, members_json=json_array(?1,?2)",
+            [CHIEF, CHILD],
+        )
+        .unwrap();
+    let repl = manager(&w);
+    crate::capabilities::register_builtin_capabilities(repl.catalog());
+    let mgr = repl.sessions();
+    let (_chief, chief) = publish_pi(mgr, CHIEF);
+    let (writer, child) = publish_pi(mgr, CHILD);
+    let (tx, mut rx) = mpsc::channel(4);
+    let (hidden, _) = mgr.adapters.attach(
+        "old".into(),
+        "desktop".into(),
+        AdapterScope::Global,
+        false,
+        None,
+        vec![spec("demo/hidden")],
+        tx.clone(),
+    );
+    let (visible, _) = mgr.adapters.attach(
+        "new".into(),
+        "desktop-v2".into(),
+        AdapterScope::Global,
+        true,
+        None,
+        vec![spec("demo/visible"), spec("demo/restricted")],
+        tx,
+    );
+    let mut wire = Wire::new(&repl).await;
+    let list = |sid: Option<&str>, launch: Option<&ReplLaunchId>, cwd: Option<&str>| {
+        Request::ControlTools {
+            session_id: sid.map(str::to_owned),
+            launch: launch.cloned(),
+            cwd: cwd.map(str::to_owned),
+            disabled_namespaces: vec!["room".into(), "demo/restricted".into()],
+        }
+    };
+    for req in [
+        list(Some(CHILD), None, None),
+        list(Some(CHIEF), Some(&child), None),
+        list(Some(CHILD), Some(&child), Some("/workspace/other")),
+        list(None, Some(&ReplLaunchId("missing".into())), None),
+    ] {
+        wire.send(req).await;
+        assert!(matches!(wire.recv().await, Response::Error { .. }));
+    }
+    for (launch, steward) in [(&chief, true), (&child, false)] {
+        wire.send(list(None, Some(launch), None)).await;
+        let Response::ControlTools { tools } = wire.recv().await else {
+            panic!("expected authorized control list")
+        };
+        let has = |name: &str| tools.iter().any(|t| t.name == name);
+        assert_eq!(has("cant_sessions"), steward);
+        assert_eq!(has("cant_workspaces"), steward);
+        let ctx = tools.iter().find(|t| t.name == "cant_ctx").unwrap();
+        let actions = ctx.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions.contains(&json!("branch")), steward);
+        assert!(
+            has("demo_visible")
+                && !has("demo_hidden")
+                && !has("demo_restricted")
+                && !has("cant_room")
+        );
+    }
+    let call = |tool: &str| Request::ControlCall {
+        session_id: Some(CHILD.into()),
+        launch: Some(child.clone()),
+        cwd: None,
+        disabled_namespaces: vec!["room".into(), "demo/restricted".into()],
+        tool: tool.into(),
+        arguments: json!({"action":"list"}),
+    };
+    for tool in [
+        "cant_sessions",
+        "cant_workspaces",
+        "cant_room",
+        "demo_hidden",
+        "demo_restricted",
+        "system_exec",
+        "http_request",
+        "files/read",
+        "cant_llm",
+        "cant_sqlite",
+        "cant_pty",
+        "cant_modules",
+        "cant_workspace",
+        "cant_daemon",
+    ] {
+        wire.send(call(tool)).await;
+        assert!(
+            matches!(wire.recv().await, Response::ControlCall { ok: false, .. }),
+            "{tool}"
+        );
+    }
+    for (sid, cwd) in [(CHIEF, None), (CHILD, Some("/workspace/other"))] {
+        let mut spoof = call("cant_channels");
+        if let Request::ControlCall {
+            session_id,
+            cwd: asserted,
+            ..
+        } = &mut spoof
+        {
+            *session_id = Some(sid.into());
+            *asserted = cwd.map(str::to_owned);
+        }
+        wire.send(spoof).await;
+        assert!(matches!(
+            wire.recv().await,
+            Response::ControlCall { ok: false, .. }
+        ));
+    }
+    let mut branch = call("cant_ctx");
+    if let Request::ControlCall { arguments, .. } = &mut branch {
+        *arguments = json!({"action":"branch", "role":"steward"});
+    }
+    wire.send(branch).await;
+    assert!(
+        matches!(wire.recv().await, Response::ControlCall { ok:false, error:Some(e), .. } if e == "Unknown or disabled action")
+    );
+    wire.send(call("demo_visible")).await;
+    let (reply, ()) = tokio::join!(wire.recv(), async {
+        let WsServerFrame::InvokeCapability {
+            call_id,
+            caller_session_id,
+            ..
+        } = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("missing invocation")
+        };
+        assert_eq!(caller_session_id.as_deref(), Some(CHILD));
+        visible.resolve_result(&call_id, true, Some(json!(42)), None);
+    });
+    assert!(matches!(reply,Response::ControlCall{ok:true,value:Some(v),..} if v==42));
+    writer.stop.cancel();
+    wire.send(call("demo_visible")).await;
+    assert!(matches!(
+        wire.recv().await,
+        Response::ControlCall { ok: false, .. }
+    ));
+    mgr.adapters.detach(&hidden);
+    mgr.adapters.detach(&visible);
+    wire.eof().await;
+    w.close(mgr.clone());
+}

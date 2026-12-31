@@ -195,6 +195,23 @@ pub(crate) fn req_str<'a>(
 }
 
 #[derive(Clone)]
+pub struct ExecutionContext {
+    pub workspace: Arc<crate::repl::WorkspaceMeta>,
+    /// Exactly the projection sent to this submission, not a second live catalog.
+    pub bindings: Arc<dyn crate::language::BindingPlan>,
+}
+
+#[derive(Clone)]
+pub enum CallOrigin {
+    Execution(ExecutionContext),
+    Control {
+        launch: Option<cant_protocol::daemon::ReplLaunchId>,
+        // Metadata for rendering existing room content and skill documents only.
+        language: crate::language::Language,
+    },
+}
+
+#[derive(Clone)]
 pub struct CallContext {
     pub cwd: PathBuf,
     pub session_id: String,
@@ -204,17 +221,37 @@ pub struct CallContext {
     pub file_coverage: Arc<FileCoverageLedger>,
     pub outputs: Arc<OutputStore>,
     pub pins: Arc<crate::capabilities::workspace::Pins>,
-    pub workspace: Arc<crate::repl::WorkspaceMeta>,
+    pub origin: CallOrigin,
     pub catalog: Arc<CapabilityCatalog>,
     pub extra_capabilities: Vec<Arc<dyn Capability>>,
-    /// Exactly the projection sent to this submission, not a second live catalog.
-    pub bindings: Arc<dyn crate::language::BindingPlan>,
     pub jobs: Arc<JobManager>,
     pub comms: Arc<CommsHub>,
     pub sessions: Arc<SessionManager>,
 }
 
 impl CallContext {
+    pub(crate) fn language(&self) -> crate::language::Language {
+        match &self.origin {
+            CallOrigin::Execution(exec) => exec.workspace.language,
+            CallOrigin::Control { language, .. } => *language,
+        }
+    }
+
+    pub(crate) fn execution(&self) -> Result<&ExecutionContext, CapabilityError> {
+        match &self.origin {
+            CallOrigin::Execution(exec) => Ok(exec),
+            CallOrigin::Control { .. } => Err(CapabilityError::Disabled("execution".into())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_language(&mut self, language: crate::language::Language) {
+        let CallOrigin::Execution(exec) = &mut self.origin else {
+            unreachable!()
+        };
+        Arc::get_mut(&mut exec.workspace).unwrap().language = language;
+    }
+
     /// Merge session-forwarded environment variables underneath explicit per-call overrides.
     pub fn merged_env(&self, overrides: BTreeMap<String, String>) -> BTreeMap<String, String> {
         let mut env = self.env.clone();

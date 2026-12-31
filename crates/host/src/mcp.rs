@@ -158,6 +158,7 @@ impl GuestPin {
 }
 
 mod agy;
+mod control;
 mod durable;
 pub use durable::Direct;
 mod legacy;
@@ -197,6 +198,7 @@ pub struct McpTarget(Route);
 
 #[derive(Debug, Clone)]
 enum Route {
+    Control(control::Target),
     Legacy { pin: GuestPin, autostart: bool },
     Janet(durable::Client),
 }
@@ -240,7 +242,7 @@ impl McpTarget {
     pub fn managed_guest_id(&self) -> Option<GuestId> {
         match &self.0 {
             Route::Janet(client) => client.managed_guest_id(),
-            Route::Legacy { .. } => None,
+            Route::Legacy { .. } | Route::Control(_) => None,
         }
     }
 
@@ -370,6 +372,7 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     match &options.target.0 {
+        Route::Control(_) => {}
         Route::Janet(client) => client.check_environment(&options.worker_driver, socket_path)?,
         Route::Legacy { .. } => {
             reject_managed_hints()?;
@@ -545,6 +548,13 @@ async fn handle_mcp_request_with_cancel(
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
 
     let endpoint = match &options.target.0 {
+        Route::Control(client) => {
+            return Some(
+                client
+                    .request(socket_path, options, id, method, params, cancel)
+                    .await,
+            )
+        }
         Route::Legacy { pin, autostart } => Endpoint::Legacy {
             path: socket_path,
             pin,
@@ -601,51 +611,8 @@ async fn handle_mcp_request_with_cancel(
                 Err(e) => jsonrpc_error(id, -32603, &e),
             }
         }
-        "resources/list" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "resources": [
-                    {
-                        "name": "footer",
-                        "uri": STATUSLINE_RESOURCE_URI,
-                        "mimeType": "application/json"
-                    }
-                ]
-            }
-        }),
-        "resources/templates/list" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "resourceTemplates": [] }
-        }),
-        "resources/read" => {
-            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            if uri != STATUSLINE_RESOURCE_URI {
-                jsonrpc_error(id, -32602, &format!("Unknown resource URI: {uri}"))
-            } else {
-                let state = params
-                    .get("_meta")
-                    .and_then(|m| m.get(STATUSLINE_META_KEY))
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let snapshot = query_cant_status_snapshot(endpoint, &state).await;
-                let tree = render_statusline(&state, &snapshot);
-                let text = serde_json::to_string(&tree).unwrap_or_else(|_| "null".into());
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "contents": [
-                            {
-                                "uri": STATUSLINE_RESOURCE_URI,
-                                "mimeType": "application/json",
-                                "text": text
-                            }
-                        ]
-                    }
-                })
-            }
+        method if method.starts_with("resources/") => {
+            statusline_resource(Some(endpoint), id, method, &params).await
         }
         "tools/call" => {
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -740,6 +707,66 @@ async fn handle_mcp_request_with_cancel(
     };
 
     Some(response)
+}
+
+async fn statusline_resource(
+    endpoint: Option<Endpoint<'_>>,
+    id: Value,
+    method: &str,
+    params: &Value,
+) -> Value {
+    match method {
+        "resources/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resources": [
+                    {
+                        "name": "footer",
+                        "uri": STATUSLINE_RESOURCE_URI,
+                        "mimeType": "application/json"
+                    }
+                ]
+            }
+        }),
+        "resources/templates/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "resourceTemplates": [] }
+        }),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            if uri != STATUSLINE_RESOURCE_URI {
+                jsonrpc_error(id, -32602, &format!("Unknown resource URI: {uri}"))
+            } else {
+                let state = params
+                    .get("_meta")
+                    .and_then(|m| m.get(STATUSLINE_META_KEY))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let snapshot = match endpoint {
+                    Some(endpoint) => query_cant_status_snapshot(endpoint, &state).await,
+                    None => CantStatusSnapshot::default(),
+                };
+                let tree = render_statusline(&state, &snapshot);
+                let text = serde_json::to_string(&tree).unwrap_or_else(|_| "null".into());
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "contents": [
+                            {
+                                "uri": STATUSLINE_RESOURCE_URI,
+                                "mimeType": "application/json",
+                                "text": text
+                            }
+                        ]
+                    }
+                })
+            }
+        }
+        _ => jsonrpc_error(id, -32601, "Method not found"),
+    }
 }
 
 fn initialize(id: Value, params: &Value, resources: bool) -> Value {

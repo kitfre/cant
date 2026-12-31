@@ -92,6 +92,7 @@ impl Capability for CapabilitiesList {
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let namespace = args.get("namespace").and_then(Value::as_str);
         let mut items: Vec<(String, Value)> = ctx
+            .execution()?
             .bindings
             .discovery()
             .into_iter()
@@ -128,6 +129,7 @@ impl Capability for CapabilitiesSearch {
             .clamp(1, SEARCH_MAX_LIMIT);
 
         let mut matches: Vec<_> = ctx
+            .execution()?
             .bindings
             .discovery()
             .into_iter()
@@ -185,7 +187,7 @@ impl Capability for CapabilitiesDescribe {
     }
 
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
-        Self::describe(&ctx.bindings.discovery(), args)
+        Self::describe(&ctx.execution()?.bindings.discovery(), args)
     }
 }
 

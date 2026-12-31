@@ -357,14 +357,14 @@ impl RunnerExecutor {
         let preludes = ctx
             .sessions
             .preludes
-            .snapshot_for(ctx.workspace.language)
+            .snapshot_for(ctx.language())
             .map_err(|message| ExecutorError::Runtime {
                 name: "PreludesUnavailable".into(),
                 message,
                 console: vec![],
             })?;
         let prepared = self
-            .prepare(execution, ctx.workspace.language, preludes)
+            .prepare(execution, ctx.language(), preludes)
             .await
             .map_err(|err| match err {
                 PrepareError::MountsChanged => ExecutorError::Runtime {
@@ -814,7 +814,7 @@ async fn dispatch_host_call(
     request: HostCallRequest,
 ) -> Result<(Value, PendingDelivery), CapabilityError> {
     let ctx = &dispatch.ctx;
-    match ctx.workspace.language.integration().calls {
+    match ctx.language().integration().calls {
         HostCalls::None => return Err(CapabilityError::Disabled("host calls".into())),
         HostCalls::PathOnly if !matches!(request, HostCallRequest::Path { .. }) => {
             return Err(CapabilityError::Disabled("named tool calls".into()));

@@ -615,7 +615,6 @@ mod unified_tests {
         CallContext {
             jobs,
             catalog,
-            bindings: StubLang::empty_plan(),
             session_id: session_id.into(),
             worker_driver: "test".into(),
             cwd: PathBuf::from("/repo"),
@@ -625,7 +624,10 @@ mod unified_tests {
             file_coverage: Default::default(),
             outputs: Default::default(),
             pins: Default::default(),
-            workspace: Default::default(),
+            origin: crate::capability::CallOrigin::Execution(crate::capability::ExecutionContext {
+                workspace: Default::default(),
+                bindings: StubLang::empty_plan(),
+            }),
             sessions: Arc::new(crate::sessions::SessionManager::new(Arc::clone(&comms))),
             comms,
         }

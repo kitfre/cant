@@ -31,6 +31,10 @@ fn free_loopback_port() -> u16 {
 
 impl V2Daemon {
     fn spawn() -> Self {
+        Self::spawn_with(|_| {})
+    }
+
+    fn spawn_with(configure: impl FnOnce(&mut Command)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -40,7 +44,9 @@ impl V2Daemon {
         let tcp_addr = format!("127.0.0.1:{port}");
         let http_url = format!("http://{tcp_addr}");
 
-        let child = Command::new(env!("CARGO_BIN_EXE_cant"))
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cant"));
+        configure(&mut cmd);
+        let child = cmd
             .env_remove("NOTIFY_SOCKET")
             .env_remove("WATCHDOG_USEC")
             .env_remove("WATCHDOG_PID")
@@ -1053,4 +1059,235 @@ async fn sessions_set_cwd_cli_and_protocol_v2_roundtrip_persists_across_restart(
 
     let _ = http_rpc(&endpoint2, &DaemonRequest::Shutdown, None).await;
     let _ = child2.wait();
+}
+
+#[tokio::test]
+async fn native_mcp_is_control_only_and_tracks_live_adapters() {
+    use cant_protocol::daemon::ExternalCapabilitySpec;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    // Even a short-lived or failed guest launch must be observable.
+    let sentinel = tempfile::tempdir().unwrap();
+    let runner = sentinel.path().join("runner");
+    std::fs::write(&runner, "#!/bin/sh\n: > \"$0.started\"\nexit 1\n").unwrap();
+    std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let daemon = V2Daemon::spawn_with(|cmd| {
+        cmd.env("CANT_LANGUAGE", "monty")
+            .env("CANT_MONTY_RUNNER", &runner);
+    });
+    let endpoint = DaemonEndpoint::Unix(daemon.socket.clone());
+    let mut client = tokio::process::Command::from(daemon.cli())
+        .env("CANT_LANGUAGE", "monty")
+        .env("CANT_MONTY_RUNNER", &runner)
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .args([
+            "mcp",
+            "--mode",
+            "native",
+            "--session",
+            "orchard",
+            "--driver",
+            "codex",
+            "--disable",
+            "ctx",
+        ])
+        .env("CANT_MCP_CWD", daemon.dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = client.stdin.take().unwrap();
+    let mut lines = BufReader::new(client.stdout.take().unwrap()).lines();
+    let mut seq = 0;
+    let mut request = async |method: &str, params: Value| {
+        seq += 1;
+        let msg = json!({"jsonrpc":"2.0","id":seq,"method":method,"params":params});
+        stdin
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], seq);
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"].clone()
+    };
+    let initial = request("initialize", json!({})).await;
+    assert!(initial["capabilities"]["resources"].is_object());
+    let resource = request("resources/read", json!({"uri":"ui://cant/statusline"})).await;
+    assert!(resource["contents"][0]["text"].is_string());
+    let names = |result: Value| {
+        result["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let initial_list = request("tools/list", json!({})).await;
+    assert_eq!(
+        initial_list["tools"][0]["_meta"]["openai/ui"]["entrypoints"][0]["resourceUri"],
+        "ui://cant/statusline"
+    );
+    let base = names(initial_list);
+    assert_eq!(
+        base,
+        [
+            "cant_channels",
+            "cant_room",
+            "cant_sessions",
+            "cant_skills",
+            "cant_workspaces"
+        ]
+    );
+    let mut ws = WsClient::connect(&endpoint).await.unwrap();
+    let spec = |ns: &str, op: &str| ExternalCapabilitySpec {
+        tool_name: format!("{ns}/{op}"),
+        api_path: vec![ns.into(), op.into()],
+        description: "Inspect demo".into(),
+        params_schema: json!({"type":"object","properties":{"pane":{"type":"integer"}}}),
+        result_schema: json!({"type":"object"}),
+        positional: None,
+    };
+    ws.send_frame(&WsClientFrame::Request {
+        id: "attach".into(),
+        idempotency_key: None,
+        request: DaemonRequest::AttachAdapter {
+            workbench_skills: vec![
+                "---\nname: orchard-guide\ndescription: Orchard guide\n---\nHarvest apples.\n"
+                    .into(),
+            ],
+            adapter_id: "orchard-ui".into(),
+            session_id: "desktop".into(),
+            scope: AdapterScope::Global,
+            private_room_aware: true,
+            rotation_policy_v1: false,
+            guest_policy_v1: false,
+            worker_driver: None,
+            capabilities: vec![
+                spec("ui", "state"),
+                spec("cant", "room"),
+                spec("files", "read"),
+            ],
+        },
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        ws.recv_frame().await.unwrap().unwrap(),
+        WsServerFrame::Response {
+            response: DaemonResponse::AdapterAttached { .. },
+            ..
+        }
+    ));
+    let live = request("tools/list", json!({})).await;
+    let ui = live["tools"].as_array().unwrap().last().unwrap();
+    assert_eq!(ui["name"], "ui_state");
+    assert_eq!(ui["inputSchema"]["properties"]["pane"]["type"], "integer");
+    assert_eq!(names(live).len(), base.len() + 1);
+    let tool = |name: &str, arguments: Value| json!({"name":name,"arguments":arguments});
+    let parse = |result: Value| {
+        assert_eq!(result["isError"], false, "{result}");
+        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let (reply, ()) = tokio::join!(
+        request("tools/call", tool("ui_state", json!({"pane":7}))),
+        async {
+            let Some(WsServerFrame::InvokeCapability {
+                call_id,
+                caller_session_id,
+                tool_name,
+                args,
+            }) = ws.recv_frame().await.unwrap()
+            else {
+                panic!("expected adapter call")
+            };
+            assert_eq!(caller_session_id.as_deref(), Some("orchard"));
+            assert_eq!(tool_name, "ui/state");
+            assert_eq!(args["pane"], 7);
+            ws.send_frame(&WsClientFrame::AdapterResult {
+                call_id,
+                ok: true,
+                value: Some(json!({"ready":true})),
+                error: None,
+            })
+            .await
+            .unwrap();
+        }
+    );
+    assert_eq!(parse(reply)["ready"], true);
+    for (name, action) in [
+        ("cant_ctx", "log"),
+        ("cant_room", "setFn"),
+        ("cant_room", "files/read"),
+        ("cant_files", "read"),
+        ("files_read", "read"),
+        ("repl", "eval"),
+    ] {
+        assert_eq!(
+            request("tools/call", tool(name, json!({"action":action}))).await["isError"],
+            true
+        );
+    }
+    let mut call =
+        async |name: &str, args: Value| parse(request("tools/call", tool(name, args)).await);
+    let skills = call("cant_skills", json!({"action":"list"})).await;
+    assert!(skills
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["name"] == "orchard-guide"));
+    assert!(call(
+        "cant_skills",
+        json!({"action":"read","name":"orchard-guide"})
+    )
+    .await["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("Harvest apples"));
+    let room = call("cant_channels", json!({"action":"open","name":"fruit"})).await["channel"]
+        ["id"]
+        .clone();
+    assert!(room.is_string());
+    assert!(call("cant_channels", json!({"action":"list"}))
+        .await
+        .to_string()
+        .contains("fruit"));
+    let set = call(
+        "cant_room",
+        json!({"action":"set","channel":room,"name":"fruit","shared":true,"value":{"apples":3}}),
+    )
+    .await;
+    assert_eq!(
+        call(
+            "cant_room",
+            json!({"action":"get","channel":room,"key":set["key"]})
+        )
+        .await,
+        json!({"apples":3})
+    );
+    drop(ws);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while names(request("tools/list", json!({})).await) != base {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        request("tools/call", tool("ui_state", json!({}))).await["isError"],
+        true
+    );
+    drop(stdin);
+    assert!(client.wait().await.unwrap().success());
+    assert!(!runner.with_extension("started").exists());
+    assert!(
+        matches!(http_rpc(&endpoint,&DaemonRequest::ListWorkspaces,None).await.unwrap(),DaemonResponse::Workspaces{workspaces} if workspaces.is_empty())
+    );
 }

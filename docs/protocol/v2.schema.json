@@ -829,6 +829,23 @@
         }
       ]
     },
+    "ControlToolSpec": {
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "input_schema": true,
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "input_schema"
+      ],
+      "type": "object"
+    },
     "ConversationRequest": {
       "oneOf": [
         {
@@ -1642,6 +1659,94 @@
             "key",
             "request",
             "workspace_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "disabled_namespaces": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "launch": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReplLaunchId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "control_tools",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "arguments": true,
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "disabled_namespaces": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "launch": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReplLaunchId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "const": "control_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "tool",
+            "arguments"
           ],
           "type": "object"
         },
@@ -4753,6 +4858,48 @@
             "type",
             "session",
             "turns"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "tools": {
+              "items": {
+                "$ref": "#/$defs/ControlToolSpec"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "control_tools",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "tools"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "control_call",
+              "type": "string"
+            },
+            "value": true
+          },
+          "required": [
+            "type",
+            "ok"
           ],
           "type": "object"
         },

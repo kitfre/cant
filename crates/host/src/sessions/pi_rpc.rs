@@ -541,7 +541,6 @@ impl PiRpcProcess {
             stop_reason: "end_turn".to_string(),
             cancelled_sent: false,
             last_exact: None,
-            turn_usage: crate::usage_log::TurnTokenUsage::default(),
             thoughts: ThoughtBurstTracker::new(turn_seq),
         };
 
@@ -611,7 +610,6 @@ impl PiRpcProcess {
                             let final_text = state.assistant_text;
                             let final_stop_reason = state.stop_reason;
                             let final_error = state.turn_error;
-                            let final_usage = state.turn_usage;
                             if self.supports_session_stats {
                                 match self.query_session_stats(turn_seq, state.last_exact, stop, &mut on_event).await {
                                     PiStatsContextOutcome::Usage(usage) => {
@@ -622,9 +620,6 @@ impl PiRpcProcess {
                                     }
                                     PiStatsContextOutcome::Ignore => {}
                                 }
-                            }
-                            if final_usage.has_activity() {
-                                on_event(SessionEvent::TurnTokenUsage(final_usage));
                             }
                             on_event(SessionEvent::TurnComplete {
                                 assistant_text: final_text,
@@ -737,7 +732,7 @@ impl PiRpcProcess {
                         state.last_exact = None;
                     }
                     if let Some(billed) = parse_pi_turn_token_usage(&msg["usage"]) {
-                        state.turn_usage.saturating_add_assign(billed);
+                        on_event(SessionEvent::TurnTokenUsage(billed));
                     }
                     if !matches!(msg["stopReason"].as_str(), Some("aborted" | "error")) {
                         if let Some(w) =
@@ -801,6 +796,7 @@ impl PiRpcProcess {
                 let args = &rec["args"];
                 let (code, language, summary) = summarize_pi_tool_start(&tool_name, args);
                 on_event(SessionEvent::Activity {
+                    is_error: false,
                     summary,
                     active: true,
                     call_id,
@@ -821,6 +817,7 @@ impl PiRpcProcess {
                 };
                 let output = extract_pi_tool_result(&rec["result"]);
                 on_event(SessionEvent::Activity {
+                    is_error: is_err,
                     summary,
                     active: false,
                     call_id,
@@ -1120,7 +1117,6 @@ struct PiTurnState {
     stop_reason: String,
     cancelled_sent: bool,
     last_exact: Option<PiExact>,
-    turn_usage: crate::usage_log::TurnTokenUsage,
     thoughts: ThoughtBurstTracker,
 }
 

@@ -291,6 +291,17 @@ impl CommsHub {
         admit(ch.visibility == ChannelVisibility::Private)
     }
 
+    /// Standalone callers may belong to several rooms. A non-aware provider
+    /// must not see the caller if any of those memberships is private.
+    pub(crate) fn with_private_membership<T>(&self, sid: &str, admit: impl FnOnce(bool) -> T) -> T {
+        let inner = self.inner.lock().unwrap();
+        let private = inner
+            .channels
+            .values()
+            .any(|ch| ch.visibility == ChannelVisibility::Private && ch.members.contains(sid));
+        admit(private)
+    }
+
     pub(crate) fn is_private_room(&self, id: &str) -> bool {
         self.inner
             .lock()

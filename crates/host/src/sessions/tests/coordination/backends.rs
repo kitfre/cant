@@ -118,7 +118,7 @@ async fn plain_adapter_calls_cannot_claim_a_managed_identity() {
         (TEST_PSYCHOSCRIPT, "visitor", false),
         (TEST_MONTY, "visitor", true),
     ] {
-        Arc::get_mut(&mut ctx.workspace).unwrap().language = guest;
+        ctx.set_test_language(guest);
         ctx.session_id = sid.into();
         tokio::select! {
             result = cap.call(&ctx, json!({})) => assert!(!allowed && result.is_err()),

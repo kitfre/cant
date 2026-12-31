@@ -576,6 +576,7 @@ impl AgyInteractiveProcess {
                                         })
                                         .unwrap_or("Updating plan");
                                     on_event(AcpEvent::Activity {
+                                        is_error: false,
                                         summary: summary.to_string(),
                                         active: true,
                                         call_id: Some("plan".into()),
@@ -602,6 +603,7 @@ impl AgyInteractiveProcess {
                                 on_event(ev);
                             }
                             on_event(AcpEvent::Activity {
+                                is_error: false,
                                 summary: String::new(),
                                 active: false,
                                 call_id: None,
@@ -991,6 +993,7 @@ fn parse_tool_call_activity(update: &Value) -> Option<AcpEvent> {
         .or_else(|| update["kind"].as_str())
         .unwrap_or("tool");
     let status = update["status"].as_str().unwrap_or("in_progress");
+    let is_error = status == "failed" || update["rawOutput"]["isError"] == true;
     let active = !matches!(status, "completed" | "failed" | "cancelled");
 
     let raw_input_val = update
@@ -1041,6 +1044,7 @@ fn parse_tool_call_activity(update: &Value) -> Option<AcpEvent> {
             None => format!("{tool_name} ({status})"),
         };
         return Some(AcpEvent::Activity {
+            is_error,
             summary,
             active,
             call_id,
@@ -1079,6 +1083,7 @@ fn parse_tool_call_activity(update: &Value) -> Option<AcpEvent> {
     };
 
     Some(AcpEvent::Activity {
+        is_error,
         summary: format!("{raw_title} ({status})"),
         active,
         call_id,
@@ -1218,6 +1223,16 @@ async fn agy_exports_only_the_stamped_guests_mcp_route() {
 }
 
 #[cfg(test)]
+#[test]
+fn agy_failed_tool_update_marks_error() {
+    for status in ["failed", "completed", "cancelled"] {
+        let update = json!({"toolCallId":"sample","title":"error","status":status});
+        assert!(
+            matches!(parse_tool_call_activity(&update),Some(AcpEvent::Activity{active:false,is_error,..}) if is_error == (status == "failed"))
+        );
+    }
+}
+
 #[test]
 fn agy_parse_acp_turn_token_usage_extracts_billed_fields() {
     let parsed = parse_acp_turn_token_usage(&json!({

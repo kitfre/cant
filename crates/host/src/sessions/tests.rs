@@ -1615,10 +1615,12 @@ fn session_context_with_hub(fixture: &MockAcpFixture, comms: Arc<CommsHub>) -> C
         file_coverage: Arc::new(FileCoverageLedger::default()),
         outputs: Default::default(),
         pins: Default::default(),
-        workspace: Default::default(),
+        origin: crate::capability::CallOrigin::Execution(crate::capability::ExecutionContext {
+            workspace: Default::default(),
+            bindings: StubLang::empty_plan(),
+        }),
         catalog: Arc::clone(&catalog),
         extra_capabilities: Vec::new(),
-        bindings: StubLang::empty_plan(),
         jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
         comms,
         sessions,
@@ -2363,17 +2365,25 @@ fn turn_timing_tracker_unions_overlapping_tools_and_ignores_thoughts() {
     let t0 = std::time::Instant::now();
     let mut tracker = TurnTimingTracker::new(t0);
     // Thinking chunks (legacy and per-burst thought-{turn}-{n}) must not count as TTFT or tools.
-    tracker.on_activity(t0 + Duration::from_millis(30), Some("thought"), None, true);
+    tracker.on_activity(
+        t0 + Duration::from_millis(30),
+        Some("thought"),
+        None,
+        true,
+        false,
+    );
     tracker.on_activity(
         t0 + Duration::from_millis(50),
         Some("thought-1-0"),
         Some("thought"),
         true,
+        false,
     );
     tracker.on_activity(
         t0 + Duration::from_millis(75),
         Some("thought-1-0"),
         Some("thought"),
+        false,
         false,
     );
     tracker.on_activity(
@@ -2381,12 +2391,14 @@ fn turn_timing_tracker_unions_overlapping_tools_and_ignores_thoughts() {
         Some("thought-1-1"),
         None,
         true,
+        false,
     );
     tracker.on_activity(
         t0 + Duration::from_millis(100),
         Some("c1"),
         Some("repl"),
         true,
+        false,
     );
     // Overlapping second tool starts while c1 is still active.
     tracker.on_activity(
@@ -2394,21 +2406,25 @@ fn turn_timing_tracker_unions_overlapping_tools_and_ignores_thoughts() {
         Some("c2"),
         Some("repl"),
         true,
+        false,
     );
     tracker.on_activity(
         t0 + Duration::from_millis(300),
         Some("c1"),
         Some("repl"),
         false,
+        true,
     );
     tracker.on_activity(
         t0 + Duration::from_millis(450),
         Some("c2"),
         Some("repl"),
         false,
+        false,
     );
     // First assistant text arrives at 600ms, turn ends at 800ms.
     tracker.on_delta(t0 + Duration::from_millis(600));
+    assert_eq!(tracker.tool_errors, 1);
     let m = tracker.finish(t0 + Duration::from_millis(800), 1, Some(120));
     assert_eq!(m.turn_seq, 1);
     assert_eq!(m.init_ms, Some(120));
@@ -4612,10 +4628,12 @@ exec sleep 30
         file_coverage: Arc::new(FileCoverageLedger::default()),
         outputs: Default::default(),
         pins: Default::default(),
-        workspace: Default::default(),
+        origin: crate::capability::CallOrigin::Execution(crate::capability::ExecutionContext {
+            workspace: Default::default(),
+            bindings: StubLang::empty_plan(),
+        }),
         catalog: Arc::clone(&catalog),
         extra_capabilities: Vec::new(),
-        bindings: StubLang::empty_plan(),
         jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
         comms: Arc::clone(&comms),
         sessions: Arc::clone(&sessions),
@@ -13252,10 +13270,14 @@ exec sleep 10"#;
                 file_coverage: Default::default(),
                 outputs: Default::default(),
                 pins: Default::default(),
-                workspace: Default::default(),
+                origin: crate::capability::CallOrigin::Execution(
+                    crate::capability::ExecutionContext {
+                        workspace: Default::default(),
+                        bindings: StubLang::empty_plan(),
+                    },
+                ),
                 catalog,
                 extra_capabilities: vec![],
-                bindings: StubLang::empty_plan(),
                 jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
                 comms: mgr.comms.clone(),
                 sessions: mgr.clone(),
@@ -14627,6 +14649,110 @@ exec sleep 30
         }
     }
 
+    fn usage_store(dir: &Path) -> Arc<StateStore> {
+        Arc::new(
+            StateStore::open(&PersistenceConfig {
+                data_dir: Some(dir.to_owned()),
+                ..Default::default()
+            })
+            .unwrap()
+            .0,
+        )
+    }
+
+    fn usage_rows(dir: &Path) -> Vec<Value> {
+        let mut logs = fs::read_dir(dir.join("session-usage"))
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .collect::<Vec<_>>();
+        logs.sort();
+        logs.iter()
+            .flat_map(|path| {
+                fs::read_to_string(path)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    async fn wait_for_billing(dir: &Path, n: usize) -> Vec<Value> {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if dir.join("session-usage").is_dir() {
+                    let rows = usage_rows(dir);
+                    if rows.len() >= n {
+                        return rows;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn billed_cancel_and_transport_failure_keep_their_own_tool_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"demo","model":{"id":"demo","contextWindow":10000}}}'
+read -r first
+echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"tool_execution_start","toolName":"test","toolCallId":"a"}'
+echo '{"type":"tool_execution_end","toolName":"test","toolCallId":"a","isError":true}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"cancelled","usage":{"input":19}}}'
+echo '{"type":"agent_settled"}'
+read -r stats
+echo '{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":19,"contextWindow":10000}}}'
+read -r second
+echo '{"id":"prompt-4","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","usage":{"input":37}}}'
+exit 1
+"#;
+        let store = usage_store(dir.path());
+        let mgr = Arc::new(SessionManager::with_store(
+            Arc::new(CommsHub::with_store(store.clone())),
+            InteractiveLaunchConfig {
+                pi: super::pi_rpc::PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), script.into()],
+                },
+                ..Default::default()
+            },
+            store.clone(),
+        ));
+        let mut events = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+        mgr.prompt(&sess.id, "cancel".into()).await.unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+        wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+        mgr.prompt(&sess.id, "fail".into()).await.unwrap();
+        let rows = wait_for_billing(dir.path(), 2).await;
+        assert_eq!(rows.len(), 2);
+        for (n, row) in rows.iter().enumerate() {
+            assert_eq!(row["handle_turn"], n + 1);
+            assert_eq!(row["tool_calls"], 1 - n);
+            assert_eq!(row["tool_errors"], 1 - n);
+            assert_eq!(row["usage"]["input_tokens"], [19, 37][n]);
+            assert!(row["turn_ms"].as_u64().unwrap() >= row["tool_ms"].as_u64().unwrap());
+            assert!(row.get("rotated").is_none());
+        }
+        assert_eq!(rows[0]["context_percent"], 0.19);
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
     #[tokio::test]
     async fn auto_rotation_exact_threshold_no_loop_and_estimated_never_triggers() {
         use super::pi_rpc::PiLaunchConfig;
@@ -14649,7 +14775,7 @@ while IFS= read -r line; do
   if [ -n "$id" ]; then
     echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":85000,"size":100000}}}}}}'
     echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"turn reply"}}}}}}}}'
-    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\",\"usage\":{{\"inputTokens\":41}}}}}}"
   fi
 done
 "#,
@@ -14657,7 +14783,7 @@ done
             prompt_log = prompt_log
         ));
 
-        let store = Arc::new(crate::store::StateStore::in_memory());
+        let store = usage_store(dir.path());
         let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
         let mgr = Arc::new(SessionManager::with_store(
             comms,
@@ -14749,6 +14875,17 @@ done
         assert_ne!(cp2, cp1);
         let cp2_row = store.get_context_checkpoint(&cp2).unwrap().unwrap();
         assert_eq!(cp2_row.parent_cp_id.as_deref(), Some(cp1.as_str()));
+        let billed = usage_rows(dir.path());
+        assert_eq!(billed.len(), 3);
+        assert_eq!(billed[0]["rotated"], "usage");
+        assert_eq!(billed[0]["handle_turn"], 1);
+        assert_eq!(billed[1]["handle_turn"], 1);
+        assert!(billed[1].get("rotated").is_none());
+        assert_eq!(billed[2]["handle_turn"], 2);
+        assert_eq!(billed[2]["rotated"], "usage");
+        assert_eq!(billed[2]["context_tokens"], 85000);
+        assert_eq!(billed[2]["context_percent"], 85.0);
+        assert_eq!(billed[2]["usage"]["input_tokens"], 41);
         mgr.shutdown_all();
 
         // Estimated usage >= 80% on Pi MUST NEVER trigger auto-rotation!
@@ -17257,6 +17394,9 @@ read -r s3
 echo '{"id":"stats-7","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":175000,"contextWindow":200000}}}'
 read -r p4
 echo '{"id":"prompt-8","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"tool_execution_start","toolName":"read","toolCallId":"t4"}'
+echo '{"type":"tool_execution_end","toolName":"read","toolCallId":"t4","isError":true}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"input":20,"totalTokens":175000}}}'
 echo '{"type":"auto_compaction_end","result":{"summary":"harness auto compact"}}'
 echo '{"type":"agent_settled"}'
 read -r s4
@@ -17269,7 +17409,7 @@ exec sleep 30
         perms.set_mode(0o755);
         std::fs::set_permissions(&mock_pi, perms).unwrap();
 
-        let store = Arc::new(StateStore::in_memory());
+        let store = usage_store(dir.path());
         let mgr = Arc::new(SessionManager::with_store(
             Arc::new(CommsHub::with_store(Arc::clone(&store))),
             InteractiveLaunchConfig {
@@ -17330,6 +17470,16 @@ exec sleep 30
             "Pi auto_compaction_end must trigger deferred rotation onto curated checkpoint"
         );
 
+        let billed = usage_rows(dir.path());
+        assert_eq!(billed.len(), 4);
+        let row = &billed[3];
+        assert_eq!(row["rotated"], "compacted");
+        assert_eq!(row["handle_turn"], 4);
+        assert_eq!(row["tool_calls"], 1);
+        assert_eq!(row["tool_errors"], 1);
+        assert!(row["turn_ms"].as_u64().unwrap() >= row["tool_ms"].as_u64().unwrap());
+        assert!(row.get("context_tokens").is_none());
+        assert!(row.get("context_percent").is_none());
         store.flush();
         let rows = store.load_compaction_ceilings().unwrap();
         assert_eq!(rows.len(), 1);
@@ -18545,12 +18695,12 @@ while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
   if [ -n "$id" ]; then
     echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":900000,"size":1000000}}}}}}'
-    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\",\"usage\":{{\"inputTokens\":41}}}}}}"
   fi
 done
 "#
         ));
-        let store = Arc::new(StateStore::in_memory());
+        let store = usage_store(agy_fixture.dir.path());
         let mgr = Arc::new(SessionManager::with_store(
             Arc::new(CommsHub::with_store(Arc::clone(&store))),
             InteractiveLaunchConfig {
@@ -18624,6 +18774,7 @@ done
             "auto-rotation must yield to a queued idle-boundary manual Rotate instead of discarding it"
         );
 
+        assert_eq!(usage_rows(agy_fixture.dir.path())[0]["rotated"], "manual");
         mgr.shutdown_all();
         store.shutdown();
     }
@@ -18849,7 +19000,7 @@ while read -r line; do
         *)
             printf '%s\n' "$line" >> '{}'
             echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"⚠ Individual quota reached..."}}}}}}}}'
-            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\",\"usage\":{{\"inputTokens\":31}}}}}}"
             ;;
     esac
 done
@@ -18891,7 +19042,7 @@ done
         )
         .unwrap();
 
-        let store = Arc::new(StateStore::in_memory());
+        let store = usage_store(dir.path());
         let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
         let mgr = Arc::new(SessionManager::with_store(
             Arc::clone(&comms),
@@ -19035,6 +19186,17 @@ done
             final_summary.last_turn_metrics.as_ref(),
             Some(assistant_metrics)
         );
+        let rows = wait_for_billing(dir.path(), 2).await;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["turn_seq"] == 1
+            && row["handle_turn"] == 1
+            && row.get("rotated").is_none()));
+        assert!(rows
+            .iter()
+            .any(|r| r["driver"] == "agy" && r["usage"]["input_tokens"] == 31));
+        assert!(rows
+            .iter()
+            .any(|r| r["driver"] == "pi" && r["usage"]["total_tokens"] == 500));
         store.flush();
         let frames = store
             .list_context_frames(&started.id, None, None, None, 20)

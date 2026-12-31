@@ -117,7 +117,7 @@ impl Capability for ModuleOp {
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, Error> {
         // Use this submission's admitted projection, not a later catalog.
         let require = |path: [&str; 2]| {
-            if !ctx.bindings.metas().iter().any(|m| {
+            if !ctx.execution()?.bindings.metas().iter().any(|m| {
                 m.api_path == path && !is_path_disabled(&m.api_path, &ctx.disabled_namespaces)
             }) {
                 return Err(Error::Disabled(path.join(".")));
@@ -135,13 +135,14 @@ impl Capability for ModuleOp {
             require(["modules", "discard"])?;
         }
         let unavailable = || Error::Disabled("workspace modules".into());
-        let (lang_dir, ext) = language_layout(ctx.workspace.language).ok_or_else(unavailable)?;
+        let (lang_dir, ext) = language_layout(ctx.language()).ok_or_else(unavailable)?;
         let guard = ctx
+            .execution()?
             .workspace
             .module_scope()
             .filter(|g| {
                 !g.is_revoked()
-                    && g.language() == ctx.workspace.language.id
+                    && g.language() == ctx.language().id
                     && g.sid() == ctx.session_id
                     && Path::new(&g.scope().cwd) == ctx.cwd
             })

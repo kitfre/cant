@@ -18,11 +18,13 @@ fn context(dir: &tempfile::TempDir) -> CallContext {
         file_coverage: Default::default(),
         outputs: Default::default(),
         pins: Default::default(),
-        workspace: Default::default(),
+        origin: crate::capability::CallOrigin::Execution(crate::capability::ExecutionContext {
+            workspace: Default::default(),
+            bindings: StubLang::empty_plan(),
+        }),
         catalog,
         extra_capabilities: vec![],
         disabled_namespaces: vec![],
-        bindings: StubLang::empty_plan(),
         jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
         sessions: Arc::new(SessionManager::new(comms.clone())),
         comms,
@@ -166,8 +168,14 @@ async fn reset_kills_entire_group_even_with_a_live_master() {
     expect(&ctx, id, "ready").await;
     // Hold the master open so neither hangup nor killing just the leader can
     // fake EOF: the same-group grandchild must release its slave descriptor.
-    let stream = ctx.workspace.ptys.stream(id.as_str().unwrap()).unwrap();
-    ctx.workspace.ptys.clear();
+    let stream = ctx
+        .execution()
+        .unwrap()
+        .workspace
+        .ptys
+        .stream(id.as_str().unwrap())
+        .unwrap();
+    ctx.execution().unwrap().workspace.ptys.clear();
     assert!(call(&ctx, "read", handle).await.is_err());
     assert!(
         timeout(Duration::from_secs(3), stream.read(4))
@@ -182,7 +190,7 @@ async fn reset_kills_entire_group_even_with_a_live_master() {
 async fn shutdown_joins_all_group_owners_before_returning() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(&dir);
-    let terminals = &ctx.workspace.ptys;
+    let terminals = &ctx.execution().unwrap().workspace.ptys;
     let mut owners = Vec::new();
     for _ in 0..2 {
         let handle = call(&ctx, "start", json!({"argv":["sleep","30"]}))
@@ -256,7 +264,7 @@ async fn admission_ownership_limits_and_lost_delivery() {
     start.delivery_rollback(&ctx, &handle).unwrap()();
     assert!(call(&ctx, "read", handle).await.is_err());
     call(&ctx, "start", args).await.unwrap();
-    ctx.workspace.ptys.shutdown().await;
+    ctx.execution().unwrap().workspace.ptys.shutdown().await;
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 //! Context checkpoint materialization, auto-brief generation, pin tracking, and deferred rotation.
 
 use super::*;
+use crate::usage_log::{PendingSessionUsage, RotationReason};
 
 impl SessionManager {
     pub(super) fn enrich_summary_with(
@@ -744,7 +745,8 @@ impl SessionManager {
         session_id: &str,
         runtime_gen: u64,
         rotation: PendingRotation,
-        is_manual: bool,
+        reason: RotationReason,
+        mut usage: Option<PendingSessionUsage>,
         proc: InteractiveBackend,
         push_guard: Option<PushGuard>,
         stop: &CancellationToken,
@@ -831,8 +833,8 @@ impl SessionManager {
             while let Ok(admitted) = cmd_rx.try_recv() {
                 drained_cmd.push(admitted);
             }
-            let mut target_cp_id = cp_id;
-            if !is_manual {
+            let mut target_cp_id = cp_id.clone();
+            if reason != RotationReason::Manual {
                 if let Some(pending) = entry.pending_rotation.as_ref() {
                     if pending.checkpoint_id.is_some() {
                         target_cp_id = pending.checkpoint_id.clone();
@@ -869,6 +871,14 @@ impl SessionManager {
                     }
                     return Err(Box::new((proc, push_guard, err)));
                 }
+            }
+            // A queued manual checkpoint can win during auto-checkpoint creation.
+            if let Some(row) = &mut usage {
+                row.rotated(if target_cp_id != cp_id {
+                    RotationReason::Manual
+                } else {
+                    reason
+                });
             }
             // Park before cancelling the launch, and revoke before releasing either lock.
             let names = if cwd_change {
@@ -936,6 +946,7 @@ impl SessionManager {
             }
             pending_cwds
         };
+        drop(usage);
         let _ = proc.shutdown().await;
         drop(push_guard);
         for (queued_cwd, queued_reply) in pending_cwds {

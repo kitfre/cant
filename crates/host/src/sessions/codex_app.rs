@@ -385,7 +385,6 @@ impl CodexAppProcess {
         let mut final_fallback: Option<String> = None;
         let mut cancelled_sent = false;
         let mut thoughts = ThoughtBurstTracker::new(turn_seq);
-        let mut latest_total: Option<crate::usage_log::TurnTokenUsage> = None;
 
         loop {
             let msg = if let Some(queued) = early.pop_front() {
@@ -526,16 +525,6 @@ impl CodexAppProcess {
                             if let Some(act) = thoughts.finalize() {
                                 on_event(act);
                             }
-                            if let Some(tot) = latest_total.take() {
-                                let delta = crate::usage_log::TurnTokenUsage::delta_from_cumulative(
-                                    self.last_logged_total,
-                                    tot,
-                                );
-                                self.last_logged_total = Some(tot);
-                                if delta.has_activity() {
-                                    on_event(SessionEvent::TurnTokenUsage(delta));
-                                }
-                            }
                             let err = turn_error(&params["error"], "Codex turn error");
                             on_event(SessionEvent::TurnComplete {
                                 assistant_text,
@@ -572,7 +561,15 @@ impl CodexAppProcess {
                                             .unwrap_or(tot);
                                         self.last_logged_total = Some(baseline);
                                     }
-                                    latest_total = Some(tot);
+                                    let delta =
+                                        crate::usage_log::TurnTokenUsage::delta_from_cumulative(
+                                            self.last_logged_total,
+                                            tot,
+                                        );
+                                    self.last_logged_total = Some(tot);
+                                    if delta.has_activity() {
+                                        on_event(SessionEvent::TurnTokenUsage(delta));
+                                    }
                                 }
                                 if let Some(mut usage) = parse_codex_token_usage(
                                     params,
@@ -593,16 +590,6 @@ impl CodexAppProcess {
                             }
                             if let Some(act) = thoughts.finalize() {
                                 on_event(act);
-                            }
-                            if let Some(tot) = latest_total.take() {
-                                let delta = crate::usage_log::TurnTokenUsage::delta_from_cumulative(
-                                    self.last_logged_total,
-                                    tot,
-                                );
-                                self.last_logged_total = Some(tot);
-                                if delta.has_activity() {
-                                    on_event(SessionEvent::TurnTokenUsage(delta));
-                                }
                             }
                             if let Some(items) = turn["items"].as_array() {
                                 for item in items {
@@ -927,6 +914,11 @@ fn extract_codex_reasoning_text(item: &Value) -> Option<String> {
 fn parse_codex_item_activity(item: &Value, active: bool) -> Option<SessionEvent> {
     let kind = item["type"].as_str()?;
     let call_id = item["id"].as_str().map(ToString::to_string);
+    let is_error = !active
+        && (matches!(item["status"].as_str(), Some("failed" | "declined"))
+            || !item["error"].is_null()
+            || item["result"]["isError"] == true
+            || item["exitCode"].as_i64().is_some_and(|code| code != 0));
     match kind {
         "commandExecution" => {
             let cmd = item["command"].as_str().unwrap_or("command");
@@ -942,6 +934,7 @@ fn parse_codex_item_activity(item: &Value, active: bool) -> Option<SessionEvent>
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
             Some(SessionEvent::Activity {
+                is_error,
                 summary,
                 active,
                 call_id,
@@ -958,6 +951,7 @@ fn parse_codex_item_activity(item: &Value, active: bool) -> Option<SessionEvent>
                 "Updated files".into()
             };
             Some(SessionEvent::Activity {
+                is_error,
                 summary,
                 active,
                 call_id,
@@ -974,6 +968,8 @@ fn parse_codex_item_activity(item: &Value, active: bool) -> Option<SessionEvent>
             let language = item["arguments"]["language"].as_str().map(str::to_owned);
             let summary = if active {
                 format!("{server}/{tool}")
+            } else if is_error {
+                format!("{server}/{tool} ✗")
             } else {
                 format!("{server}/{tool} ✓")
             };
@@ -986,6 +982,7 @@ fn parse_codex_item_activity(item: &Value, active: bool) -> Option<SessionEvent>
                         .and_then(|v| serde_json::to_string_pretty(v).ok())
                 });
             Some(SessionEvent::Activity {
+                is_error,
                 summary,
                 active,
                 call_id,
@@ -1003,6 +1000,28 @@ fn parse_codex_item_activity(item: &Value, active: bool) -> Option<SessionEvent>
 mod tests {
     use super::*;
     use crate::usage_log::TurnTokenUsage;
+
+    #[test]
+    fn codex_tool_failures_use_structured_completion_fields() {
+        for item in [
+            json!({"type":"commandExecution","exitCode":1}),
+            json!({"type":"fileChange","status":"failed"}),
+            json!({"type":"mcpToolCall","result":{"isError":true}}),
+            json!({"type":"mcpToolCall","error":{"message":"unavailable"}}),
+        ] {
+            assert!(matches!(
+                parse_codex_item_activity(&item, false),
+                Some(SessionEvent::Activity { is_error: true, .. })
+            ));
+        }
+        assert!(matches!(
+            parse_codex_item_activity(&json!({"type":"mcpToolCall","result":"error"}), false),
+            Some(SessionEvent::Activity {
+                is_error: false,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn codex_cumulative_and_resumed_baseline_deltas() {

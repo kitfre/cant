@@ -287,11 +287,23 @@ impl Capability for ExternalAdapterCapability {
         args: Value,
         name: &str,
     ) -> Result<Value, CapabilityError> {
-        if !ctx.workspace.allows_session_tools() {
-            return Err(CapabilityError::NotFound(self.meta.public_name()));
-        }
-        if let Some((launch, scope)) = ctx.workspace.managed_caller() {
-            return self.call_managed(ctx, launch, scope, args, name).await;
+        use crate::capability::CallOrigin;
+        match &ctx.origin {
+            CallOrigin::Control { launch, .. } => {
+                if let Some(launch) = launch {
+                    return self.call_managed(ctx, launch, None, args, name).await;
+                }
+            }
+            CallOrigin::Execution(exec) => {
+                if !exec.workspace.allows_session_tools() {
+                    return Err(CapabilityError::NotFound(self.meta.public_name()));
+                }
+                if let Some((launch, scope)) = exec.workspace.managed_caller() {
+                    return self
+                        .call_managed(ctx, launch, Some(scope), args, name)
+                        .await;
+                }
+            }
         }
         let hub = self
             .adapter
@@ -302,7 +314,7 @@ impl Capability for ExternalAdapterCapability {
         // key cannot assert a managed identity to a daemon-wide provider.
         // Check the registry before taking the hub lock, not a SID prefix.
         let managed_sid = ctx.sessions.has_session(&ctx.session_id);
-        let pending = {
+        let pending = self.with_control_privacy(ctx, || {
             let guard = hub.read().unwrap();
             if managed_sid && guard.global_adapters.contains(&self.adapter.adapter_id) {
                 return Err(CapabilityError::NotFound(self.meta.public_name()));
@@ -313,13 +325,35 @@ impl Capability for ExternalAdapterCapability {
                 args,
                 name,
                 || true,
-            )?
-        };
+            )
+        })?;
         pending.receive().await
     }
 }
 
 impl ExternalAdapterCapability {
+    // Keep room membership stable through enqueue, never across the reply await.
+    // Lock order: managed launch (if any), comms, adapter hub.
+    fn with_control_privacy<T>(
+        &self,
+        ctx: &CallContext,
+        send: impl FnOnce() -> Result<T, CapabilityError>,
+    ) -> Result<T, CapabilityError> {
+        if self.adapter.private_room_aware
+            || !matches!(ctx.origin, crate::capability::CallOrigin::Control { .. })
+        {
+            return send();
+        }
+        ctx.comms
+            .with_private_membership(&ctx.session_id, |private| {
+                if private {
+                    Err(CapabilityError::NotFound(self.meta.public_name()))
+                } else {
+                    send()
+                }
+            })
+    }
+
     // The caller holds the hub read lock through the non-blocking send.
     fn enqueue<'a>(
         &self,

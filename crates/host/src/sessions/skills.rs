@@ -4468,10 +4468,14 @@ done
                 file_coverage: Arc::new(FileCoverageLedger::default()),
                 outputs: Default::default(),
                 pins: Default::default(),
-                workspace: Default::default(),
+                origin: crate::capability::CallOrigin::Execution(
+                    crate::capability::ExecutionContext {
+                        workspace: Default::default(),
+                        bindings: StubLang::empty_plan(),
+                    },
+                ),
                 catalog: catalog.clone(),
                 extra_capabilities: Vec::new(),
-                bindings: StubLang::empty_plan(),
                 jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
                 comms: comms.clone(),
                 sessions: sessions.clone(),
@@ -4595,7 +4599,7 @@ done
             primary["markdown"],
             DOC.replace("Example guidance.", "Janet example.")
         );
-        Arc::get_mut(&mut guest.workspace).unwrap().language = TEST_PSYCHOSCRIPT;
+        guest.set_test_language(TEST_PSYCHOSCRIPT);
         let listed = list_cap.call(&guest, json!({})).await.unwrap();
         assert!(listed
             .as_array()
@@ -4782,10 +4786,12 @@ done
             file_coverage: Arc::new(FileCoverageLedger::default()),
             outputs: Default::default(),
             pins: Default::default(),
-            workspace: Default::default(),
+            origin: crate::capability::CallOrigin::Execution(crate::capability::ExecutionContext {
+                workspace: Default::default(),
+                bindings: StubLang::empty_plan(),
+            }),
             catalog,
             extra_capabilities: Vec::new(),
-            bindings: StubLang::empty_plan(),
             jobs,
             comms: repl.comms().clone(),
             sessions: repl.sessions().clone(),
@@ -5184,10 +5190,12 @@ done
             file_coverage: Arc::new(FileCoverageLedger::default()),
             outputs: Default::default(),
             pins: Default::default(),
-            workspace: Default::default(),
+            origin: crate::capability::CallOrigin::Execution(crate::capability::ExecutionContext {
+                workspace: Default::default(),
+                bindings: StubLang::empty_plan(),
+            }),
             catalog,
             extra_capabilities: Vec::new(),
-            bindings: StubLang::empty_plan(),
             jobs,
             comms: repl.comms().clone(),
             sessions: repl.sessions().clone(),
