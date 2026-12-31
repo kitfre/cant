@@ -276,6 +276,21 @@ impl CommsHub {
         admit()
     }
 
+    // Check home membership and visibility through policy enqueue, never through the await.
+    pub(crate) fn with_guest_policy_home<T>(
+        &self,
+        sid: &str,
+        room: &str,
+        admit: impl FnOnce(bool) -> Option<T>,
+    ) -> Option<T> {
+        let inner = self.inner.lock().unwrap();
+        let ch = inner.channels.get(room)?;
+        if inner.managed.get(sid)?.as_deref() != Some(room) || !ch.active_member(sid) {
+            return None;
+        }
+        admit(ch.visibility == ChannelVisibility::Private)
+    }
+
     pub(crate) fn is_private_room(&self, id: &str) -> bool {
         self.inner
             .lock()

@@ -2307,8 +2307,15 @@ impl ReplManager {
                 if owner.is_revoked() {
                     return Err(durable::STALE.into());
                 }
-                if let Some(old) = guard.get(&map_key).and_then(|s| s.watch.as_ref()) {
-                    if old.scope.is_revoked() {
+                if let Some(slot) = guard.get_mut(&map_key) {
+                    let old = slot.watch.as_ref().ok_or(durable::STALE)?;
+                    if old.scope.parked() {
+                        slot.resume_rotation(
+                            selection.as_ref().unwrap(),
+                            &self.workspaces,
+                            &map_key,
+                        )?;
+                    } else if old.scope.is_revoked() {
                         guard.remove(&map_key);
                     } else if !old.scope.same_epoch(owner) {
                         return Err(durable::STALE.into());
@@ -2408,6 +2415,9 @@ impl ReplManager {
             },
         );
         let frame_sid = pool_sid.unwrap_or_else(|| sid.clone());
+        if let Some(pins) = scope.and_then(|s| self.sessions.take_carried_pins(s)) {
+            ws.pins = pins;
+        }
         let register = !is_close;
         let register = register
             && scope.is_none_or(|s| s.is_managed() && !matches!(request, ReplRequest::Reset));

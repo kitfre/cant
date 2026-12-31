@@ -361,6 +361,7 @@ async fn set_cwd_detaches_live_idle_and_migrates_hibernated_error_interrupted_an
                     created_at: 100,
                     updated_at: 100,
                     checkpoint_seed_pending: false,
+                    guest_pinned: false,
                     repl_guest: Some(GuestId::Janet),
                 })))
                 .unwrap();

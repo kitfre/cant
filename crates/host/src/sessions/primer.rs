@@ -273,7 +273,7 @@ impl SessionManager {
     pub(super) fn consume_pending_checkpoint_seed(
         &self,
         session_id: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<(String, Option<String>)>, String> {
         let mut inner = self.inner.lock().unwrap();
         let Some(entry) = inner.sessions.get_mut(session_id) else {
             return Ok(None);
@@ -289,7 +289,7 @@ impl SessionManager {
         };
         let seed = store.consume_pending_checkpoint_seed(session_id, &cp_id)?;
         entry.checkpoint_seed_pending = false;
-        Ok(Some(seed))
+        Ok(Some((seed, entry.guest_switch_note.take())))
     }
 
     pub(super) fn build_resume_replay_preamble(

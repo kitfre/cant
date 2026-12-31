@@ -445,6 +445,14 @@ async fn explicit_guest_override_and_guest_policy_v1_routing() {
     );
     assert!(rx.try_recv().is_err());
 
+    let cp = mgr
+        .materialize_auto_checkpoint(&in_private.id, in_private.channel_id.as_deref())
+        .unwrap();
+    assert!(mgr.schedule_rotation(&in_private.id, cp.id).unwrap());
+    wait_for_status(&mut events, &in_private.id, SessionStatus::Hibernated).await;
+    assert!(!mgr.inner.lock().unwrap().sessions[&in_private.id].guest_pinned);
+    assert!(rx.try_recv().is_err());
+
     // 5. Closed public room whose #name is reused by an open private room must never
     // shadow the private room or emit GuestPolicyV1 before admission denial.
     let old_public = mgr
@@ -626,9 +634,33 @@ async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
             Backend::Lua
         ]
     );
-    assert!(mgr
-        .available_backends_for_driver(InteractiveDriver::Codex)
-        .contains(&Backend::Lua));
+    assert_eq!(
+        mgr.available_backends_for_driver(InteractiveDriver::Codex),
+        vec![Backend::PsychoScript, Backend::Lua]
+    );
+    let mut codex = voted.clone();
+    codex.driver = "codex".into();
+    let codex_responder = tokio::spawn(async move {
+        let frame = rx.recv().await.unwrap();
+        let call_id = match frame {
+            WsServerFrame::GuestPolicyV1 {
+                call_id, available, ..
+            } => {
+                assert_eq!(available, vec![Backend::PsychoScript, Backend::Lua]);
+                call_id
+            }
+            other => panic!("expected GuestPolicyV1, got {other:?}"),
+        };
+        _session.resolve_result(&call_id, true, Some(json!({ "guest": "monty" })), None);
+        (_session, rx)
+    });
+    assert_eq!(
+        mgr.rotation_guest(&codex, GuestId::PsychoScript, &CancellationToken::new())
+            .await,
+        None
+    );
+    let (_session, mut rx) = codex_responder.await.unwrap();
+    assert!(rx.try_recv().is_err());
     let explicit_monty = mgr
         .start_with_admission(
             StartSessionOpts {

@@ -333,6 +333,8 @@ impl Scope {
 }
 
 struct Epoch {
+    // Protect an idle cursor from GC between launches. Never authorizes a call.
+    parked: std::sync::atomic::AtomicBool,
     language: String,
     scope: Scope,
     revoked: CancellationToken,
@@ -340,6 +342,9 @@ struct Epoch {
 }
 
 impl Epoch {
+    fn parked(&self) -> bool {
+        self.parked.load(std::sync::atomic::Ordering::Acquire) && !self.revoked.is_cancelled()
+    }
     fn expired(&self) -> bool {
         self.revoked.is_cancelled()
             || self
@@ -353,6 +358,14 @@ impl Epoch {
 pub(crate) struct ScopeGuard(Arc<Epoch>);
 
 impl ScopeGuard {
+    pub(crate) fn set_parked(&self, parked: bool) {
+        self.0
+            .parked
+            .store(parked, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn parked(&self) -> bool {
+        self.0.parked()
+    }
     pub(crate) fn same_epoch(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -368,6 +381,11 @@ impl ScopeGuard {
         } else {
             self.0.revoked.cancelled().await
         }
+    }
+    // A parked workspace may outlive the driver launch, but never the lease,
+    // room or session. This token alone never authorizes a REPL request.
+    pub(crate) fn authority_revoked(&self) -> &CancellationToken {
+        &self.0.revoked
     }
     pub(crate) fn language(&self) -> &str {
         &self.0.language
@@ -481,7 +499,7 @@ impl Registry {
     ) -> bool {
         let entries = self.scopes.lock().unwrap();
         entries.iter().filter_map(Weak::upgrade).any(|entry| {
-            !entry.expired()
+            (!entry.expired() || entry.parked())
                 && entry.language == language
                 && entry.scope.sid == sid
                 && entry.scope.cwd == cwd
@@ -530,6 +548,7 @@ impl Registry {
             }
         }
         let epoch = Arc::new(Epoch {
+            parked: false.into(),
             language: language.to_owned(),
             scope,
             revoked,

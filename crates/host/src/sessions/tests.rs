@@ -3755,6 +3755,7 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
             ),
         ] {
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                guest_pinned: false,
                 repl_guest: Some(crate::config::GuestId::Janet),
                 summary: SessionSummary {
                     id: sid.into(),
@@ -4264,6 +4265,7 @@ exec sleep 30
             ("sess_err", SessionStatus::Error, Some("fatal 429".into())),
         ] {
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                guest_pinned: false,
                 repl_guest: Some(crate::config::GuestId::Janet),
                 summary: SessionSummary {
                     id: sid.into(),
@@ -4742,6 +4744,7 @@ async fn wake_session_rejects_missing_cwd_even_with_a_valid_mount() {
             )
             .unwrap();
         store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+            guest_pinned: false,
             repl_guest: Some(crate::config::GuestId::Janet),
             summary: SessionSummary {
                 id: "sess_moved".into(),
@@ -15180,6 +15183,7 @@ done
                 .channel
                 .id;
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                guest_pinned: false,
                 repl_guest: Some(crate::config::GuestId::Janet),
                 summary: SessionSummary {
                     id: sid.into(),
@@ -15841,6 +15845,7 @@ done
         {
             let (store, _) = StateStore::open(&cfg).unwrap();
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                guest_pinned: false,
                 repl_guest: Some(crate::config::GuestId::Janet),
                 summary: SessionSummary {
                     id: sid.into(),
@@ -15964,6 +15969,7 @@ done
         {
             let (store, _) = StateStore::open(&cfg).unwrap();
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                guest_pinned: false,
                 repl_guest: Some(crate::config::GuestId::Janet),
                 summary: SessionSummary {
                     id: sid.into(),
@@ -20870,6 +20876,7 @@ done
             .channel;
         store
             .commit(StoreOp::UpsertSession(Box::new(SessionRow {
+                guest_pinned: false,
                 repl_guest: Some(crate::config::GuestId::Janet),
                 summary: SessionSummary {
                     id: "steward".into(),
@@ -21120,6 +21127,7 @@ async fn remove_session_persists_eval_summary_before_session_events_cascade() {
             .join_channel("sess_eval_peer", Path::new("/workspace/demo"), &ch_id)
             .unwrap();
         store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+            guest_pinned: false,
             repl_guest: Some(crate::config::GuestId::Monty),
             summary: SessionSummary {
                 id: "sess_eval_peer".into(),

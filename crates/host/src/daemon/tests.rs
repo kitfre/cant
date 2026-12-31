@@ -1961,6 +1961,7 @@ pub(super) fn restored_session_with(
     {
         let (store, _) = StateStore::open(&cfg).unwrap();
         store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+            guest_pinned: false,
             repl_guest: Some(language.identity().id.parse().unwrap()),
             summary: SessionSummary {
                 id: "sess_dead".into(),

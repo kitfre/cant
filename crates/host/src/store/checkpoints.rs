@@ -165,6 +165,22 @@ pub(crate) struct Cursor {
 
 pub(crate) struct Flight(Cursor);
 
+impl Cursor {
+    /// Transfer only an idle cursor to a freshly authorized launch of the same workspace.
+    pub(crate) fn resume_rotation(&mut self, next: &ScopeGuard) -> Result<()> {
+        if !next.is_managed()
+            || next.is_revoked()
+            || !self.guard.parked()
+            || self.guard.scope() != next.scope()
+            || self.guard.language() != next.language()
+        {
+            return Err(Fault::Stale);
+        }
+        self.guard = next.clone();
+        Ok(())
+    }
+}
+
 fn effective_checkpoint_cap(cfg: &PersistenceConfig) -> u64 {
     match (cfg.repl_snapshots_max_bytes(), cfg.max_total_bytes()) {
         (0, 0) => u64::MAX,

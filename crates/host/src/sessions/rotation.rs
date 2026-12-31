@@ -82,15 +82,49 @@ impl SessionManager {
             return;
         }
         let registration = PinRegistration {
+            carried: None,
             pins: Arc::downgrade(pins),
             scope: scope.cloned(),
         };
         let mut map = self.session_pins.lock().unwrap();
-        map.retain(|_, r| r.pins.strong_count() > 0);
+        map.retain(|_, r| r.pins.strong_count() > 0 && r.current());
         // A replacement may have registered since this request was admitted.
         if registration.current() {
             map.insert(session_id.to_owned(), registration);
         }
+    }
+
+    pub(crate) fn carry_pins(
+        &self,
+        scope: &crate::store::checkpoints::ScopeGuard,
+        pins: Arc<crate::capabilities::workspace::Pins>,
+    ) {
+        self.session_pins.lock().unwrap().insert(
+            scope.sid().to_owned(),
+            PinRegistration {
+                pins: Arc::downgrade(&pins),
+                carried: Some(pins),
+                scope: Some(scope.clone()),
+            },
+        );
+    }
+
+    pub(crate) fn take_carried_pins(
+        &self,
+        scope: &crate::store::checkpoints::ScopeGuard,
+    ) -> Option<Arc<crate::capabilities::workspace::Pins>> {
+        let mut map = self.session_pins.lock().unwrap();
+        let registration = map.get_mut(scope.sid())?;
+        if !scope.is_managed()
+            || scope.is_revoked()
+            || !registration.current()
+            || registration.scope.as_ref()?.scope() != scope.scope()
+        {
+            return None;
+        }
+        let pins = registration.carried.take()?;
+        registration.scope = Some(scope.clone());
+        Some(pins)
     }
 
     pub(crate) fn unregister_pins(&self, session_id: &str) {
@@ -629,6 +663,7 @@ impl SessionManager {
         // `inner` so no concurrent `UpsertSession` (e.g. rename) can overwrite the rotated state!
         if let Some(ref store) = self.store {
             store.commit(StoreOp::RotateSession {
+                switch_guest: None,
                 session_id: session_id.to_owned(),
                 active_checkpoint_id: checkpoint_id.clone(),
                 updated_at: now_ms(),
@@ -662,6 +697,46 @@ impl SessionManager {
         Ok(true)
     }
 
+    pub(super) async fn rotation_guest(
+        &self,
+        summary: &SessionSummary,
+        old: GuestId,
+        stop: &CancellationToken,
+    ) -> Option<GuestId> {
+        let driver = InteractiveDriver::parse(&summary.driver).ok()?;
+        let available = self.available_backends_for_driver(driver);
+        let request = |private| {
+            self.adapters.request_guest_policy(
+                summary.channel_id.as_deref(),
+                private,
+                summary.role,
+                driver.name(),
+                &available,
+            )
+        };
+        let vote = match &summary.channel_id {
+            Some(room) => self
+                .comms
+                .with_guest_policy_home(&summary.id, room, request),
+            None => request(false),
+        }?;
+        let guest = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return None,
+            choice = vote => Self::backend_to_guest_id(choice?),
+        };
+        if guest == old {
+            return None;
+        }
+        self.check_janet_summary(
+            self.managed_language(Some(guest)).ok()?,
+            summary,
+            Some(driver),
+        )
+        .ok()?;
+        Some(guest)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn perform_deferred_rotation(
         mgr: &Arc<Self>,
@@ -675,6 +750,36 @@ impl SessionManager {
         ticket: Ticket,
         cmd_rx: &mut mpsc::Receiver<Admitted>,
     ) -> Result<(), Box<(InteractiveBackend, Option<PushGuard>, String)>> {
+        // Only live context boundaries roll a guest, not cwd-only restarts, bounces
+        // or snapshots. The generation fence below still owns the final decision.
+        let mut switch_guest = None;
+        let mut workspace = None;
+        if cp_id.is_some() && mgr.store.is_some() {
+            let (summary, pinned, old) = {
+                let inner = mgr.inner.lock().unwrap();
+                let Some(entry) = inner.sessions.get(session_id) else {
+                    return Ok(());
+                };
+                if entry.runtime.generation != runtime_gen || stop.is_cancelled() {
+                    return Ok(());
+                }
+                (entry.summary.clone(), entry.guest_pinned, entry.repl_guest)
+            };
+            if let Some(old) = old.filter(|_| !pinned) {
+                switch_guest = mgr.rotation_guest(&summary, old, stop).await;
+            }
+            if let (Some(workspaces), Some(old)) = (mgr.janet_launches.get(), old) {
+                let prepare = workspaces.prepare_rotation(&summary, old, switch_guest.is_some());
+                workspace = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(()),
+                    result = prepare => match result {
+                        Ok(workspace) => workspace,
+                        Err(err) => return Err(Box::new((proc, push_guard, err))),
+                    },
+                };
+            }
+        }
         // Atomically fence, yield to any queued manual Rotate target, commit SQLite RotateSession,
         // AND transition the in-memory entry inside one locked section BEFORE awaiting
         // `proc.shutdown()`. This prevents any concurrent `UpsertSession` (e.g. `rename_session`)
@@ -732,6 +837,7 @@ impl SessionManager {
             }
             if let (Some(store), Some(cp_id)) = (mgr.store.as_ref(), target_cp_id.as_ref()) {
                 if let Err(err) = store.commit(StoreOp::RotateSession {
+                    switch_guest,
                     session_id: session_id.to_owned(),
                     active_checkpoint_id: cp_id.clone(),
                     updated_at: now_ms(),
@@ -747,7 +853,19 @@ impl SessionManager {
                     return Err(Box::new((proc, push_guard, err)));
                 }
             }
+            // Park before cancelling the launch, and revoke before releasing either lock.
+            let names = workspace.as_mut().map(|ws| ws.commit()).unwrap_or_default();
             let live = entry.runtime.take_live().unwrap();
+            drop(workspace);
+            if let Some(new) = switch_guest {
+                let old = entry.repl_guest.replace(new).unwrap();
+                let mut note = format!("REPL switched {} → {}", old.as_str(), new.as_str());
+                if !names.is_empty() {
+                    note.push_str("; cleared old bindings: ");
+                    note.push_str(&names.join(", "));
+                }
+                entry.guest_switch_note = Some(note);
+            }
             entry.summary.status = SessionStatus::Hibernated;
             entry.set_driver_handle(None);
             entry.summary.context_usage = None;

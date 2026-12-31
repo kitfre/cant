@@ -281,7 +281,7 @@ impl SessionManager {
         let mut skill_context = spawn_env.session_skills.format_prompt_context(syntax);
 
         let mut immediate_cmd: Option<Admitted> = None;
-        let mut pending_failover_seed: Option<String> = None;
+        let mut pending_failover_seed: Option<(String, Option<String>)> = None;
 
         loop {
             let Admitted {
@@ -435,15 +435,19 @@ impl SessionManager {
 
                     // Atomically fetch + consume durable checkpoint seed ONLY after an eligible
                     // non-recovery turn is claimed; propagate storage/missing-seed failures cleanly.
-                    let mut consumed_checkpoint_seed: Option<String> = None;
-                    let context = if let Some(seed) = pending_failover_seed.take() {
-                        consumed_checkpoint_seed = Some(seed.clone());
+                    let mut consumed_checkpoint_seed = None;
+                    let mut guest_switch = None;
+                    let context = if let Some((seed, note)) = pending_failover_seed.take() {
+                        guest_switch = note;
+                        consumed_checkpoint_seed = Some((seed.clone(), guest_switch.clone()));
                         Some(seed)
                     } else if !recovery && !mgr.cwd_diverged(&session_id, &cwd_path) {
                         match mgr.consume_pending_checkpoint_seed(&session_id) {
-                            Ok(Some(seed)) => {
+                            Ok(Some((seed, note))) => {
                                 seed_delivered_this_handle = true;
-                                consumed_checkpoint_seed = Some(seed.clone());
+                                guest_switch = note;
+                                consumed_checkpoint_seed =
+                                    Some((seed.clone(), guest_switch.clone()));
                                 Some(seed)
                             }
                             Ok(None) if context_resume && turns_on_handle == 0 => {
@@ -518,8 +522,8 @@ impl SessionManager {
                     // Correct it after the history, outside the immutable seed and its budget.
                     let effective_prompt = match context {
                         Some(seed) => format!(
-                            "{seed}\n\n[context recovery · {}] {}\n\n{effective_prompt}",
-                            pin_language.name, pin_language.recovery_guidance(),
+                            "{seed}\n\n[context recovery · {}] {}{}\n\n{effective_prompt}",
+                            pin_language.name, guest_switch.map(|n| format!("{n}\n")).unwrap_or_default(), pin_language.recovery_guidance(),
                         ),
                         None if refresh_guest && native_resume => format!(
                             "[workbench-resume]\n{}\n{effective_prompt}",

@@ -10,6 +10,7 @@ use cant_host::{
     jobs::{driver::WorkerDriverRegistry, JobManager},
     repl::ReplManager,
     runner_process::RunnerExecutable,
+    sessions::driver::InteractiveLaunchConfig,
     store::StateStore,
 };
 use cant_lang_janet::JanetLanguage;
@@ -22,7 +23,7 @@ use std::{
     sync::Arc,
 };
 
-fn open_mixed(state: &Path) -> Arc<ReplManager> {
+fn open_mixed(state: &Path, launch: InteractiveLaunchConfig) -> Arc<ReplManager> {
     let cfg = PersistenceConfig {
         data_dir: Some(state.to_path_buf()),
         ..Default::default()
@@ -51,7 +52,7 @@ fn open_mixed(state: &Path) -> Arc<ReplManager> {
             adapters,
             jobs,
             store,
-            Default::default(),
+            launch,
         )
         .unwrap(),
     )
@@ -81,7 +82,7 @@ async fn mixed_host_boots_with_monty_and_evaluates_both_janet_and_monty() {
         env: Default::default(),
     };
 
-    let mgr = open_mixed(&state);
+    let mgr = open_mixed(&state, Default::default());
 
     // ToolInfo succeeds for Monty on a Janet-primary mixed host.
     let (_desc, monty_schema) = mgr.tool_info("monty", &[], None).await.unwrap();
@@ -133,7 +134,7 @@ async fn mixed_host_boots_with_monty_and_evaluates_both_janet_and_monty() {
     mgr.shutdown().await;
     drop(mgr);
 
-    let mgr = open_mixed(&state);
+    let mgr = open_mixed(&state, Default::default());
     let janet_after = mgr
         .run_guest(GuestId::Janet, make_key(GuestId::Janet), eval("(+ n 2)"))
         .await
@@ -149,4 +150,276 @@ async fn mixed_host_boots_with_monty_and_evaluates_both_janet_and_monty() {
     assert!(monty_after.text.contains("102"), "{}", monty_after.text);
 
     mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn guest_policy_rotates_live_workspaces_only_on_a_different_vote() {
+    use cant_host::{
+        daemon::{run_daemon_with_guard, shutdown_daemon, DaemonSocketGuard},
+        sessions::{agy_acp::AgyLaunchConfig, StartSessionOpts},
+        transport::{
+            client::{http_rpc, WsClient},
+            DaemonEndpoint,
+        },
+    };
+    use cant_protocol::daemon::{
+        AdapterScope, AgentRole, Backend, DaemonRequest as Request, DaemonResponse as Response,
+        ReplLaunchId, SessionStatus, WsClientFrame, WsServerFrame,
+    };
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.join("cant.sock");
+    let endpoint = DaemonEndpoint::Unix(socket.clone());
+    let guard = DaemonSocketGuard::bind(&socket).await.unwrap();
+    let launch = InteractiveLaunchConfig {
+        agy: AgyLaunchConfig {
+            program: "/bin/sh".into(),
+            prefix_args: vec!["-euc".into(), r#"
+                printf '%s' "$CANT_REPL_LAUNCH" > "launch.$CANT_WORKER_SESSION_ID.${CANT_REPL_GUEST:-janet}"
+                read -r init
+                echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+                read -r new
+                echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"demo"}}'
+                while read -r line; do
+                    printf '%s\n' "$line" > prompt.tmp && mv prompt.tmp prompt
+                    echo '{"jsonrpc":"2.0","id":10,"result":{"stopReason":"end_turn"}}'
+                done
+            "#.into()],
+        },
+        ..Default::default()
+    };
+    let mgr = open_mixed(&root, launch);
+    let server = tokio::spawn(run_daemon_with_guard(guard, mgr.clone()));
+    let mut ws = WsClient::connect(&endpoint).await.unwrap();
+    ws.send_frame(&WsClientFrame::Request {
+        id: "attach".into(),
+        idempotency_key: None,
+        request: Request::AttachAdapter {
+            adapter_id: "policy".into(),
+            session_id: "demo".into(),
+            scope: AdapterScope::Global,
+            private_room_aware: false,
+            rotation_policy_v1: false,
+            guest_policy_v1: true,
+            capabilities: vec![],
+            worker_driver: None,
+        },
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        ws.recv_frame().await.unwrap().unwrap(),
+        WsServerFrame::Response {
+            response: Response::AdapterAttached {
+                guest_policy_v1: true,
+                ..
+            },
+            ..
+        }
+    ));
+    let vote = async |ws: &mut WsClient, response: Option<serde_json::Value>| {
+        let frame = timeout(Duration::from_secs(5), ws.recv_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WsServerFrame::GuestPolicyV1 {
+            call_id,
+            available,
+            role,
+            driver,
+            ..
+        } = frame
+        else {
+            panic!("{frame:?}")
+        };
+        assert_eq!(driver, "agy");
+        assert_eq!(role, AgentRole::Steward);
+        assert_eq!(available, [Backend::Janet, Backend::Monty]);
+        if let Some(guest) = response {
+            ws.send_frame(&WsClientFrame::AdapterResult {
+                call_id,
+                ok: true,
+                value: Some(json!({"guest":guest})),
+                error: None,
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let sessions = mgr.sessions();
+    let opts = StartSessionOpts {
+        driver: "agy".into(),
+        cwd: root.display().to_string(),
+        ..Default::default()
+    };
+    let (started, ()) = tokio::join!(
+        sessions.start_session(StartSessionOpts {
+            role: AgentRole::Steward,
+            channel: Some("#orchard".into()),
+            ..opts.clone()
+        }),
+        vote(&mut ws, Some(json!("janet")))
+    );
+    let sid = started.unwrap().id;
+    let wait = async |id: &str, status| {
+        timeout(Duration::from_secs(8), async {
+            loop {
+                let s = sessions.session_history(id).unwrap().0;
+                assert_ne!(s.status, SessionStatus::Error, "{s:?}");
+                if s.status == status {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let call = async |id: &str, language: &str, request| {
+        let launch = fs::read_to_string(root.join(format!("launch.{id}.{language}"))).unwrap();
+        let request = Request::ReplManagedV1 {
+            launch: ReplLaunchId(launch),
+            key: WorkspaceKey {
+                session_id: id.into(),
+                cwd: root.display().to_string(),
+                language: language.into(),
+                disabled_namespaces: vec![],
+                worker_driver: "agy".into(),
+                env: Default::default(),
+            },
+            request,
+        };
+        let reply = http_rpc(&endpoint, &request, None).await.unwrap();
+        let Response::Repl(reply) = reply else {
+            panic!("{reply:?}")
+        };
+        assert!(!reply.is_error, "{}", reply.text);
+        reply
+    };
+    let eval = async |id: &str, language: &str, code: &str| {
+        call(
+            id,
+            language,
+            ReplRequest::Eval {
+                code: code.into(),
+                inputs: Default::default(),
+                tool_summary: None,
+            },
+        )
+        .await
+    };
+    wait(&sid, SessionStatus::Idle).await;
+    let original = eval(
+        &sid,
+        "janet",
+        r#"(def apples 42) (workspace/pin "fruit" {"count" apples})"#,
+    )
+    .await;
+    // A repeated vote, an abstention and an unanswered call all retain the same worker.
+    for choice in [Some(json!("janet")), Some(json!(null)), None] {
+        eval(&sid, "janet", "(ctx/checkpoint :rotate true)").await;
+        vote(&mut ws, choice).await;
+        wait(&sid, SessionStatus::Hibernated).await;
+        sessions.wake_session(&sid, false).await.unwrap();
+        wait(&sid, SessionStatus::Idle).await;
+        let warm = eval(&sid, "janet", "apples").await;
+        assert_eq!(warm.workspace_id, original.workspace_id);
+        assert!(
+            warm.text.contains("42") && !warm.text.contains("Restored Janet"),
+            "{}",
+            warm.text
+        );
+    }
+    eval(&sid, "janet", "(ctx/checkpoint :rotate true)").await;
+    vote(&mut ws, Some(json!("monty"))).await;
+    wait(&sid, SessionStatus::Hibernated).await;
+    let saved = |id: &str| {
+        mgr.store()
+            .load_sessions_snapshot()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.row.summary.id == id)
+            .unwrap()
+            .row
+    };
+    assert_eq!(saved(&sid).repl_guest, Some(GuestId::Monty));
+    assert!(!saved(&sid).guest_pinned);
+    sessions.wake_session(&sid, false).await.unwrap();
+    wait(&sid, SessionStatus::Idle).await;
+    let switched = eval(
+        &sid,
+        "monty",
+        "assert workspace.pins()['fruit']['count'] == 42",
+    )
+    .await;
+    assert_ne!(switched.workspace_id, original.workspace_id);
+    sessions.prompt(&sid, "continue".into()).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !root.join("prompt").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let prompt = fs::read_to_string(root.join("prompt")).unwrap();
+    assert!(
+        prompt.contains(
+            "[context recovery · Monty] REPL switched janet → monty; cleared old bindings: apples"
+        ),
+        "{prompt}"
+    );
+
+    // Returning to Janet must not restore a stale image of the cleared bindings.
+    wait(&sid, SessionStatus::Idle).await;
+    eval(&sid, "monty", "ctx.checkpoint(rotate=True)").await;
+    vote(&mut ws, Some(json!("janet"))).await;
+    wait(&sid, SessionStatus::Hibernated).await;
+    sessions.wake_session(&sid, false).await.unwrap();
+    wait(&sid, SessionStatus::Idle).await;
+    let fresh = call(
+        &sid,
+        "janet",
+        ReplRequest::Inspect {
+            name: None,
+            origin: None,
+            offset: None,
+            limit: None,
+        },
+    )
+    .await;
+    assert_eq!(fresh.raw_value.unwrap()["items"], json!([]));
+    let carried = eval(
+        &sid,
+        "janet",
+        r#"(get-in (workspace/pins) ["fruit" "count"])"#,
+    )
+    .await;
+    assert_eq!(carried.raw_value.unwrap()["preview"], "42");
+
+    let pinned = sessions
+        .start_session(StartSessionOpts {
+            guest: Some(Backend::Monty),
+            ..opts
+        })
+        .await
+        .unwrap()
+        .id;
+    wait(&pinned, SessionStatus::Idle).await;
+    eval(&pinned, "monty", "ctx.checkpoint(rotate=True)").await;
+    wait(&pinned, SessionStatus::Hibernated).await;
+    assert!(saved(&pinned).guest_pinned);
+    assert_eq!(saved(&pinned).repl_guest, Some(GuestId::Monty));
+    assert!(timeout(Duration::from_millis(100), ws.recv_frame())
+        .await
+        .is_err());
+    ws.close().await;
+    shutdown_daemon(&socket).await.unwrap();
+    server.await.unwrap().unwrap();
 }

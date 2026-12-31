@@ -34,7 +34,7 @@ struct Terminal {
     _expiry: AbortOnDropHandle<()>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Terminals(Arc<Mutex<HashMap<String, Terminal>>>);
 
 impl Terminals {

@@ -900,6 +900,7 @@ async fn sessions_set_cwd_cli_and_protocol_v2_roundtrip_persists_across_restart(
                 created_at: 100,
                 updated_at: 100,
                 checkpoint_seed_pending: false,
+                guest_pinned: false,
                 repl_guest: Some(cant_host::config::GuestId::Janet),
             },
         )));

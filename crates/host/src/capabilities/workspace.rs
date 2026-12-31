@@ -23,6 +23,10 @@ enum Op {
 }
 
 impl Pins {
+    pub(crate) fn copy_for_rotation(&self) -> Self {
+        Self(Mutex::new(self.snapshot()))
+    }
+
     pub fn snapshot(&self) -> Map<String, Value> {
         self.0.lock().unwrap().clone()
     }

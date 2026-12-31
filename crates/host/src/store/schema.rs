@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 31;
+pub const CURRENT_SCHEMA_VERSION: u32 = 32;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -967,6 +967,36 @@ fn run_migrations_with_dir(
         // Some v22 stores predate the optional display extension on session_activities.
         ensure_activity_display(conn)?;
         migrate_v31_session_events(conn)?;
+    }
+    if version < 32 {
+        let migration = |e| classify_migration_error("v32 explicit guest override", e);
+        let tx = conn.transaction().map_err(migration)?;
+        let compatible = tx
+            .query_row(
+                "SELECT type = 'INTEGER' COLLATE NOCASE AND [notnull] = 1 AND dflt_value IS '0'
+             FROM pragma_table_info('sessions') WHERE name = 'guest_pinned' COLLATE NOCASE",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(migration)?;
+        match compatible {
+            None => tx
+                .execute_batch(
+                    "ALTER TABLE sessions ADD COLUMN guest_pinned INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(migration)?,
+            Some(true) => (),
+            Some(false) => {
+                return Err(DbOpenError::Migration {
+                    context: "v32 explicit guest override",
+                    detail: "expected guest_pinned INTEGER NOT NULL DEFAULT 0".into(),
+                })
+            }
+        }
+        tx.pragma_update(None, "user_version", 32u32)
+            .map_err(migration)?;
+        tx.commit().map_err(migration)?;
     }
     ensure_local_fts_seeded(conn, data_dir)?;
     if data_dir.is_some() && version < CURRENT_SCHEMA_VERSION {
@@ -2882,6 +2912,32 @@ mod tests {
         assert_eq!(turns[2].metrics, None);
         assert_eq!(turns[3].metrics, Some(expected_metrics));
         store.shutdown();
+    }
+
+    #[test]
+    fn v32_preserves_assigned_guest_without_inventing_an_override() {
+        let mut db = open_in_memory().unwrap();
+        db.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN guest_pinned;
+            INSERT INTO sessions(id,driver,cwd,created_at,updated_at,repl_guest)
+            VALUES ('demo','pi','/workspace/demo',1,1,'monty');
+            PRAGMA user_version=31;",
+        )
+        .unwrap();
+        run_migrations(&mut db, 31).unwrap();
+        let pinned = |db: &Connection| {
+            db.query_row(
+                "SELECT guest_pinned FROM sessions WHERE repl_guest='monty'",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(!pinned(&db));
+        db.execute_batch("UPDATE sessions SET guest_pinned=1; PRAGMA user_version=31;")
+            .unwrap();
+        run_migrations(&mut db, 31).unwrap();
+        assert!(pinned(&db));
     }
 
     #[test]

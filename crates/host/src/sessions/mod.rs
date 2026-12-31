@@ -484,6 +484,8 @@ impl SampleOrigin {
 }
 
 struct SessionEntry {
+    guest_pinned: bool,
+    guest_switch_note: Option<String>,
     repl_guest: Option<GuestId>,
     imported_through: Option<u64>,
     summary: SessionSummary,
@@ -598,6 +600,7 @@ impl SessionEntry {
             | TurnState::RetryStarting(InterruptedTurn { seq, .. }) => (None, Some(seq)),
         };
         SessionRow {
+            guest_pinned: self.guest_pinned,
             repl_guest: self.repl_guest,
             summary: self.summary.clone(),
             daemon_epoch_id,
@@ -690,6 +693,7 @@ enum PreparedSession {
 
 enum LaunchMode {
     Fresh {
+        guest_pinned: bool,
         registration: Option<skills::WorkbenchSkills>,
     },
     Resume {
@@ -914,6 +918,8 @@ pub(crate) struct ReplReceipt {
 }
 
 struct PinRegistration {
+    // Only retained between clean rotation and the first new managed admission.
+    carried: Option<Arc<crate::capabilities::workspace::Pins>>,
     pins: std::sync::Weak<crate::capabilities::workspace::Pins>,
     scope: Option<crate::store::checkpoints::ScopeGuard>,
 }
@@ -921,7 +927,11 @@ struct PinRegistration {
 impl PinRegistration {
     fn current(&self) -> bool {
         if let Some(scope) = &self.scope {
-            return !scope.is_revoked();
+            return if self.carried.is_some() {
+                !scope.authority_revoked().is_cancelled()
+            } else {
+                !scope.is_revoked()
+            };
         }
         true
     }
@@ -1197,6 +1207,8 @@ impl SessionManager {
                         sessions_inner.sessions.insert(
                             sid,
                             SessionEntry {
+                                guest_pinned: ps.row.guest_pinned,
+                                guest_switch_note: None,
                                 repl_guest: ps.row.repl_guest,
                                 imported_through: ps.imported_through,
                                 summary: hydrated_summary,
@@ -2255,7 +2267,10 @@ impl SessionManager {
                 writer,
                 push_guard,
             },
-            LaunchMode::Fresh { registration },
+            LaunchMode::Fresh {
+                registration,
+                guest_pinned: opts.guest.is_some(),
+            },
         );
         if launched.is_err() && active_checkpoint_id.is_some() {
             if let Some(ref store) = self.store {
@@ -2648,11 +2663,13 @@ impl SessionManager {
             let mut inner = self.inner.lock().unwrap();
             let (retry, handoff) = match mode {
                 LaunchMode::Resume { retry, handoff, .. } => (retry, handoff),
-                LaunchMode::Fresh { .. } => {
+                LaunchMode::Fresh { guest_pinned, .. } => {
                     inner.order.push(session_id.clone());
                     inner.sessions.insert(
                         session_id.clone(),
                         SessionEntry {
+                            guest_pinned,
+                            guest_switch_note: None,
                             repl_guest: Some(repl_guest),
                             imported_through: None,
                             summary: summary.clone(),
@@ -3572,6 +3589,7 @@ impl SessionManager {
         entry.summary.active_checkpoint_id = None;
         entry.summary.last_checkpoint_stats = None;
         entry.checkpoint_seed_pending = false;
+        entry.guest_switch_note = None;
         entry.pending_rotation = None;
         let ctx_cfg = self.context_config_policy();
         Self::enrich_summary_with(&ctx_cfg, &mut entry.summary, false);

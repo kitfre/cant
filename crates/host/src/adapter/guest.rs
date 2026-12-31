@@ -1,4 +1,4 @@
-//! Optional daemon-wide new-session guest policy callback (`guest_policy_v1`),
+//! Optional daemon-wide guest policy callback (`guest_policy_v1`),
 //! mirroring `rotation_policy_v1`. Not a capability available to guest code.
 
 use super::*;
@@ -35,7 +35,7 @@ impl AdapterHub {
     }
 
     /// Ask the owning `guest_policy_v1` adapter to choose a guest backend for a
-    /// new session. Returns `None` immediately when no adapter owns the policy,
+    /// new session or clean context rotation. Returns `None` immediately when no adapter owns the policy,
     /// `available.len() <= 1`, or the target channel is private and the adapter
     /// did not opt into `private_room_aware`.
     pub(crate) fn request_guest_policy(

@@ -1,6 +1,7 @@
 //! Private checkpoint lifecycle. A live runner and the cursor returned for
 //! that precise attempt move together. No retry after a dispatch fence.
 mod admission;
+mod rotation;
 #[cfg(test)]
 mod tests;
 
@@ -777,10 +778,19 @@ impl Watch {
             deferred_seq: 0,
             checkpoint_saves: 0,
         });
+        Self::monitor(selected, slots, key)
+    }
+
+    fn monitor(selected: &Selection, slots: &Arc<Slots>, key: SlotKey) -> Self {
+        let scope = selected.scope.clone();
         let old = scope.clone();
         let weak = Arc::downgrade(slots);
         let task = tokio::spawn(async move {
             old.revoked().await;
+            // A clean rotation parks the runner but still observes authority loss.
+            if old.parked() {
+                old.authority_revoked().cancelled().await;
+            }
             if let Some(slots) = weak.upgrade() {
                 retire(&slots, &key, &old).await;
             }
@@ -799,7 +809,7 @@ pub(super) async fn retire(slots: &Slots, key: &SlotKey, old: &ScopeGuard) {
     if map
         .get(key)
         .and_then(|slot| slot.watch.as_ref())
-        .is_some_and(|w| w.scope.same_epoch(old))
+        .is_some_and(|w| w.scope.same_epoch(old) && !old.parked())
     {
         map.remove(key);
     }
@@ -1201,7 +1211,7 @@ impl ReplWorkspace {
             return false;
         }
         let can_reap = self.durable.as_ref().is_some_and(|d| {
-            !d.scope.is_revoked()
+            (!d.scope.is_revoked() || d.scope.parked())
                 && matches!(
                     d.phase,
                     Phase::Idle {

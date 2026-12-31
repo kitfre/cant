@@ -122,6 +122,8 @@ pub struct SessionRow {
     pub summary: SessionSummary,
     /// Absent or unreadable pins cannot authorize a managed launch.
     pub repl_guest: Option<GuestId>,
+    /// Only an explicit guest override disables policy re-roll on rotation.
+    pub guest_pinned: bool,
     pub daemon_epoch_id: Option<String>,
     pub driver_handle_json: Option<String>,
     pub in_flight_turn_seq: Option<u64>,
@@ -310,6 +312,7 @@ pub enum StoreOp {
     },
     AppendContextFrame(Box<context::NewContextFrame>),
     RotateSession {
+        switch_guest: Option<GuestId>,
         session_id: String,
         active_checkpoint_id: String,
         updated_at: u64,
@@ -2008,8 +2011,8 @@ fn apply_op_collecting(
                     handle, role, status,
                     daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
                     resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at,
-                    context_usage_json, active_checkpoint_id, checkpoint_seed_pending, repl_guest
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+                    context_usage_json, active_checkpoint_id, checkpoint_seed_pending, repl_guest, guest_pinned
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
                  ON CONFLICT(id) DO UPDATE SET
                     channel_id=excluded.channel_id,
                     parent_session_id=excluded.parent_session_id,
@@ -2053,6 +2056,7 @@ fn apply_op_collecting(
                     row.summary.active_checkpoint_id,
                     if row.checkpoint_seed_pending { 1i64 } else { 0i64 },
                     row.repl_guest.map(GuestId::as_str),
+                    row.guest_pinned,
                 ],
             )
             .map_err(|e| format!("upsert session {}: {e}", row.summary.id))?;
@@ -2329,6 +2333,7 @@ fn apply_op_collecting(
             let _ = context::append_frame(conn, blobs, req, max_context_frames)?;
         }
         StoreOp::RotateSession {
+            switch_guest,
             session_id,
             active_checkpoint_id,
             updated_at,
@@ -2356,12 +2361,28 @@ fn apply_op_collecting(
                          active_checkpoint_id = ?2,
                          checkpoint_seed_pending = 1,
                          pending_rotation_cp_id = NULL,
-                         updated_at = ?3
-                     WHERE id = ?1 AND status != 'stopped'",
-                    params![session_id, active_checkpoint_id, *updated_at as i64],
+                         updated_at = ?3,
+                         repl_guest = COALESCE(?4, repl_guest)
+                     WHERE id = ?1 AND status != 'stopped' AND (?4 IS NULL OR guest_pinned = 0)",
+                    params![
+                        session_id,
+                        active_checkpoint_id,
+                        *updated_at as i64,
+                        switch_guest.map(GuestId::as_str)
+                    ],
                 )
                 .map_err(|e| format!("rotate session {session_id}: {e}"))?;
             require_one(n, "rotate session")?;
+            if switch_guest.is_some() {
+                // A later A → B → A must not resurrect cleared bindings. Keep the
+                // admission (including module files) and unrelated directories intact.
+                revoked_blobs.extend(delete_checkpoints(
+                    conn,
+                    "owner = ?1 AND cwd = (SELECT cwd FROM sessions WHERE id = ?1)
+                     AND home IS (SELECT channel_id FROM sessions WHERE id = ?1)",
+                    params![session_id],
+                )?);
+            }
         }
         StoreOp::SetSessionCwd {
             session_id,
@@ -2887,7 +2908,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                     handle, role, status,
                     daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
                     resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at,
-                    left_room, recovery_attempted_seq, context_usage_json, active_checkpoint_id, checkpoint_seed_pending, repl_guest
+                    left_room, recovery_attempted_seq, context_usage_json, active_checkpoint_id, checkpoint_seed_pending, repl_guest, guest_pinned
              FROM sessions ORDER BY created_at ASC",
         )
         .map_err(|e| format!("prepare load sessions: {e}"))?;
@@ -2933,6 +2954,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                         auto_rotate_percent: None,
                         last_checkpoint_stats: None,
                     },
+                    guest_pinned: r.get(26)?,
                     repl_guest: r.get_ref(25)?.as_str().ok().and_then(|id| id.parse().ok()),
                     daemon_epoch_id: r.get(10)?,
                     driver_handle_json: r.get(11)?,
@@ -3760,6 +3782,7 @@ mod tests {
                 },
             });
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                guest_pinned: false,
                 repl_guest: Some(GuestId::Janet),
                 summary: SessionSummary {
                     id: "sess_abc".into(),
@@ -3864,6 +3887,7 @@ mod tests {
                 ("sess_stop", SessionStatus::Stopped, None),
             ] {
                 store.send(StoreOp::UpsertSession(Box::new(SessionRow {
+                    guest_pinned: false,
                     repl_guest: Some(GuestId::Janet),
                     summary: SessionSummary {
                         id: sid.into(),
@@ -4582,6 +4606,7 @@ mod tests {
         };
         let make_session =
             |sid: &str, cid: &str, status: SessionStatus, interrupted: Option<u64>| SessionRow {
+                guest_pinned: false,
                 repl_guest: Some(GuestId::Janet),
                 summary: SessionSummary {
                     id: sid.into(),
@@ -5211,6 +5236,7 @@ mod tests {
             assert!(notice.is_none());
             store
                 .commit(StoreOp::UpsertSession(Box::new(SessionRow {
+                    guest_pinned: false,
                     repl_guest: Some(GuestId::Janet),
                     summary: SessionSummary {
                         id: "sess-metrics".into(),
