@@ -50,7 +50,7 @@ impl GuestLanguage for LuaLanguage {
         path.join(".")
     }
     fn admits_path(&self, path: &[String]) -> bool {
-        is_valid_api_path(path) && !reserved(&path[0]) && path[0] != "host_json"
+        valid_projection(path) && !reserved(&path[0])
     }
     fn project(&self, metas: Vec<CapabilityMeta>) -> Arc<dyn BindingPlan> {
         let rows = metas.iter().map(Call::new).collect();
@@ -76,6 +76,15 @@ fn spelling(path: &[String]) -> String {
         raw
     }
 }
+// Mirror Vm::install for dynamic routes and for the runner wire snapshot.
+fn valid_projection(path: &[String]) -> bool {
+    path.len() <= 16
+        && path.iter().all(|part| part.len() <= 512)
+        && is_valid_api_path(path)
+        && path[0] != "host_json"
+        && spelling(path).len() <= 512
+}
+
 pub fn keyword(name: &str) -> bool {
     matches!(
         name,
@@ -192,8 +201,7 @@ pub fn validate_snapshot(snapshot: &Bindings) -> Result<Vec<Call>, String> {
         || snapshot.api_paths.len() != rows.len()
         || spread.len() != rows.iter().filter(|r| r.kind == Kind::Spread).count()
         || rows.iter().zip(&snapshot.api_paths).any(|(r, path)| {
-            !is_valid_api_path(path)
-                || path[0] == "host_json"
+            !valid_projection(path)
                 || (reserved(&path[0]) && path[0] != "json")
                 || r.path != *path
                 || r.name != spelling(path)
@@ -264,5 +272,23 @@ impl BindingPlan for Plan {
             }
         }
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_paths_fit_the_vm_projection() {
+        let lua = LuaLanguage::with_runner("cant-lua-runner".into());
+        assert!(lua.admits_path(&vec!["x".into(); 16]));
+        assert!(!lua.admits_path(&vec!["x".into(); 17]));
+        assert!(lua.admits_path(&["x".repeat(512)]));
+        assert!(!lua.admits_path(&["x".repeat(513)]));
+        assert!(lua.admits_path(&["card".into(), "x".repeat(507)]));
+        assert!(!lua.admits_path(&["card".into(), "x".repeat(508)]));
+        // Host JSON tools have a longer projected spelling than the raw path.
+        assert!(!valid_projection(&["json".into(), "x".repeat(503)]));
     }
 }

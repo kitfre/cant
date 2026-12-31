@@ -2019,9 +2019,9 @@ pub(super) fn resolve_live_codex_session_locked(
         .strip_prefix("codex-")
         .filter(|t| !t.is_empty())?;
     inner.sessions.values().find_map(|entry| {
-        // Managed JS uses its stamped session ID, never a native thread alias.
+        // Launch-only guests require their stamped session ID, never a native thread alias.
         let matched = entry.runtime.active()
-            && entry.repl_guest != Some(crate::config::GuestId::PsychoScript)
+            && entry.repl_guest.is_none_or(|g| g.language().integration().exposure.allows_session(false))
             && entry.summary.driver.eq_ignore_ascii_case("codex")
             && entry
                 .driver_handle_json

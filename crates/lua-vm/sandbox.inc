@@ -325,8 +325,15 @@ static void project(lua_State *L, Span paths) {
         while (name.n) {
             push(L, component(&name));
             int k = lua_gettop(L);
-            if (first && (lookup(L, &BASE, k) || lookup(L, &USER, k)))
+            if (first && lookup(L, &BASE, k))
                 luaL_error(L, "reserved capability");
+            /* A new adapter or reply can collide with a persistent global or
+             * imported module. Leave that entire root out of TOOLS until the
+             * turn after the user clears it. Never shadow or evict USER. */
+            if (first && lookup(L, &USER, k)) {
+                lua_pop(L, 2);  /* existing value and key */
+                break;
+            }
             first = 0;
             lua_pushvalue(L, k);
             lua_rawget(L, k - 1);

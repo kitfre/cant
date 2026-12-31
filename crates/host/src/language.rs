@@ -198,17 +198,20 @@ impl Language {
     }
 
     pub(crate) fn check_managed_driver(self, driver: &str) -> Result<(), String> {
-        if self.guest() == Some(GuestId::Lua) && driver == "codex" {
-            return Ok(());
-        }
-        let expected = match (self.integration().managed, driver) {
-            (Managed::Primary | Managed::MixedOnly, "pi" | "agy")
-            | (Managed::MixedOnly, "codex") => return Ok(()),
-            (Managed::Primary, _) => "Pi or agy",
-            (Managed::MixedOnly, _) => "Pi, agy or codex",
-            (Managed::Unsupported, _) => {
+        let codex = match self.integration().managed {
+            Managed::Primary => self.guest() == Some(GuestId::Lua),
+            Managed::MixedOnly => true,
+            Managed::Unsupported => {
                 return Err(format!("{} does not support managed sessions.", self.name))
             }
+        };
+        if matches!(driver, "pi" | "agy") || (codex && driver == "codex") {
+            return Ok(());
+        }
+        let expected = if codex {
+            "Pi, agy or codex"
+        } else {
+            "Pi or agy"
         };
         Err(format!(
             "Managed {} sessions require the {expected} driver",

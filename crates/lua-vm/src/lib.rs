@@ -355,7 +355,10 @@ impl Vm {
         let mut data = vec![];
         for m in modules {
             check(
-                valid(m.name) && valid(m.provenance) && !m.provenance.contains('\n'),
+                valid(m.name)
+                    && !m.name.contains('\n')
+                    && valid(m.provenance)
+                    && !m.provenance.contains('\n'),
                 "invalid module",
             )?;
             field(&mut data, m.name)?;

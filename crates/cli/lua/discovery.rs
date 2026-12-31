@@ -43,22 +43,22 @@ impl<'a> Project<'a> {
             }
         }
         if !records.is_empty() {
-            let occupied: BTreeSet<_> = vm
+            let globals: BTreeMap<_, _> = vm
                 .inspect()
                 .map_err(io::Error::other)?
                 .into_iter()
-                .filter(|r| r.module.is_none())
-                .map(|r| r.name)
+                .map(|r| (r.name, r.module.is_some()))
                 .collect();
             for record in records {
                 let name = record.name.as_str();
                 if !is_valid_module_name(name)
                     || reserved(name)
                     || matches!(name, "tools" | "modules" | "host_json")
-                    || occupied.contains(name)
+                    || globals.get(name) == Some(&false)
                     || record.source.len() > MAX_MODULE_SOURCE_BYTES
                     || records.iter().filter(|r| r.name == name).count() != 1
-                    || calls.iter().any(|c| c.name.split('.').next() == Some(name))
+                    || (!globals.contains_key(name)
+                        && calls.iter().any(|c| c.name.split('.').next() == Some(name)))
                     || mounts
                         .iter()
                         .flat_map(|m| &m.exports)
@@ -196,15 +196,16 @@ impl<'a> Project<'a> {
                 rows.push((score, row));
             }
         };
-        let mut loaded = BTreeSet::new();
-        for v in vm.inspect().map_err(io::Error::other)? {
-            if let Some(m) = v.module {
+        let mut occupied = BTreeSet::new();
+        let visible = vm.inspect().map_err(io::Error::other)?;
+        for v in &visible {
+            occupied.insert(v.name.as_str());
+            if let Some(m) = &v.module {
                 if !user {
-                    for export in m.exports {
-                        add(self.module_row(&v.name, &export, &m.provenance, true), None);
+                    for export in &m.exports {
+                        add(self.module_row(&v.name, export, &m.provenance, true), None);
                     }
                 }
-                loaded.insert(v.name);
                 continue;
             }
             add(
@@ -221,6 +222,10 @@ impl<'a> Project<'a> {
         }
         if !user {
             for c in calls {
+                // Mirror the VM: roots shadowed by USER are not callable this turn.
+                if occupied.contains(c.name.split('.').next().unwrap()) {
+                    continue;
+                }
                 add(
                     json!({
                         "name":c.name,
@@ -260,7 +265,7 @@ impl<'a> Project<'a> {
                     regex::Regex::new(r"(?m)(?:^|[,;{])\s*(?:function\s+([A-Za-z_]\w*)\s*\(|([A-Za-z_]\w*)\s*=\s*function\s*\()").unwrap()
                 });
                 for (root, c) in &self.0 {
-                    if loaded.contains(*root) {
+                    if occupied.contains(*root) {
                         continue;
                     }
                     let mut seen = BTreeSet::new();

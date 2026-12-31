@@ -285,7 +285,7 @@ static void inspect(lua_State *L) {
         emit(L, span(L, -2));
         const char *ty = is_null(L,-1)?"null":luaL_typename(L, -1);
         emit(L, (Span){ty, strlen(ty)});
-        emit(L,module_info(L,-1));
+        emit(L, bound_module_info(L, -2));
         int budget = total > 65536 ? 65536 : total, left = budget;
         lua_newtable(L);
         int seen = lua_gettop(L);

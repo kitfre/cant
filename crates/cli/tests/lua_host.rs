@@ -362,6 +362,109 @@ async fn launch(root: &Path, sid: &str, guest: &str) -> ReplLaunchId {
     .await
     .unwrap()
 }
+async fn rpc(socket: &Path, request: Request) -> Response {
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    cant_host::transport::client::http_rpc_keepalive_on_unix_stream(&mut stream, &request)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn late_adapter_cannot_displace_a_durable_user_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.join("cant.sock");
+    let mut key = key(&root);
+    for cold in [false, true] {
+        let guard = DaemonSocketGuard::bind(&socket).await.unwrap();
+        let mgr = Arc::new(open(&root, Path::new(WORKER), true));
+        let server = tokio::spawn(run_daemon_with_guard(guard, mgr.clone()));
+        assert!(matches!(
+            rpc(&socket, Request::Ping).await,
+            Response::Pong { .. }
+        ));
+        if cold {
+            mgr.sessions()
+                .wake_session(&key.session_id, false)
+                .await
+                .unwrap();
+        } else {
+            key.session_id = mgr
+                .sessions()
+                .start_session_for_guest(
+                    StartSessionOpts {
+                        driver: "pi".into(),
+                        cwd: key.cwd.clone(),
+                        channel: Some("#orchard".into()),
+                        handle: Some("picker".into()),
+                        ..Default::default()
+                    },
+                    GuestId::Lua,
+                )
+                .await
+                .unwrap()
+                .id;
+        }
+        let id = launch(&root, &key.session_id, "lua").await;
+        fs::remove_file(root.join(format!("{}.lua", key.session_id))).unwrap();
+        let run = async |request| {
+            let reply = rpc(
+                &socket,
+                Request::ReplManagedV1 {
+                    key: key.clone(),
+                    launch: id.clone(),
+                    request,
+                },
+            )
+            .await;
+            let Response::Repl(r) = reply else {
+                panic!("{reply:?}")
+            };
+            assert!(!r.is_error, "{}", r.text);
+            r.raw_value.unwrap()
+        };
+        if !cold {
+            run(eval("card = 1; kept = 40")).await;
+        }
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (_, rejected) = mgr.adapters().attach(
+            "demo".into(),
+            key.session_id.clone(),
+            cant_protocol::daemon::AdapterScope::Global,
+            false,
+            None,
+            serde_json::from_value(json!([{
+                "toolName":"card/open", "apiPath":["card","open"],
+                "description":"Open card", "paramsSchema":{"type":"object"}
+            }]))
+            .unwrap(),
+            tx,
+        );
+        assert!(rejected.is_empty(), "{rejected:?}");
+        if cold {
+            let inspect = run(ReplRequest::Inspect {
+                name: Some("card".into()),
+                origin: None,
+                offset: None,
+                limit: None,
+            })
+            .await;
+            assert_eq!(inspect["origin"], "user");
+            assert_eq!(run(eval("card = nil; return kept")).await["preview"], "41");
+            assert_eq!(run(eval("type(card.open)")).await["value"], "function");
+        } else {
+            // Only the checkpoint taken *after* the collision contains 41.
+            assert_eq!(
+                run(eval("kept = kept + card; return kept")).await["preview"],
+                "41"
+            );
+        }
+        shutdown_daemon(&socket).await.unwrap();
+        server.await.unwrap().unwrap();
+    }
+}
+
 #[tokio::test]
 async fn janet_starts_lua_peer_with_exact_managed_route() {
     let tmp = tempfile::tempdir().unwrap();
@@ -371,12 +474,7 @@ async fn janet_starts_lua_peer_with_exact_managed_route() {
     let guard = DaemonSocketGuard::bind(&socket).await.unwrap();
     let mgr = Arc::new(open(&root, Path::new(WORKER), true));
     let server = tokio::spawn(run_daemon_with_guard(guard, mgr.clone()));
-    let call = async |request| {
-        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
-        cant_host::transport::client::http_rpc_keepalive_on_unix_stream(&mut stream, &request)
-            .await
-            .unwrap()
-    };
+    let call = |request| rpc(&socket, request);
     assert!(matches!(call(Request::Ping).await, Response::Pong { .. }));
     let mut parent = key(&root);
     parent.language = "janet".into();

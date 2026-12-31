@@ -199,15 +199,13 @@ fn preflight_monty_runner(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn preflight_guest_switch(
     target: GuestId,
     cfg: &CantConfig,
     socket: Option<&Path>,
     active_dir: Option<&Path>,
     exe: &Path,
-    janet_pin: Option<&str>,
-    monty_pin: Option<&str>,
+    runner_pin: Option<&str>,
     monty_runner_env: Option<&std::ffi::OsStr>,
 ) -> Result<(), String> {
     use crate::runner_process::RunnerExecutable;
@@ -226,10 +224,10 @@ fn preflight_guest_switch(
         )?;
     }
     match target {
-        GuestId::Lua => RunnerExecutable::pin_sibling_lua(exe).map(drop),
-        GuestId::Janet => RunnerExecutable::pin_sibling_janet(exe, janet_pin).map(drop),
+        GuestId::Lua => RunnerExecutable::pin_sibling_lua(exe, runner_pin).map(drop),
+        GuestId::Janet => RunnerExecutable::pin_sibling_janet(exe, runner_pin).map(drop),
         GuestId::PsychoScript => RunnerExecutable::pin_sibling_psychoscript(exe).map(drop),
-        GuestId::Monty => preflight_monty_runner(exe, monty_pin, monty_runner_env),
+        GuestId::Monty => preflight_monty_runner(exe, runner_pin, monty_runner_env),
     }
 }
 
@@ -326,8 +324,7 @@ pub(super) async fn set_guest_language_with(
     let socket = manager.sessions().daemon_socket.get().cloned();
     let active_dir = manager.store().data_dir().map(Path::to_owned);
     let cfg_for_preflight = update.config.clone();
-    let janet_pin = manager.janet_runner_pin();
-    let monty_pin = manager.monty_runner_pin();
+    let runner_pin = manager.runner_pin(target);
     tokio::task::spawn_blocking(move || {
         preflight_guest_switch(
             target,
@@ -335,8 +332,7 @@ pub(super) async fn set_guest_language_with(
             socket.as_deref(),
             active_dir.as_deref(),
             &exe,
-            janet_pin,
-            monty_pin,
+            runner_pin,
             monty_runner_env.as_deref(),
         )
     })
@@ -452,7 +448,7 @@ pub(super) fn daemon_command(
     let exe = daemon_executable()?;
     // Report a missing opt-in runner here: detached daemon stderr is discarded.
     if guest == GuestId::Lua {
-        crate::runner_process::RunnerExecutable::pin_sibling_lua(&exe)?;
+        crate::runner_process::RunnerExecutable::pin_sibling_lua(&exe, None)?;
     }
     if guest == GuestId::PsychoScript {
         crate::runner_process::RunnerExecutable::pin_sibling_psychoscript(&exe)?;

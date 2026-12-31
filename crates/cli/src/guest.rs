@@ -144,7 +144,9 @@ impl Package<'_> {
 
     pub(super) fn pinned(&self, id: GuestId) -> Result<Arc<dyn GuestLanguage>, String> {
         let runner = match id {
-            GuestId::Lua => RunnerExecutable::pin_sibling_lua(&self.exe)?,
+            GuestId::Lua => {
+                RunnerExecutable::pin_sibling_lua(&self.exe, option_env!("CANT_BUILD_LUA_SHA256"))?
+            }
             GuestId::Janet => RunnerExecutable::pin_sibling_janet(&self.exe, self.janet_pin)?,
             GuestId::Monty => RunnerExecutable::pin_sibling_monty(
                 &self.exe,

@@ -166,6 +166,42 @@ fn calls_retire_on_next_turn_and_cold_restore() {
     failed(v.eval("f('x')").unwrap());
 }
 #[test]
+fn imported_module_owns_its_root_but_not_its_alias_after_restore() {
+    let mut v = Vm::new().unwrap();
+    v.set_modules(&[Module {
+        name: "card",
+        source: "return {label=function() return 42 end}",
+        provenance: "repo:demo",
+    }])
+    .unwrap();
+    run(&mut v, "alias=cant.import('card')");
+    let image = v.snapshot().unwrap();
+    let mut v = Vm::new().unwrap();
+    v.install(&[Binding {
+        name: "card.open",
+        path: "card.open",
+    }])
+    .unwrap();
+    v.restore(&image).unwrap();
+    let items = v.inspect().unwrap();
+    assert_eq!(items[0].name, "alias");
+    assert!(items[0].module.is_none());
+    assert_eq!(items[1].name, "card");
+    assert_eq!(items[1].module.as_ref().unwrap().exports, ["label"]);
+    assert_eq!(
+        run(
+            &mut v,
+            "assert(not pcall(cant.import,'alias')); return card.label()"
+        ),
+        42
+    );
+    run(&mut v, "card=nil");
+    assert_eq!(
+        run(&mut v, "type(card.open)=='function' and alias.label()==42"),
+        true
+    );
+}
+#[test]
 fn unsupported_and_limits_leave_workspace_usable() {
     let mut v = Vm::new().unwrap();
     for value in ["coroutine.create(function() end)", "string.gmatch('s','.')"] {

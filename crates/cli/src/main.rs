@@ -509,7 +509,8 @@ fn build_manager(
     }
     .with_pool_config(cfg.clone())
     .with_janet_runner_pin(option_env!("CANT_BUILD_JANET_SHA256"))
-    .with_monty_runner_pin(option_env!("CANT_BUILD_MONTY_SHA256"));
+    .with_monty_runner_pin(option_env!("CANT_BUILD_MONTY_SHA256"))
+    .with_lua_runner_pin(option_env!("CANT_BUILD_LUA_SHA256"));
     Ok(Arc::new(manager))
 }
 

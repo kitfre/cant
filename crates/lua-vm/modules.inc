@@ -23,13 +23,22 @@ static Span module_info(lua_State *L, int i) {
     lua_pop(L, 2);
     return info;
 }
+/* An alias of a module is an ordinary user binding, not a second import.
+ * Only expose provenance (or allow reload) under its original global name. */
+static Span bound_module_info(lua_State *L, int key) {
+    Span name = span(L, key), info = module_info(L, -1);
+    if (info.n <= name.n || memchr(info.p, '\n', info.n) != info.p + name.n ||
+        memcmp(info.p, name.p, name.n))
+        return (Span){0};
+    return (Span){info.p + name.n + 1, info.n - name.n - 1};
+}
 static int import_module(lua_State *L) {
     luaL_checktype(L, 1, LUA_TSTRING);
     if (vm(L)->pure || vm(L)->validating)
         return luaL_error(L, "modules unavailable");
     check_name(L, 1);
     if (lookup(L, &USER, 1)) {
-        if (!module_info(L, -1).p)
+        if (!bound_module_info(L, 1).p)
             return luaL_error(L, "occupied module name");
         if (!lua_toboolean(L, lua_upvalueindex(1)))
             return 1;
@@ -56,7 +65,10 @@ static int import_module(lua_State *L) {
         return luaL_error(L, "expected module export table");
     lua_newtable(L);
     int copy = lua_gettop(L);
+    lua_pushvalue(L, 1);
+    lua_pushliteral(L, "\n");
     lua_rawgeti(L, row, 2);
+    lua_concat(L, 3);
     int info = lua_gettop(L);
     int n = 0;
     lua_pushnil(L);

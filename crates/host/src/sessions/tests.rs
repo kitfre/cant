@@ -9157,13 +9157,14 @@ cat >/dev/null"#;
     }
 
     #[test]
-    fn codex_thread_alias_only_resolves_non_js_job_owners() {
+    fn codex_thread_alias_only_resolves_session_id_job_owners() {
         let w = World::new(false, false);
         let mgr = w.boot();
         for (sid, guest, owner) in [
             (CHIEF, GuestId::Janet, Some(CHIEF)),
             (CHILD, GuestId::Monty, Some(CHILD)),
             ("sess_fern", GuestId::PsychoScript, None),
+            ("sess_fern", GuestId::Lua, None),
         ] {
             let _writer = attach(&mgr, sid);
             let alias = format!("codex-{sid}");

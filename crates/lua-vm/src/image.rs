@@ -148,9 +148,10 @@ impl Vm {
             .map_err(|e| SaveIssue::Runtime(e.0))?;
         next.control(Op::Mount, &self.mounts, &[])
             .map_err(|e| SaveIssue::Runtime(e.0))?;
+        // Dynamic roots must yield to the image's user globals, just as on a live turn.
+        checked(next.invoke(Op::Restore, body, &[], limits))?;
         next.control(Op::Install, &self.tools, &[])
             .map_err(|e| SaveIssue::Runtime(e.0))?;
-        checked(next.invoke(Op::Restore, body, &[], limits))?;
         next.mounts = std::mem::take(&mut self.mounts);
         next.tools = std::mem::take(&mut self.tools);
         next.fresh = false;
