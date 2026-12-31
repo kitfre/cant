@@ -279,6 +279,7 @@ impl SessionManager {
         let mut turns_on_handle: u64 = 0;
         let syntax = pin_language.prompt_syntax();
         let mut skill_context = spawn_env.session_skills.format_prompt_context(syntax);
+        let mut advertised_skills = spawn_env.session_skills.advertised_skills;
 
         let mut immediate_cmd: Option<Admitted> = None;
         let mut pending_failover_seed: Option<(String, Option<String>)> = None;
@@ -536,8 +537,19 @@ impl SessionManager {
                         None => effective_prompt,
                     };
 
-                    let saved_skill_context = skill_context.take();
-                    let effective_prompt = match saved_skill_context.as_deref() {
+                    // Even the first prompt can follow an attach/change after spawn.
+                    // Keep launch metadata before any corrections to that snapshot.
+                    let pending_skills = mgr
+                        .live_advertised_skills(&session_id, &cwd_path, pin_language)
+                        .await;
+                    let effective_prompt = match pending_skills
+                        .as_ref()
+                        .and_then(|now| now.updates_since(&advertised_skills, syntax))
+                    {
+                        Some(delta) => format!("{delta}\n\n{effective_prompt}"),
+                        None => effective_prompt,
+                    };
+                    let effective_prompt = match skill_context.as_deref() {
                         Some(ctx) => format!("{ctx}\n\n{effective_prompt}"),
                         None => effective_prompt,
                     };
@@ -912,7 +924,6 @@ impl SessionManager {
                                                                 .unwrap_or(&target_model),
                                                         );
                                                         if turns_on_handle == 0 {
-                                                            skill_context = saved_skill_context;
                                                             pending_failover_seed =
                                                                 consumed_checkpoint_seed;
                                                         } else {
@@ -1048,16 +1059,15 @@ impl SessionManager {
 
                             // Interrupted, failed, direct and incomplete turns are
                             // never delegated, even if the driver supplied usage.
-                            let policy_room = channel_id.as_deref().filter(|_| {
-                                !direct
-                                    && !cancelled
-                                    && !quota
-                                    && error.is_none()
-                                    && matches!(
-                                        stop_reason.as_str(),
-                                        "end_turn" | "completed" | "stop"
-                                    )
-                            });
+                            let succeeded = !cancelled
+                                && !quota
+                                && error.is_none()
+                                && matches!(
+                                    stop_reason.as_str(),
+                                    "end_turn" | "completed" | "stop"
+                                );
+                            let policy_room =
+                                channel_id.as_deref().filter(|_| !direct && succeeded);
                             let end = TurnEnd::Complete {
                                 renew,
                                 metrics,
@@ -1095,6 +1105,14 @@ impl SessionManager {
                                     RuntimeEnd::Uncommitted(stamp),
                                 );
                                 return;
+                            }
+                            // Leave both snapshots untouched on failure, cancellation, or
+                            // quota retry so the next prompt gets the same pending changes.
+                            if succeeded {
+                                skill_context = None;
+                                if let Some(current) = pending_skills {
+                                    advertised_skills = current;
+                                }
                             }
                             if mgr.is_recovering(&session_id) {
                                 break;

@@ -754,6 +754,7 @@ pub enum DaemonRequest {
         rotation_policy_v1: bool = false,
         scope: AdapterScope = .Session,
         session_id: str,
+        workbench_skills: Vec<str> = [],
         worker_driver: Option<str> = .None,
     },
     AttachManagedV1 {
@@ -771,6 +772,7 @@ pub enum DaemonRequest {
     },
     UpdateCapabilities {
         capabilities: Vec<ExternalCapabilitySpec>,
+        workbench_skills: Option<Vec<str>> = .None,
     },
     RequestDaemonRestart {
         drain_timeout_secs: Option<u64> = .None,
@@ -1193,6 +1195,7 @@ priv enum DaemonRequestChunk4 {
         @std.Json(omit_empty) rotation_policy_v1: Option<bool> = .None,
         scope: AdapterScope = .Session,
         session_id: str,
+        @std.Json(omit_empty) workbench_skills: Vec<str> = [],
         @std.Json(omit_empty) worker_driver: Option<str> = .None,
     },
     @std.Json(rename: "attach_managed_v1") AttachManagedV1 {
@@ -1210,6 +1213,7 @@ priv enum DaemonRequestChunk4 {
     },
     @std.Json(rename: "update_capabilities") UpdateCapabilities {
         capabilities: Vec<ExternalCapabilitySpec>,
+        @std.Json(omit_empty) workbench_skills: Option<Vec<str>> = .None,
     },
 }
 
@@ -1324,10 +1328,10 @@ impl std.Json for DaemonRequest {
             .RoomEnvSnapshot { channel, session_id } => std.Json.to_json(DaemonRequestChunk4.RoomEnvSnapshot { channel, session_id }, mut out, mut at),
             .RoomEnvSet { channel, doc, name, session_id, shared, value } => std.Json.to_json(DaemonRequestChunk4.RoomEnvSet { channel, doc, name, session_id, shared, value }, mut out, mut at),
             .RoomEnvCompareAndSet { channel, doc, expected_rev, name, session_id, shared, value } => std.Json.to_json(DaemonRequestChunk4.RoomEnvCompareAndSet { channel, doc, expected_rev, name, session_id, shared, value }, mut out, mut at),
-            .AttachAdapter { adapter_id, capabilities, guest_policy_v1, private_room_aware, rotation_policy_v1, scope, session_id, worker_driver } => std.Json.to_json(DaemonRequestChunk4.AttachAdapter { adapter_id, capabilities, guest_policy_v1: if guest_policy_v1 { .Some(true) } else { .None }, private_room_aware, rotation_policy_v1: if rotation_policy_v1 { .Some(true) } else { .None }, scope, session_id, worker_driver }, mut out, mut at),
+            .AttachAdapter { adapter_id, capabilities, guest_policy_v1, private_room_aware, rotation_policy_v1, scope, session_id, workbench_skills, worker_driver } => std.Json.to_json(DaemonRequestChunk4.AttachAdapter { adapter_id, capabilities, guest_policy_v1: if guest_policy_v1 { .Some(true) } else { .None }, private_room_aware, rotation_policy_v1: if rotation_policy_v1 { .Some(true) } else { .None }, scope, session_id, workbench_skills, worker_driver }, mut out, mut at),
             .AttachManagedV1 { adapter_id, capabilities, launch, private_room_aware, scope, session_id, worker_driver } => std.Json.to_json(DaemonRequestChunk4.AttachManagedV1 { adapter_id, capabilities, launch, private_room_aware, scope, session_id, worker_driver }, mut out, mut at),
             .UpdateManagedCapabilitiesV1 { capabilities, revision } => std.Json.to_json(DaemonRequestChunk4.UpdateManagedCapabilitiesV1 { capabilities, revision }, mut out, mut at),
-            .UpdateCapabilities { capabilities } => std.Json.to_json(DaemonRequestChunk4.UpdateCapabilities { capabilities }, mut out, mut at),
+            .UpdateCapabilities { capabilities, workbench_skills } => std.Json.to_json(DaemonRequestChunk4.UpdateCapabilities { capabilities, workbench_skills }, mut out, mut at),
             .RequestDaemonRestart { drain_timeout_secs, reason, session_id } => std.Json.to_json(DaemonRequestChunk5.RequestDaemonRestart { drain_timeout_secs, reason, session_id }, mut out, mut at),
             .BackendSettings { channel_id } => std.Json.to_json(DaemonRequestChunk5.BackendSettings { channel_id }, mut out, mut at),
             .SetBackend { change, channel_id, revision } => std.Json.to_json(DaemonRequestChunk5.SetBackend { change, channel_id, revision }, mut out, mut at),
@@ -1438,10 +1442,10 @@ impl std.Json for DaemonRequest {
                     .RoomEnvSnapshot { channel, session_id } => .RoomEnvSnapshot { channel, session_id },
                     .RoomEnvSet { channel, doc, name, session_id, shared, value } => .RoomEnvSet { channel, doc, name, session_id, shared, value },
                     .RoomEnvCompareAndSet { channel, doc, expected_rev, name, session_id, shared, value } => .RoomEnvCompareAndSet { channel, doc, expected_rev, name, session_id, shared, value },
-                    .AttachAdapter { adapter_id, capabilities, guest_policy_v1, private_room_aware, rotation_policy_v1, scope, session_id, worker_driver } => .AttachAdapter { adapter_id, capabilities, guest_policy_v1: guest_policy_v1 ?? false, private_room_aware, rotation_policy_v1: rotation_policy_v1 ?? false, scope, session_id, worker_driver },
+                    .AttachAdapter { adapter_id, capabilities, guest_policy_v1, private_room_aware, rotation_policy_v1, scope, session_id, workbench_skills, worker_driver } => .AttachAdapter { adapter_id, capabilities, guest_policy_v1: guest_policy_v1 ?? false, private_room_aware, rotation_policy_v1: rotation_policy_v1 ?? false, scope, session_id, workbench_skills, worker_driver },
                     .AttachManagedV1 { adapter_id, capabilities, launch, private_room_aware, scope, session_id, worker_driver } => .AttachManagedV1 { adapter_id, capabilities, launch, private_room_aware, scope, session_id, worker_driver },
                     .UpdateManagedCapabilitiesV1 { capabilities, revision } => .UpdateManagedCapabilitiesV1 { capabilities, revision },
-                    .UpdateCapabilities { capabilities } => .UpdateCapabilities { capabilities },
+                    .UpdateCapabilities { capabilities, workbench_skills } => .UpdateCapabilities { capabilities, workbench_skills },
                 }
             },
             "request_daemon_restart" | "backend_settings" | "set_backend" | "set_guest_language" | "client_signal" | "drain_shutdown" | "shutdown" => {
@@ -2914,6 +2918,7 @@ pub struct SessionTurn {
 
 @derive(std.Json)
 pub struct SkillCatalogEntry {
+    @std.Json(omit_empty) all_origins: Vec<SkillOrigin> = [],
     conflict: bool,
     default_enabled: bool,
     delivery: Vec<DriverSkillDelivery>,

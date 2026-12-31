@@ -528,6 +528,9 @@ pub enum DaemonRequest {
         scope: AdapterScope,
         #[serde(default)]
         capabilities: Vec<ExternalCapabilitySpec>,
+        /// Validated SKILL.md documents available while this adapter is connected.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        workbench_skills: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worker_driver: Option<String>,
     },
@@ -550,6 +553,9 @@ pub enum DaemonRequest {
     /// Update the attached adapter's live external capability list (e.g. when MCP servers connect/disconnect).
     UpdateCapabilities {
         capabilities: Vec<ExternalCapabilitySpec>,
+        /// Omit to preserve the current documents; an empty list clears them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workbench_skills: Option<Vec<String>>,
     },
 
     RequestDaemonRestart {

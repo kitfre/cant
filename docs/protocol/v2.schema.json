@@ -3387,6 +3387,13 @@
               "const": "attach_adapter",
               "type": "string"
             },
+            "workbench_skills": {
+              "description": "Validated SKILL.md documents available while this adapter is connected.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "worker_driver": {
               "type": [
                 "string",
@@ -3485,6 +3492,16 @@
             "type": {
               "const": "update_capabilities",
               "type": "string"
+            },
+            "workbench_skills": {
+              "description": "Omit to preserve the current documents; an empty list clears them.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
             }
           },
           "required": [
@@ -7861,6 +7878,13 @@
     "SkillCatalogEntry": {
       "description": "One row per distinct document, including withheld conflicts. Never its body.",
       "properties": {
+        "all_origins": {
+          "description": "All origins sharing this exact document, including the primary origin.",
+          "items": {
+            "$ref": "#/$defs/SkillOrigin"
+          },
+          "type": "array"
+        },
         "conflict": {
           "type": "boolean"
         },
@@ -8172,7 +8196,7 @@
       ]
     },
     "SkillScope": {
-      "description": "Explicit registration and override targets. Workbench built-ins come from SessionStart only.",
+      "description": "Explicit registration and override targets. Workbench skills come from SessionStart or live adapters.",
       "oneOf": [
         {
           "additionalProperties": false,

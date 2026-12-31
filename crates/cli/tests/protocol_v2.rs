@@ -772,6 +772,7 @@ async fn ws_adapter_without_sync_receives_no_events_and_multiplexes_requests() {
         id: "attach-1".into(),
         idempotency_key: None,
         request: DaemonRequest::AttachAdapter {
+            workbench_skills: vec![],
             adapter_id: "kea-adapter".into(),
             session_id: "workbench".into(),
             scope: AdapterScope::Global,

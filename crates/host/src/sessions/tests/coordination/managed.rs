@@ -60,6 +60,7 @@ fn managed(sid: &str, id: &ReplLaunchId) -> Request {
 
 fn global(sid: &str) -> Request {
     Request::AttachAdapter {
+        workbench_skills: vec![],
         rotation_policy_v1: false,
         guest_policy_v1: false,
         session_id: sid.into(),
@@ -282,6 +283,7 @@ async fn legacy_pi_worker_registration_requires_unstamped_mode_even_for_external
     timeout(Duration::from_secs(5), async {
         let repl = Arc::new(ReplManager::for_test());
         let worker = |scope, driver: &str| Request::AttachAdapter {
+            workbench_skills: vec![],
             rotation_policy_v1: false,
             guest_policy_v1: false,
             session_id: "external".into(),
@@ -443,7 +445,7 @@ async fn ordered_acks_partial_frame_and_rejected_batches_never_grant_half_a_cata
         for request in [
             update(0, LOCAL),
             update(2, LOCAL),
-            Request::UpdateCapabilities { capabilities: vec![] },
+            Request::UpdateCapabilities { workbench_skills: None, capabilities: vec![] },
             Request::UpdateManagedCapabilitiesV1 {
                 revision: 1,
                 capabilities: vec![spec(LOCAL), spec("ui/unsafe")],

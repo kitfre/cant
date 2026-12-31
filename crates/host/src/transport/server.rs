@@ -1090,7 +1090,7 @@ async fn handle_ws_session(upgraded: Upgraded, state: Arc<ServerState>) {
                                 }
                                 let (tx, rx) = mpsc::channel(64);
                                 match attach_adapter_connection(&state.manager, request, tx) {
-                                    Some((conn, ack_resp)) => {
+                                    Ok((conn, ack_resp)) => {
                                         adapter_closed = conn.managed_closed();
                                         adapter = Some(conn);
                                         adapter_rx = Some(rx);
@@ -1102,12 +1102,10 @@ async fn handle_ws_session(upgraded: Upgraded, state: Arc<ServerState>) {
                                             break;
                                         }
                                     }
-                                    None => {
+                                    Err(message) => {
                                         let mut frame = WsServerFrame::Response {
                                             id,
-                                            response: DaemonResponse::Error {
-                                                message: "Adapter attach rejected".into(),
-                                            },
+                                            response: DaemonResponse::Error { message },
                                         };
                                         let _ = send_ws_frame(&mut ws, &mut frame).await;
                                         break;

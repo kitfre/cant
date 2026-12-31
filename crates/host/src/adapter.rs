@@ -4,6 +4,7 @@
 
 use crate::capability::{Arguments, CallContext, Capability, CapabilityError, CapabilityMeta};
 use crate::jobs::driver::{ProgressCallback, WorkerDriver, WorkerOutcome, WorkerSpec};
+use crate::sessions::skills::WorkbenchSkills;
 use async_trait::async_trait;
 use cant_protocol::daemon::{
     AdapterScope, ExternalCapabilitySpec, ExternalWorkerSpec, RejectedCapability, WsServerFrame,
@@ -88,12 +89,28 @@ impl AdapterSession {
         self: &Arc<Self>,
         specs: Vec<ExternalCapabilitySpec>,
     ) -> Vec<RejectedCapability> {
+        self.update(specs, None)
+    }
+
+    pub(crate) fn update(
+        self: &Arc<Self>,
+        specs: Vec<ExternalCapabilitySpec>,
+        workbench_skills: Option<WorkbenchSkills>,
+    ) -> Vec<RejectedCapability> {
         let (capabilities, rejected) = self.validate(specs);
+        // Publish a combined snapshot only as a unit. Capability-only updates
+        // retain their legacy partial-acceptance behavior.
+        if workbench_skills.is_some() && !rejected.is_empty() {
+            return rejected;
+        }
         if let Some(hub) = self.hub.upgrade() {
             let mut guard = hub.write().unwrap();
             if let Some(entry) = guard.by_adapter_id.get_mut(&self.adapter_id) {
                 if Arc::ptr_eq(&entry.session, self) {
                     entry.capabilities = capabilities;
+                    if let Some(skills) = workbench_skills {
+                        entry.workbench_skills = skills;
+                    }
                 }
             }
         }
@@ -388,6 +405,7 @@ impl PendingCall {
 }
 
 struct Registration {
+    workbench_skills: WorkbenchSkills,
     session: Arc<AdapterSession>,
     capabilities: Vec<Arc<ExternalAdapterCapability>>,
 }
@@ -435,26 +453,28 @@ impl HubInner {
         Some(session)
     }
 
+    fn scoped(
+        &self,
+        session_id: Option<&str>,
+    ) -> impl Iterator<Item = (AdapterScope, &Registration)> {
+        let local = session_id.and_then(|sid| self.by_session.get(sid));
+        local
+            .into_iter()
+            .map(|id| (AdapterScope::Session, &self.by_adapter_id[id]))
+            .chain(
+                self.global_adapters
+                    .iter()
+                    .map(|id| (AdapterScope::Global, &self.by_adapter_id[id])),
+            )
+    }
+
     // Keep losing registrations: their other name still blocks fallback.
     fn registrations(
         &self,
         session_id: Option<&str>,
     ) -> impl Iterator<Item = (AdapterScope, &Arc<ExternalAdapterCapability>)> {
-        let local = session_id.and_then(|sid| self.by_session.get(sid));
-        local
-            .into_iter()
-            .chain(&self.global_adapters)
-            .flat_map(move |id| {
-                let scope = if Some(id) == local {
-                    AdapterScope::Session
-                } else {
-                    AdapterScope::Global
-                };
-                self.by_adapter_id[id]
-                    .capabilities
-                    .iter()
-                    .map(move |cap| (scope, cap))
-            })
+        self.scoped(session_id)
+            .flat_map(|(scope, reg)| reg.capabilities.iter().map(move |cap| (scope, cap)))
     }
 }
 
@@ -504,6 +524,30 @@ impl AdapterHub {
         capabilities: Vec<ExternalCapabilitySpec>,
         outbound: mpsc::Sender<WsServerFrame>,
     ) -> (Arc<AdapterSession>, Vec<RejectedCapability>) {
+        self.attach_with_skills(
+            adapter_id,
+            session_id,
+            scope,
+            private_room_aware,
+            driver_name,
+            capabilities,
+            WorkbenchSkills::default(),
+            outbound,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach_with_skills(
+        &self,
+        adapter_id: String,
+        session_id: String,
+        scope: AdapterScope,
+        private_room_aware: bool,
+        driver_name: Option<String>,
+        capabilities: Vec<ExternalCapabilitySpec>,
+        workbench_skills: WorkbenchSkills,
+        outbound: mpsc::Sender<WsServerFrame>,
+    ) -> (Arc<AdapterSession>, Vec<RejectedCapability>) {
         let session = Arc::new(AdapterSession {
             adapter_id: adapter_id.clone(),
             session_id: session_id.clone(),
@@ -523,6 +567,7 @@ impl AdapterHub {
             g.by_adapter_id.insert(
                 adapter_id.clone(),
                 Registration {
+                    workbench_skills,
                     session: Arc::clone(&session),
                     capabilities,
                 },
@@ -563,6 +608,25 @@ impl AdapterHub {
             g.remove(&session.adapter_id);
         }
         session.fail_all_pending("Harness adapter disconnected.");
+    }
+
+    pub fn workbench_skills_for(
+        &self,
+        session_id: Option<&str>,
+        channel_is_private: bool,
+    ) -> Vec<(String, WorkbenchSkills)> {
+        self.inner
+            .read()
+            .unwrap()
+            .scoped(session_id)
+            .filter(|(scope, reg)| {
+                *scope == AdapterScope::Session
+                    || !channel_is_private
+                    || reg.session.private_room_aware
+            })
+            .filter(|(_, reg)| reg.workbench_skills.iter().next().is_some())
+            .map(|(_, reg)| (reg.session.adapter_id.clone(), reg.workbench_skills.clone()))
+            .collect()
     }
 
     pub fn capabilities_for_session(&self, session_id: &str) -> Vec<Arc<dyn Capability>> {

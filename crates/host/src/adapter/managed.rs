@@ -67,6 +67,7 @@ impl AdapterHub {
         });
         let capabilities = session.validate_managed(attach.capabilities)?;
         Ok(Registration {
+            workbench_skills: Default::default(),
             session,
             capabilities,
         })

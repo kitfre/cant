@@ -3,6 +3,7 @@
 use super::field_present;
 use crate::language::Exposure;
 use crate::repl::ReplManager;
+use crate::sessions::skills::WorkbenchSkills;
 use cant_protocol::daemon::{DaemonEvent, DaemonRequest, DaemonResponse, WsServerFrame};
 use cant_protocol::runner::DEFAULT_MAX_PROTOCOL_BYTES;
 use std::sync::Arc;
@@ -80,8 +81,18 @@ impl<'a> AdapterConnection<'a> {
                 self.revision = Some(revision);
                 Ok(DaemonResponse::ManagedCapabilitiesUpdated { revision })
             }
-            (None, DaemonRequest::UpdateCapabilities { capabilities }) => {
-                let rejected = self.session.set_capabilities(capabilities);
+            (
+                None,
+                DaemonRequest::UpdateCapabilities {
+                    capabilities,
+                    workbench_skills,
+                },
+            ) => {
+                let skills = match workbench_skills.map(WorkbenchSkills::try_from).transpose() {
+                    Ok(skills) => skills,
+                    Err(message) => return Ok(DaemonResponse::Error { message }),
+                };
+                let rejected = self.session.update(capabilities, skills);
                 if rejected.is_empty() {
                     Ok(DaemonResponse::Ok)
                 } else {
@@ -107,9 +118,10 @@ pub(crate) fn attach_adapter_connection<'a>(
     manager: &'a ReplManager,
     request: DaemonRequest,
     outbound: mpsc::Sender<WsServerFrame>,
-) -> Option<(AdapterConnection<'a>, DaemonResponse)> {
+) -> Result<(AdapterConnection<'a>, DaemonResponse), String> {
+    const REJECTED: &str = "Adapter attach rejected";
     if manager.language().identity().integration().exposure != Exposure::SessionId {
-        return None;
+        return Err(REJECTED.into());
     }
     let (session, rejected_capabilities, revision, rotation_policy_v1, guest_policy_v1) =
         match request {
@@ -121,24 +133,28 @@ pub(crate) fn attach_adapter_connection<'a>(
                 session_id,
                 scope,
                 capabilities,
+                workbench_skills,
                 worker_driver,
             } => {
                 {
                     let sessions = manager.sessions();
-                    sessions.check_legacy_adapter(&session_id).ok()?;
+                    sessions
+                        .check_legacy_adapter(&session_id)
+                        .map_err(|_| REJECTED)?;
                     if sessions.janet_launches_enabled()
                         && worker_driver.as_deref().map(str::trim) == Some("pi")
                     {
-                        return None;
+                        return Err(REJECTED.into());
                     }
                 }
-                let (session, rejected) = manager.adapters().attach(
+                let (session, rejected) = manager.adapters().attach_with_skills(
                     adapter_id,
                     session_id,
                     scope,
                     private_room_aware,
                     worker_driver,
                     capabilities,
+                    WorkbenchSkills::try_from(workbench_skills)?,
                     outbound,
                 );
                 let accepted_rotation = rotation_policy_v1
@@ -168,10 +184,10 @@ pub(crate) fn attach_adapter_connection<'a>(
                 let session = manager
                     .adapters()
                     .attach_managed(manager.sessions(), attach, outbound)
-                    .ok()?;
+                    .map_err(|_| REJECTED)?;
                 (session, vec![], Some(0), false, false)
             }
-            _ => return None,
+            _ => return Err(REJECTED.into()),
         };
     let ack = DaemonResponse::AdapterAttached {
         rotation_policy_v1,
@@ -179,7 +195,7 @@ pub(crate) fn attach_adapter_connection<'a>(
         adapter_id: session.adapter_id.clone(),
         rejected_capabilities,
     };
-    Some((
+    Ok((
         AdapterConnection {
             manager,
             session,

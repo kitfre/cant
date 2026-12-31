@@ -1507,7 +1507,9 @@ async fn global_adapter_connection_attaches_and_cleans_up_on_disconnect() {
     let mut ws = crate::transport::client::WsClient::from_unix_stream(client)
         .await
         .unwrap();
-    let req = DaemonRequest::AttachAdapter {
+    const DOC: &str = "---\nname: demo-guide\ndescription: Demo guide.\n---\nInstructions.";
+    let attach = |workbench_skills| DaemonRequest::AttachAdapter {
+        workbench_skills,
         rotation_policy_v1: false,
         guest_policy_v1: false,
         private_room_aware: true,
@@ -1527,7 +1529,7 @@ async fn global_adapter_connection_attaches_and_cleans_up_on_disconnect() {
     ws.send_frame(&WsClientFrame::Request {
         id: "a1".into(),
         idempotency_key: None,
-        request: req,
+        request: attach(vec![DOC.into()]),
     })
     .await
     .unwrap();
@@ -1542,6 +1544,37 @@ async fn global_adapter_connection_attaches_and_cleans_up_on_disconnect() {
         }
     ));
     assert!(!serialized.contains("rotation_policy_v1"));
+
+    // Invalid replacements must not evict an existing registration with the same
+    // ID. Invalid updates must not clear its capabilities or skills either.
+    for invalid in [
+        vec!["no frontmatter".into()],
+        vec![DOC.into(), DOC.into()],
+        (0..33)
+            .map(|i| DOC.replace("demo-guide", &format!("guide-{i}")))
+            .collect(),
+        vec![format!("{DOC}{}", "a".repeat(256 * 1024))],
+    ] {
+        let raw = serde_json::to_string(&attach(invalid.clone())).unwrap();
+        assert!(matches!(raw_ws_rpc(&manager, &raw).await,
+            DaemonResponse::Error { message } if message.to_lowercase().contains("workbench")));
+        ws.send_frame(&WsClientFrame::Request {
+            id: "update".into(),
+            idempotency_key: None,
+            request: DaemonRequest::UpdateCapabilities {
+                capabilities: vec![],
+                workbench_skills: Some(invalid),
+            },
+        })
+        .await
+        .unwrap();
+        assert!(matches!(ws.recv_frame().await.unwrap().unwrap(),
+            WsServerFrame::Response { response: DaemonResponse::Error { message }, .. }
+            if message.to_lowercase().contains("workbench")));
+        let skills = manager.adapters().workbench_skills_for(None, false);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].1.iter().next(), Some(("demo-guide", DOC)));
+    }
 
     // Visible from any unrelated session while connected.
     assert_eq!(
@@ -1562,6 +1595,10 @@ async fn global_adapter_connection_attaches_and_cleans_up_on_disconnect() {
     assert!(manager
         .adapters()
         .capabilities_for_session("other-session")
+        .is_empty());
+    assert!(manager
+        .adapters()
+        .workbench_skills_for(None, false)
         .is_empty());
 }
 
@@ -1584,6 +1621,7 @@ async fn adapter_attach_and_update_report_rejected_invalid_capabilities() {
         .await
         .unwrap();
     let attach = DaemonRequest::AttachAdapter {
+        workbench_skills: vec![],
         rotation_policy_v1: true,
         guest_policy_v1: false,
         private_room_aware: true,
@@ -1641,8 +1679,11 @@ async fn adapter_attach_and_update_report_rejected_invalid_capabilities() {
     assert_eq!(caps.len(), 1);
     assert_eq!(caps[0].meta().tool_name, "ui/split");
 
-    // UpdateCapabilities with an invalid spec returns an explicit Error frame.
+    // A rejected combined update publishes neither half of the snapshot.
     let update = DaemonRequest::UpdateCapabilities {
+        workbench_skills: Some(vec![
+            "---\nname: demo-guide\ndescription: Demo guide.\n---\nInstructions.".into(),
+        ]),
         capabilities: vec![ExternalCapabilitySpec {
             tool_name: "ui/set-chrome".into(),
             api_path: vec!["ui".into(), "set-chrome".into()],
@@ -1668,6 +1709,16 @@ async fn adapter_attach_and_update_report_rejected_invalid_capabilities() {
         }
         other => panic!("expected Error response, got {other:?}"),
     }
+    assert!(manager
+        .adapters()
+        .workbench_skills_for(None, false)
+        .is_empty());
+    assert_eq!(
+        manager.adapters().capabilities_for_session("any")[0]
+            .meta()
+            .tool_name,
+        "ui/split"
+    );
 
     ws.close().await;
     drop(ws);

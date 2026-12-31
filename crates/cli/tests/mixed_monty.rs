@@ -200,6 +200,7 @@ async fn guest_policy_rotates_live_workspaces_only_on_a_different_vote() {
         id: "attach".into(),
         idempotency_key: None,
         request: Request::AttachAdapter {
+            workbench_skills: vec![],
             adapter_id: "policy".into(),
             session_id: "demo".into(),
             scope: AdapterScope::Global,

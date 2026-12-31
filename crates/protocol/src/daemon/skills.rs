@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Explicit registration and override targets. Workbench built-ins come from SessionStart only.
+/// Explicit registration and override targets. Workbench skills come from SessionStart or live adapters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -111,6 +111,9 @@ pub struct SkillCatalogEntry {
     pub description: Option<String>,
     pub digest: String,
     pub origin: SkillOrigin,
+    /// All origins sharing this exact document, including the primary origin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all_origins: Vec<SkillOrigin>,
     pub sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,

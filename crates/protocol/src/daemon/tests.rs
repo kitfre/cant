@@ -513,6 +513,7 @@ fn skill_read_and_document_wire_roundtrip_keeps_catalog_body_free() {
         description: Some("Demo".into()),
         digest: "0123".into(),
         origin: SkillOrigin::Room,
+        all_origins: vec![SkillOrigin::Room],
         sources: vec!["room:ch-1".into()],
         path: None,
         conflict: false,
@@ -977,6 +978,7 @@ fn guest_override_and_guest_policy_v1_round_trip() {
     assert_eq!(serde_json::to_value(&parsed_pooled).unwrap(), pooled_wire);
 
     let attach_off = DaemonRequest::AttachAdapter {
+        workbench_skills: vec![],
         adapter_id: "bridge".into(),
         session_id: "demo".into(),
         scope: AdapterScope::Global,
@@ -991,6 +993,7 @@ fn guest_override_and_guest_policy_v1_round_trip() {
         .get("guest_policy_v1")
         .is_none());
     let attach_on = DaemonRequest::AttachAdapter {
+        workbench_skills: vec![],
         adapter_id: "bridge".into(),
         session_id: "demo".into(),
         scope: AdapterScope::Global,
