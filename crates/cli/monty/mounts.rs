@@ -1,5 +1,5 @@
 //! One immutable set per VM. Validate the complete set before serving one
-//! cached in-memory module per root. No imports are resolved during user eval.
+//! cached in-memory module per root. These imports need no resolver during eval.
 mod module;
 
 use crate::{
@@ -116,7 +116,7 @@ pub fn one_shot(input: File, mut output: File, check: bool) -> io::Result<()> {
     if bytes.len() > DEFAULT_MAX_PROTOCOL_BYTES {
         return Err(io::Error::other("Oversized computation"));
     }
-    let mut vm = Vm::new();
+    let mut vm = Vm::one_shot();
     let mut records = Records::default();
     if check {
         let request: PreludeCheck = serde_json::from_slice(&bytes)?;

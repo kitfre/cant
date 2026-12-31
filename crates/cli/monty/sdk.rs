@@ -1,5 +1,5 @@
 //! Only Rust-generated declarations enter the bootstrap module cache. Neither
-//! later imports nor namespace refreshes receive an OS or host-call resolver.
+//! namespace refreshes nor bootstrap code can load the eval-only stdlib.
 use crate::{mounts::MountedRoleMeta, records::Records, values, vm::Vm};
 use cant_lang_monty::{sdk, MontyBinding};
 use monty_types::{

@@ -12,6 +12,7 @@ mod process_setup;
 mod records;
 mod sdk;
 mod size;
+mod stdlib;
 mod values;
 mod vm;
 

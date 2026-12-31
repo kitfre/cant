@@ -1,5 +1,5 @@
 //! The host owns source selection. A catalog lasts one request; only loaded
-//! definitions and their help survive. No guest import receives a resolver.
+//! definitions and their help survive. Project imports never resolve filesystem paths.
 use crate::{
     bindings::{self, Registry},
     vm::Vm,

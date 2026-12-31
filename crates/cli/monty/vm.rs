@@ -1,4 +1,4 @@
-//! One interpreter per process. Only the trusted SDK can supply module source.
+//! One interpreter per process. Only trusted in-memory sources can resolve imports.
 use crate::{bridge::Bridge, values::bounded};
 use cant_protocol::runner::SerializedError;
 use monty::{MontyRepl, ReplProgress};
@@ -30,6 +30,7 @@ fn exception(e: MontyException) -> SerializedError {
 pub struct Vm(Option<MontyRepl>);
 
 impl Vm {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::new_with_memory(MEMORY)
     }
@@ -38,7 +39,7 @@ impl Vm {
         OsPolicy {
             datetime: DateTimeSource::System,
             sleep: SleepMode::CallHost,
-            random_start: RandomStart::CallHost,
+            random_start: RandomStart::System,
             ..OsPolicy::default()
         }
     }
@@ -51,13 +52,29 @@ impl Vm {
     }
 
     pub fn new_with_memory(memory_bytes: usize) -> Self {
+        Self::with_policy(memory_bytes, Self::os_policy())
+    }
+
+    /// Prelude checks and room computations must not acquire entropy or time.
+    pub fn one_shot() -> Self {
+        Self::with_policy(
+            MEMORY,
+            OsPolicy {
+                datetime: DateTimeSource::CallHost,
+                random_start: RandomStart::CallHost,
+                ..Self::os_policy()
+            },
+        )
+    }
+
+    fn with_policy(memory_bytes: usize, policy: OsPolicy) -> Self {
         Self(Some(
             MontyRepl::new(
                 "cant.py",
                 ResourceTracker::new(Self::resource_limits(memory_bytes)),
                 CompileOptions::default(),
             )
-            .with_os_policy(Self::os_policy()),
+            .with_os_policy(policy),
         ))
     }
 
@@ -162,7 +179,7 @@ impl Vm {
                     return Ok(Err(exception(e.error)));
                 }
                 // Only the bootstrap snippet can serve this single in-memory module.
-                // Later imports use Monty's cache, never a path lookup.
+                // The eval-only resolver below never runs for bootstrap or isolated feeds.
                 Ok(ReplProgress::OsCall(call)) if matches!((&call.function_call, &module), (OsFunctionCall::Import(i), Some((name, _))) if i.module == *name) =>
                 {
                     step = call.resume(
@@ -189,13 +206,19 @@ impl Vm {
                 ReplProgress::NameLookup(lookup) => {
                     lookup.resume(NameLookupResult::Undefined, print.reborrow())
                 }
-                ReplProgress::OsCall(call) => call.resume(
-                    MontyException::new(
-                        ExcType::PermissionError,
-                        Some("OS calls are disabled".into()),
-                    ),
-                    print.reborrow(),
-                ),
+                ReplProgress::OsCall(call) => {
+                    use monty_types::ExtFunctionResult;
+                    let response = match &call.function_call {
+                        OsFunctionCall::Import(i) => crate::stdlib::lookup(&i.module)
+                            .map(ExtFunctionResult::ModuleFile)
+                            .unwrap_or_else(|| call.function_call.no_handler_result()),
+                        _ => ExtFunctionResult::Error(MontyException::new(
+                            ExcType::PermissionError,
+                            Some("OS calls are disabled".into()),
+                        )),
+                    };
+                    call.resume(response, print.reborrow())
+                }
                 other => {
                     self.0 = Some(other.into_repl());
                     return Ok(Err(error("Pending futures are not supported")));
@@ -242,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn os_policy_allows_system_datetime_but_blocks_sleep_and_filesystem() {
+    fn os_policy_allows_system_datetime() {
         let mut vm = Vm::new();
         let ok = vm
             .isolated(
@@ -258,42 +281,21 @@ mod tests {
                 MontyObject::bool(true),
             ])
         );
+    }
 
-        let mut output = String::new();
-        let err = vm
-            .feed(
-                "import time\ntime.sleep(0)",
-                NamedValues::new(),
-                &mut output,
-                None,
-                None,
-            )
-            .unwrap()
-            .unwrap_err();
-        assert!(err.message.contains("External calls are disabled"));
-
-        let err = vm
-            .feed(
-                "import random\nrandom.random()",
-                NamedValues::new(),
-                &mut output,
-                None,
-                None,
-            )
-            .unwrap()
-            .unwrap_err();
-        assert!(err.message.contains("External calls are disabled"));
-
-        let err = vm
-            .feed(
-                "from pathlib import Path\nPath('/').exists()",
-                NamedValues::new(),
-                &mut output,
-                None,
-                None,
-            )
-            .unwrap()
-            .unwrap_err();
-        assert!(err.message.contains("External calls are disabled"));
+    #[test]
+    fn one_shot_cannot_resolve_stdlib_or_access_os_sources() {
+        for source in [
+            "import random\nrandom.random()",
+            "import time\ntime.time()",
+            "import time\ntime.sleep(0)",
+            "from pathlib import Path\nPath('/').exists()",
+            "import uuid",
+        ] {
+            let err = Vm::one_shot()
+                .isolated(source, NamedValues::new())
+                .unwrap_err();
+            assert!(err.to_string().contains("External calls are disabled"));
+        }
     }
 }

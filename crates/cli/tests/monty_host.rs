@@ -143,6 +143,27 @@ async fn wait_for(timeout: Duration, mut predicate: impl AsyncFnMut() -> bool) -
 }
 
 #[tokio::test]
+async fn stdlib_objects_and_os_policy_survive_cold_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = private_store(tmp.path());
+    let key = monty_key(tmp.path(), "stdlib");
+    let mgr = monty_manager(store.clone(), default_budgets());
+    let first = mgr
+        .run(key.clone(), eval(include_str!("../monty/stdlib/check.py")))
+        .await
+        .unwrap();
+    assert!(!first.is_error, "{}", first.text);
+    assert_eq!(envelope(&first)["preview"], "True");
+    assert!(mgr.kill_workspace_runner_for_test(&key).await);
+    // No replay: the saved function uses module aliases, classes and instances.
+    let restored = mgr.run(key, eval("check()")).await.unwrap();
+    assert!(!restored.is_error, "{}", restored.text);
+    assert_eq!(envelope(&restored)["preview"], "True");
+    mgr.shutdown().await;
+    store.shutdown();
+}
+
+#[tokio::test]
 async fn native_module_keeps_last_good_across_cold_restore_without_replay() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

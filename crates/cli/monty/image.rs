@@ -44,6 +44,14 @@ pub fn inherited() -> io::Result<Option<Inherited>> {
 
 fn offer() -> io::Result<Offer> {
     let executable = executable_sha256()?;
+    Ok(Offer {
+        version: VERSION,
+        executable,
+        stamp: stamp(crate::stdlib::MODULES)?,
+    })
+}
+
+fn stamp(modules: &[(&str, &str)]) -> io::Result<[u8; 32]> {
     let bank = cant_lang_monty::sdk::bank().map_err(io::Error::other)?;
     let mut hasher = Sha256::new();
     hasher.update(b"cant-monty-image-v2\0");
@@ -56,16 +64,17 @@ fn offer() -> io::Result<Offer> {
         bank.samples.as_bytes(),
         crate::sdk::HELPERS.as_bytes(),
         crate::values::RESTORE.as_bytes(),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        modules
+            .iter()
+            .flat_map(|(name, source)| [name.as_bytes(), source.as_bytes()]),
+    ) {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part);
     }
-    let stamp = hasher.finalize().into();
-    Ok(Offer {
-        version: VERSION,
-        executable,
-        stamp,
-    })
+    Ok(hasher.finalize().into())
 }
 
 pub struct Channel {
@@ -300,4 +309,23 @@ impl Channel {
         drop(_guard);
         Ok(())
     }
+}
+
+#[test]
+fn stamp_covers_sorted_length_prefixed_stdlib() {
+    let modules = crate::stdlib::MODULES;
+    assert!(modules.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    let expected = stamp(modules).unwrap();
+    assert_eq!(expected, stamp(modules).unwrap());
+    for i in 0..modules.len() {
+        let mut changed = modules.to_vec();
+        changed[i].1 = "# changed";
+        assert_ne!(expected, stamp(&changed).unwrap());
+        changed[i] = ("renamed", modules[i].1);
+        assert_ne!(expected, stamp(&changed).unwrap());
+    }
+    assert_ne!(
+        stamp(&[("a", "bc")]).unwrap(),
+        stamp(&[("ab", "c")]).unwrap()
+    );
 }

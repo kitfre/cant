@@ -570,7 +570,7 @@ fn sdk_rejects_bad_options_before_dispatch_and_reports_file_errors() {
             if i < 3 { "TypeError" } else { "ValueError" }
         );
     }
-    assert_eq!(frames[6]["error"]["name"], "PermissionError");
+    assert_eq!(frames[6]["error"]["name"], "ModuleNotFoundError");
     assert_eq!(frames[7]["request"]["args"], json!({"path":"missing.txt"}));
     assert_eq!(frames[8]["error"]["name"], "OSError");
     assert!(frames[8]["error"]["message"]
@@ -1164,6 +1164,14 @@ fn one_shot_modes_have_no_bridge_and_accept_only_bounded_json() {
         let out = compute(source);
         assert!(!out.status.success() && out.stdout.is_empty(), "{source}");
     }
+}
+
+#[test]
+fn stateless_eval_script_can_import_stdlib() {
+    let mut frame = eval(0, include_str!("../monty/stdlib/check.py"));
+    frame["program"]["repl"] = json!({"op":"eval", "returnJson":true});
+    let frames = stream(vec![full_catalog(frame)], true);
+    assert_eq!(frames[0]["value"]["json"], true, "{frames:?}");
 }
 
 #[test]
