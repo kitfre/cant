@@ -18,7 +18,7 @@ pub fn result(checked: CheckedResult) -> Result<Value, String> {
     from_json(checked.value, checked.ty)
 }
 
-fn from_json(value: Json, ty: &Type) -> Result<Value, String> {
+pub(crate) fn from_json(value: Json, ty: &Type) -> Result<Value, String> {
     if let Type::Union(variants) = ty {
         let branch = variants
             .iter()

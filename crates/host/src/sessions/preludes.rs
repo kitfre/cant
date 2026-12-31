@@ -706,6 +706,7 @@ mod tests {
                 }),
             },
             inputs: Default::default(),
+            script_bindings: vec![],
             bindings: Bindings {
                 api_paths: vec![],
                 spread_api_paths: vec![],

@@ -116,4 +116,25 @@ test("returnJson returns bounded native JSON and rejects non-JSON values", async
   const unsafeInt = await runJson(`9007199254740992`);
   expect(unsafeInt.ok).toBe(false);
   expect(unsafeInt.error?.name).toBe("JsonValueError");
+
+  const withBindings = await vm.execute({
+    type: "execute",
+    runId: "rj2",
+    inputs: { tag: "ok" },
+    scriptBindings: [
+      { name: "event", value: { title: "Release", data: { env: "prod" } } },
+      { name: "data", value: { limit: 3 } },
+    ],
+    program: {
+      format: "javascript",
+      source: `({ title: event.title, env: event.data.env, limit: data.limit, tag: inputs.tag })`,
+      repl: { op: "eval", submissionId: 2, returnJson: true },
+    },
+    bindings: { apiPaths: [read.path], languageBindings: [read] },
+  }, () => ({ text: "hello" }));
+  expect(withBindings.ok).toBe(true);
+  expect(withBindings.value).toEqual({
+    kind: "javascript",
+    json: { title: "Release", env: "prod", limit: 3, tag: "ok" },
+  });
 });

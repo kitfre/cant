@@ -107,6 +107,7 @@ pub(crate) fn encode_execution(
         run_id: run_id.into(),
         program: execution.program,
         inputs: execution.inputs,
+        script_bindings: execution.script_bindings,
         bindings: execution.bindings,
         preludes,
         modules,
@@ -899,6 +900,7 @@ mod tests {
                 repl: None,
             },
             inputs: Default::default(),
+            script_bindings: vec![],
             bindings: Bindings {
                 api_paths: vec![],
                 spread_api_paths: vec![],

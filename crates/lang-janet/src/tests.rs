@@ -91,6 +91,7 @@ fn entire_catalog_has_reviewed_names_lossless_keys_and_one_help_source() {
         },
         bindings: snapshot(plan.as_ref()),
         inputs: Default::default(),
+        script_bindings: vec![],
         preludes: vec![],
         modules: vec![],
         checkpoint: Default::default(),

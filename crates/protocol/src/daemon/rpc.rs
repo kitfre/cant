@@ -5,6 +5,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// Caller-supplied structured value projected as a top-level guest binding
+/// for stateless `DaemonRequest::EvalScript`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EvalBinding {
+    pub value: Value,
+    /// Optional JSON Schema (Cant's object/record schema subset). When provided,
+    /// validated host-side and projected as a typed frozen record in Monty and a
+    /// keyword-keyed struct in Janet. When omitted, projected as plain native JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -456,6 +470,8 @@ pub enum DaemonRequest {
         code: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         inputs: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        bindings: BTreeMap<String, EvalBinding>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         disabled_namespaces: Vec<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

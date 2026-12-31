@@ -221,35 +221,58 @@ impl Wire {
         };
         loop {
             let frame = self.read()?;
-            let (run_id, program, inputs, bindings, preludes, modules, checkpoint) = match frame {
-                Parent::Execute {
-                    run_id,
-                    program,
-                    inputs,
-                    bindings,
-                    preludes,
-                    modules,
-                    checkpoint,
-                } => (
-                    run_id, program, inputs, bindings, preludes, modules, checkpoint,
-                ),
-                Parent::Checkpoint { run_id } => {
-                    let Some(port) = &mut images else {
-                        return Err(io::Error::other("Checkpoint requested without image port"));
-                    };
-                    port.begin_checkpoint(&run_id)?;
-                    port.save(&mut vm, registry.high_water(), last_submission)
-                        .map_err(|_| io::Error::other("Janet image transfer failed"))?;
-                    continue;
-                }
-                Parent::Shutdown => return Ok(()),
-                _ => return Err(io::Error::other("Expected Execute, Checkpoint or Shutdown")),
-            };
+            let (run_id, program, inputs, script_bindings, bindings, preludes, modules, checkpoint) =
+                match frame {
+                    Parent::Execute {
+                        run_id,
+                        program,
+                        inputs,
+                        script_bindings,
+                        bindings,
+                        preludes,
+                        modules,
+                        checkpoint,
+                    } => (
+                        run_id,
+                        program,
+                        inputs,
+                        script_bindings,
+                        bindings,
+                        preludes,
+                        modules,
+                        checkpoint,
+                    ),
+                    Parent::Checkpoint { run_id } => {
+                        let Some(port) = &mut images else {
+                            return Err(io::Error::other(
+                                "Checkpoint requested without image port",
+                            ));
+                        };
+                        port.begin_checkpoint(&run_id)?;
+                        port.save(&mut vm, registry.high_water(), last_submission)
+                            .map_err(|_| io::Error::other("Janet image transfer failed"))?;
+                        continue;
+                    }
+                    Parent::Shutdown => return Ok(()),
+                    _ => return Err(io::Error::other("Expected Execute, Checkpoint or Shutdown")),
+                };
             if run_id.is_empty()
                 || program.format != JANET.program_format
                 || program.source.len() > MAX_SOURCE_BYTES
                 || serde_json::to_vec(&inputs)?.len() > MAX_INPUTS_BYTES
                 || (!inputs.is_empty() && !matches!(program.repl, Some(RunnerReplOp::Eval { .. })))
+                || (!script_bindings.is_empty()
+                    && (images.is_some()
+                        || !matches!(
+                            program.repl,
+                            Some(RunnerReplOp::Eval {
+                                return_json: true,
+                                ..
+                            })
+                        )
+                        || script_bindings.len() > cant_protocol::runner::MAX_SCRIPT_BINDINGS
+                        || serde_json::to_vec(&script_bindings)?.len()
+                            > cant_protocol::runner::MAX_SCRIPT_BINDINGS_BYTES))
             {
                 return Err(io::Error::other("Invalid or unsupported Janet program"));
             }
@@ -285,6 +308,33 @@ impl Wire {
             let project = Project::read(&mut vm, &modules)?;
             let reply = match op {
                 RunnerReplOp::Eval { return_json, .. } => {
+                    if !script_bindings.is_empty() {
+                        let mut seen = std::collections::BTreeSet::new();
+                        for binding in script_bindings {
+                            if !cant_protocol::runner::is_valid_module_name(&binding.name)
+                                || matches!(
+                                    binding.name.as_str(),
+                                    "inputs" | "cant" | "tools" | "modules"
+                                )
+                                || !seen.insert(binding.name.clone())
+                            {
+                                return Err(io::Error::other(
+                                    "Invalid or duplicate script binding",
+                                ));
+                            }
+                            let ty: cant_lang_janet::Type = match binding.schema_type {
+                                Some(raw) => serde_json::from_value(raw).map_err(|e| {
+                                    io::Error::other(format!("Invalid script binding schema: {e}"))
+                                })?,
+                                None => cant_lang_janet::Type::Json,
+                            };
+                            ty.check(&binding.value).map_err(io::Error::other)?;
+                            let val =
+                                values::from_json(binding.value, &ty).map_err(io::Error::other)?;
+                            vm.define_binding(&binding.name, &val)
+                                .map_err(io::Error::other)?;
+                        }
+                    }
                     let step = if return_json {
                         vm.eval_json_with_modules(&program.source, &inputs, id, &project.modules())
                     } else {

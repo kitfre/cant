@@ -13,6 +13,19 @@ pub const RUNNER_PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_MAX_PROTOCOL_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
 pub const MAX_INPUTS_BYTES: usize = 256 * 1024;
+pub const MAX_SCRIPT_BINDINGS: usize = 32;
+pub const MAX_SCRIPT_BINDINGS_BYTES: usize = 256 * 1024;
+
+/// Pre-validated structured binding injected into a stateless `EvalScript` run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptBinding {
+    pub name: String,
+    pub value: Value,
+    /// Optional serialized `cant_host::capability::Type` for typed record projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_type: Option<Value>,
+}
 
 pub const MAX_MODULES: usize = 32;
 pub const MAX_MODULE_SOURCE_BYTES: usize = 64 * 1024;
@@ -216,6 +229,8 @@ pub fn is_valid_api_path(path: &[String]) -> bool {
 pub struct RunnerExecution {
     pub program: Program,
     pub inputs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub script_bindings: Vec<ScriptBinding>,
     pub bindings: Bindings,
 }
 
@@ -258,6 +273,12 @@ pub enum ParentMessage {
         run_id: String,
         program: Program,
         inputs: BTreeMap<String, String>,
+        #[serde(
+            default,
+            rename = "scriptBindings",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        script_bindings: Vec<ScriptBinding>,
         bindings: Bindings,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         preludes: Vec<MountedPrelude>,
@@ -412,6 +433,7 @@ mod tests {
                 }),
             },
             inputs: BTreeMap::new(),
+            script_bindings: vec![],
             preludes: vec![],
             modules: vec![],
             checkpoint: CheckpointMode::Inline,
@@ -441,6 +463,7 @@ mod tests {
                 }),
             },
             inputs: BTreeMap::new(),
+            script_bindings: vec![],
             preludes: vec![],
             modules: vec![ModuleSource {
                 name: "demo".into(),

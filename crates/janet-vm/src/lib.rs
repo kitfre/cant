@@ -267,6 +267,7 @@ enum Op {
     Deny,
     Compute,
     EvalJson,
+    Bind,
 }
 #[repr(C)]
 struct ImageLimitsFfi {
@@ -560,6 +561,18 @@ impl Vm {
         modules: &[ProjectModule<'_>],
     ) -> Result<Step, Error> {
         self.eval_op(Op::Eval, source, inputs, submission_id, modules)
+    }
+
+    /// Bind a top-level value directly into the workspace environment for
+    /// stateless `EvalScript` execution. Must not be used on durable workspaces.
+    pub fn define_binding(&mut self, name: &str, value: &Value) -> Result<(), Error> {
+        if name.is_empty() || name.contains('\0') || name == "inputs" {
+            return Err(Error("invalid Janet binding name"));
+        }
+        let mut data = Encoder::default();
+        data.string(name)?;
+        data.value(value, 0)?;
+        self.control(Op::Bind, &data.bytes)
     }
 
     /// Evaluate a script and return its final value directly as a decoded `Value`

@@ -22,6 +22,11 @@ pub enum Layout {
 impl Records {
     pub fn new(bank: &Bank, samples: &MontyObject) -> io::Result<Self> {
         let mut records = Self::default();
+        records.extend(bank, samples)?;
+        Ok(records)
+    }
+
+    pub fn extend(&mut self, bank: &Bank, samples: &MontyObject) -> io::Result<()> {
         let samples = samples.as_ref();
         let MontyNode::Tuple(ids) = node(samples) else {
             return Err(io::Error::other("Expected SDK class samples"));
@@ -31,15 +36,16 @@ impl Records {
         }
         for ((name, fields), id) in bank.records.iter().zip(ids) {
             let (class, uuid) = sample_class(child(samples, *id), name)?;
-            if records.layouts.contains_key(&uuid)
+            if self.classes.contains_key(name)
+                || self.layouts.contains_key(&uuid)
                 || fields.iter().any(|field| field.name == MISSING)
             {
                 return Err(io::Error::other(format!("Invalid SDK class: {name}")));
             }
-            records.classes.insert(name.clone(), class.to_owned());
-            records.layouts.insert(uuid, Layout::Sdk(fields.clone()));
+            self.classes.insert(name.clone(), class.to_owned());
+            self.layouts.insert(uuid, Layout::Sdk(fields.clone()));
         }
-        Ok(records)
+        Ok(())
     }
 
     pub fn register_mounted(

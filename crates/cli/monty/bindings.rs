@@ -133,6 +133,10 @@ impl Registry {
         &self.sdk.records
     }
 
+    pub fn records_mut(&mut self) -> &mut Records {
+        &mut self.sdk.records
+    }
+
     pub fn owns(&self, name: &str, globals: &BTreeMap<String, String>) -> bool {
         self.baseline
             .get(name)

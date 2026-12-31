@@ -14,7 +14,7 @@
 
 /* Keep these declarations in sync with src/lib.rs. */
 enum { CAP = 2097152, CONSOLE = 65536, DEPTH = 64, NODES = 65536, FORMS = 4096 };
-enum Op { START, INSTALL, SCAN, EXACT, MOUNTS, MODULE_EXPORTS, EVAL, RESUME, DENY, COMPUTE, EVAL_JSON };
+enum Op { START, INSTALL, SCAN, EXACT, MOUNTS, MODULE_EXPORTS, EVAL, RESUME, DENY, COMPUTE, EVAL_JSON, BIND };
 enum Event { FATAL = -1, OK, COMPLETE, CALL, FAILED, LIMIT, UNSUPPORTED };
 typedef struct { size_t len, printed, tape_len; uint32_t serial; } Report;
 
@@ -957,9 +957,10 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
     b->printed = 0;
     if (janet_try(&b->trap)) {
         janet_restore(&b->trap);
+        int is_eval = op == EVAL || op == EVAL_JSON || op == RESUME || op == DENY;
         if (op == MODULE_EXPORTS) return LIMIT;
-        if (op >= EVAL) finish(b);
-        if (op < EVAL || op == COMPUTE || !janet_checktype(b->trap.payload, JANET_STRING)) return FATAL;
+        if (is_eval) finish(b);
+        if (!is_eval || !janet_checktype(b->trap.payload, JANET_STRING)) return FATAL;
         Writer error = {buf, 0, 0};
         failure(&error, b->trap.payload);
         out->len = error.len;
@@ -994,9 +995,20 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
             break;
         case EVAL: case EVAL_JSON: case RESUME: case DENY: event = advance(b, op, &r, &w, out, lock); break;
         case COMPUTE: event = compute(b, &r, &w, lock); break;
+        case BIND: {
+            const uint8_t *name = string(&r);
+            int32_t name_len = janet_string_length(name);
+            if (!name_len || memchr(name, 0, (size_t)name_len)) janet_panic("invalid binding name");
+            Janet sym = janet_symbolv(name, name_len);
+            if (janet_equals(sym, b->inputs_key)) janet_panic("cannot redefine inputs");
+            Janet val = decode(&r, 0);
+            if (r.n) janet_panic("trailing input");
+            janet_def(b->env, (const char *)name, val, NULL);
+            break;
+        }
         default: event = FATAL;
     }
-    if (op >= EVAL && event != CALL) finish(b);
+    if ((op == EVAL || op == EVAL_JSON || op == RESUME || op == DENY) && event != CALL) finish(b);
     janet_restore(&b->trap); /* also restores the original GC lock */
     out->len = w.len;
     out->printed = b->printed;

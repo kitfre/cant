@@ -242,6 +242,7 @@ read -r frame
             },
             bindings: plan.bindings(),
             inputs: Default::default(),
+            script_bindings: vec![],
         };
         let ctx = ws.bind_catalog(plan, contracts, Default::default()).ctx;
         let output = RunnerExecutor::new(manager.language.runner_command().unwrap())

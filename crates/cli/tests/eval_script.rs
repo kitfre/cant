@@ -17,7 +17,7 @@ use cant_host::{
 use cant_lang_janet::JanetLanguage;
 use cant_lang_monty::MontyLanguage;
 use cant_lang_psychoscript::PsychoScriptLanguage;
-use cant_protocol::daemon::{DaemonRequest, DaemonResponse};
+use cant_protocol::daemon::{DaemonRequest, DaemonResponse, EvalBinding};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -153,6 +153,7 @@ async fn eval_script_janet_and_monty_return_json_with_stateless_caps_and_disable
         language: "janet".into(),
         code: janet_code.into(),
         inputs: BTreeMap::from([("url".into(), http_url.clone())]),
+        bindings: Default::default(),
         disabled_namespaces: preflight_disabled(),
         env: BTreeMap::from([("BEAVER_TAG".into(), "preflight-42".into())]),
         timeout_ms: Some(15_000),
@@ -192,6 +193,7 @@ async fn eval_script_janet_and_monty_return_json_with_stateless_caps_and_disable
         language: "janet".into(),
         code: "nil".into(),
         inputs: Default::default(),
+        bindings: Default::default(),
         disabled_namespaces: preflight_disabled(),
         env: Default::default(),
         timeout_ms: Some(10_000),
@@ -212,6 +214,7 @@ async fn eval_script_janet_and_monty_return_json_with_stateless_caps_and_disable
         language: "janet".into(),
         code: "(sessions/list)".into(),
         inputs: Default::default(),
+        bindings: Default::default(),
         disabled_namespaces: preflight_disabled(),
         env: Default::default(),
         timeout_ms: Some(10_000),
@@ -232,6 +235,7 @@ async fn eval_script_janet_and_monty_return_json_with_stateless_caps_and_disable
         language: "janet".into(),
         code: "(fn [x] x)".into(),
         inputs: Default::default(),
+        bindings: Default::default(),
         disabled_namespaces: preflight_disabled(),
         env: Default::default(),
         timeout_ms: Some(10_000),
@@ -266,6 +270,7 @@ http_resp = http.request(inputs["url"]).body
         language: "monty".into(),
         code: monty_code.into(),
         inputs: BTreeMap::from([("url".into(), http_url.clone())]),
+        bindings: Default::default(),
         disabled_namespaces: preflight_disabled(),
         env: BTreeMap::from([("BEAVER_TAG".into(), "py-99".into())]),
         timeout_ms: Some(15_000),
@@ -305,6 +310,7 @@ http_resp = http.request(inputs["url"]).body
         language: "monty".into(),
         code: "from cant import llm\nllm.ask('hi')".into(),
         inputs: Default::default(),
+        bindings: Default::default(),
         disabled_namespaces: preflight_disabled(),
         env: Default::default(),
         timeout_ms: Some(10_000),
@@ -325,6 +331,7 @@ http_resp = http.request(inputs["url"]).body
         language: "monty".into(),
         code: "def f():\n    return 1\nf".into(),
         inputs: Default::default(),
+        bindings: Default::default(),
         disabled_namespaces: preflight_disabled(),
         env: Default::default(),
         timeout_ms: Some(10_000),
@@ -427,6 +434,7 @@ async fn eval_script_timeout_and_http_disconnect_cancel_promptly() {
             language: "janet".into(),
             code: r#"(system/run ["sleep" "30"])"#.into(),
             inputs: Default::default(),
+            bindings: Default::default(),
             disabled_namespaces: preflight_disabled(),
             env: Default::default(),
             timeout_ms: Some(1_000),
@@ -459,6 +467,7 @@ async fn eval_script_timeout_and_http_disconnect_cancel_promptly() {
         language: "janet".into(),
         code: r#"(system/run ["sleep" "30"])"#.into(),
         inputs: Default::default(),
+        bindings: Default::default(),
         disabled_namespaces: preflight_disabled(),
         env: Default::default(),
         timeout_ms: Some(60_000),
@@ -483,6 +492,7 @@ async fn eval_script_timeout_and_http_disconnect_cancel_promptly() {
             language: "janet".into(),
             code: "true".into(),
             inputs: Default::default(),
+            bindings: Default::default(),
             disabled_namespaces: preflight_disabled(),
             env: Default::default(),
             timeout_ms: Some(5_000),
@@ -533,7 +543,7 @@ async fn eval_script_psychoscript_returns_native_json() {
 console.log("js-preflight-log");
 const txt = cant().files.read({ path: "note.txt" }).text.trim();
 const envVal = cant().system.exec({ command: "sh", args: ["-c", 'printf "%s" "$BEAVER_TAG"'] }).stdout.trim();
-({ run: true, reason: txt, env: envVal, tag: inputs.tag, empty: null })
+({ run: true, reason: txt, env: envVal, tag: inputs.tag, title: event.title, author: event.author.name, envData: event.data.env, extra: data.limit, empty: null })
 "#;
     let resp = http_rpc(
         &endpoint,
@@ -542,6 +552,22 @@ const envVal = cant().system.exec({ command: "sh", args: ["-c", 'printf "%s" "$B
             language: "psychoscript".into(),
             code: js_code.into(),
             inputs: BTreeMap::from([("tag".into(), "js-ok".into())]),
+            bindings: BTreeMap::from([
+                (
+                    "event".into(),
+                    EvalBinding {
+                        value: rss_event_value(),
+                        schema: Some(rss_event_schema()),
+                    },
+                ),
+                (
+                    "data".into(),
+                    EvalBinding {
+                        value: json!({ "limit": 5 }),
+                        schema: None,
+                    },
+                ),
+            ]),
             disabled_namespaces: preflight_disabled(),
             env: BTreeMap::from([("BEAVER_TAG".into(), "js-7".into())]),
             timeout_ms: Some(15_000),
@@ -566,6 +592,10 @@ const envVal = cant().system.exec({ command: "sh", args: ["-c", 'printf "%s" "$B
                     "reason": "hello-js",
                     "env": "js-7",
                     "tag": "js-ok",
+                    "title": "Release v2",
+                    "author": "Alice",
+                    "envData": "prod",
+                    "extra": 5,
                     "empty": null
                 }))
             );
@@ -585,6 +615,7 @@ const envVal = cant().system.exec({ command: "sh", args: ["-c", 'printf "%s" "$B
             language: "psychoscript".into(),
             code: "cant().sessions.list()".into(),
             inputs: Default::default(),
+            bindings: Default::default(),
             disabled_namespaces: preflight_disabled(),
             env: Default::default(),
             timeout_ms: Some(10_000),
@@ -602,6 +633,437 @@ const envVal = cant().system.exec({ command: "sh", args: ["-c", 'printf "%s" "$B
             ..
         }
     ));
+
+    shutdown_daemon(&sock).await.unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
+fn rss_event_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "title": "RssEvent",
+        "properties": {
+            "title": { "type": "string" },
+            "link": { "type": "string" },
+            "published_at": { "type": "string" },
+            "summary": { "type": ["string", "null"] },
+            "author": {
+                "type": "object",
+                "title": "EventAuthor",
+                "properties": {
+                    "name": { "type": "string" }
+                },
+                "required": ["name"]
+            },
+            "data": {}
+        },
+        "required": ["title", "link", "published_at", "author"]
+    })
+}
+
+fn rss_event_value() -> serde_json::Value {
+    json!({
+        "title": "Release v2",
+        "link": "https://example.com/v2",
+        "published_at": "2026-12-31T00:00:00Z",
+        "author": { "name": "Alice" },
+        "data": { "env": "prod", "tags": ["a", "b"] }
+    })
+}
+
+#[tokio::test]
+async fn eval_script_typed_and_untyped_bindings_across_janet_and_monty() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let work = dir.path().join("work");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mgr = open_mixed(&state, vec![]);
+    let cwd = work.canonicalize().unwrap().display().to_string();
+    let sock = dir.path().join("cant.sock");
+    let guard = DaemonSocketGuard::bind(&sock).await.unwrap();
+    let daemon = tokio::spawn(run_daemon_with_guard(guard, Arc::clone(&mgr)));
+    let endpoint = DaemonEndpoint::Unix(sock.clone());
+
+    let bindings = BTreeMap::from([
+        (
+            "event".into(),
+            EvalBinding {
+                value: rss_event_value(),
+                schema: Some(rss_event_schema()),
+            },
+        ),
+        (
+            "data".into(),
+            EvalBinding {
+                value: json!({ "env": "staging", "limit": 5 }),
+                schema: None,
+            },
+        ),
+    ]);
+
+    // 1. Monty: typed frozen dataclass (`RssEvent`, `EventAuthor`), optional None,
+    //    open `data: {}` leaf, `cant.to_wire(event)`, and untyped dict `data`.
+    let monty_code = r#"
+import cant
+wire = cant.to_wire(event)
+{
+    "type_name": type(event).__name__,
+    "author_type": type(event.author).__name__,
+    "title": event.title,
+    "published_at": event.published_at,
+    "author": event.author.name,
+    "summary": event.summary,
+    "event_env": event.data["env"],
+    "data_limit": data["limit"],
+    "wire_title": wire["title"],
+}
+"#;
+    let resp = http_rpc(
+        &endpoint,
+        &DaemonRequest::EvalScript {
+            cwd: cwd.clone(),
+            language: "monty".into(),
+            code: monty_code.into(),
+            inputs: Default::default(),
+            bindings: bindings.clone(),
+            disabled_namespaces: preflight_disabled(),
+            env: Default::default(),
+            timeout_ms: Some(15_000),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    match resp {
+        DaemonResponse::EvalScript {
+            ok, value, error, ..
+        } => {
+            assert!(ok, "monty typed bindings failed: {error:?}");
+            assert_eq!(
+                value,
+                Some(json!({
+                    "type_name": "RssEvent",
+                    "author_type": "EventAuthor",
+                    "title": "Release v2",
+                    "published_at": "2026-12-31T00:00:00Z",
+                    "author": "Alice",
+                    "summary": null,
+                    "event_env": "prod",
+                    "data_limit": 5,
+                    "wire_title": "Release v2",
+                }))
+            );
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // 2. Janet: typed keyword-keyed struct (`:published-at`), nested record,
+    //    open string-keyed `data` leaf, and untyped string-keyed `data` binding.
+    let janet_code = r#"
+@{:title (event :title)
+  :published_at (event :published-at)
+  :author ((event :author) :name)
+  :summary_is_nil (nil? (event :summary))
+  :event_env (get (event :data) "env")
+  :data_limit (get data "limit")}
+"#;
+    let resp = http_rpc(
+        &endpoint,
+        &DaemonRequest::EvalScript {
+            cwd: cwd.clone(),
+            language: "janet".into(),
+            code: janet_code.into(),
+            inputs: Default::default(),
+            bindings,
+            disabled_namespaces: preflight_disabled(),
+            env: Default::default(),
+            timeout_ms: Some(15_000),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    match resp {
+        DaemonResponse::EvalScript {
+            ok, value, error, ..
+        } => {
+            assert!(ok, "janet typed bindings failed: {error:?}");
+            assert_eq!(
+                value,
+                Some(json!({
+                    "title": "Release v2",
+                    "published_at": "2026-12-31T00:00:00Z",
+                    "author": "Alice",
+                    "summary_is_nil": true,
+                    "event_env": "prod",
+                    "data_limit": 5,
+                }))
+            );
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // 3. Host-side validation rejects schema violations, reserved names, and builtin title collisions.
+    let bad_value = http_rpc(
+        &endpoint,
+        &DaemonRequest::EvalScript {
+            cwd: cwd.clone(),
+            language: "monty".into(),
+            code: "True".into(),
+            inputs: Default::default(),
+            bindings: BTreeMap::from([(
+                "event".into(),
+                EvalBinding {
+                    value: json!({ "title": 123 }),
+                    schema: Some(rss_event_schema()),
+                },
+            )]),
+            disabled_namespaces: preflight_disabled(),
+            env: Default::default(),
+            timeout_ms: Some(10_000),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        bad_value,
+        DaemonResponse::EvalScript {
+            ok: false,
+            error: Some(ref msg),
+            ..
+        } if msg.contains("failed schema validation")
+    ));
+
+    let reserved_name = http_rpc(
+        &endpoint,
+        &DaemonRequest::EvalScript {
+            cwd: cwd.clone(),
+            language: "janet".into(),
+            code: "true".into(),
+            inputs: Default::default(),
+            bindings: BTreeMap::from([(
+                "inputs".into(),
+                EvalBinding {
+                    value: json!({}),
+                    schema: None,
+                },
+            )]),
+            disabled_namespaces: preflight_disabled(),
+            env: Default::default(),
+            timeout_ms: Some(10_000),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        reserved_name,
+        DaemonResponse::EvalScript {
+            ok: false,
+            error: Some(ref msg),
+            ..
+        } if msg.contains("Invalid or reserved")
+    ));
+
+    let builtin_collision = http_rpc(
+        &endpoint,
+        &DaemonRequest::EvalScript {
+            cwd: cwd.clone(),
+            language: "monty".into(),
+            code: "True".into(),
+            inputs: Default::default(),
+            bindings: BTreeMap::from([(
+                "event".into(),
+                EvalBinding {
+                    value: json!({ "text": "x" }),
+                    schema: Some(json!({
+                        "type": "object",
+                        "title": "FileRead",
+                        "properties": { "text": { "type": "string" } },
+                        "required": ["text"]
+                    })),
+                },
+            )]),
+            disabled_namespaces: preflight_disabled(),
+            env: Default::default(),
+            timeout_ms: Some(10_000),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        builtin_collision,
+        DaemonResponse::EvalScript {
+            ok: false,
+            error: Some(ref msg),
+            ..
+        } if msg.contains("built-in SDK type")
+    ));
+
+    // Cross-binding title collision (two bindings sharing title "Item" with different shapes).
+    let cross_collision = http_rpc(
+        &endpoint,
+        &DaemonRequest::EvalScript {
+            cwd: cwd.clone(),
+            language: "monty".into(),
+            code: "True".into(),
+            inputs: Default::default(),
+            bindings: BTreeMap::from([
+                (
+                    "a".into(),
+                    EvalBinding {
+                        value: json!({ "x": "hi" }),
+                        schema: Some(json!({
+                            "type": "object",
+                            "title": "Item",
+                            "properties": { "x": { "type": "string" } },
+                            "required": ["x"]
+                        })),
+                    },
+                ),
+                (
+                    "b".into(),
+                    EvalBinding {
+                        value: json!({ "y": 1 }),
+                        schema: Some(json!({
+                            "type": "object",
+                            "title": "Item",
+                            "properties": { "y": { "type": "integer" } },
+                            "required": ["y"]
+                        })),
+                    },
+                ),
+            ]),
+            disabled_namespaces: preflight_disabled(),
+            env: Default::default(),
+            timeout_ms: Some(10_000),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        cross_collision,
+        DaemonResponse::EvalScript {
+            ok: false,
+            error: Some(ref msg),
+            ..
+        } if msg.contains("Conflicting schema definitions")
+    ));
+
+    // Duplicate normalized property name (fooBar vs foo_bar) fails fast host-side.
+    let dup_field = http_rpc(
+        &endpoint,
+        &DaemonRequest::EvalScript {
+            cwd: cwd.clone(),
+            language: "janet".into(),
+            code: "true".into(),
+            inputs: Default::default(),
+            bindings: BTreeMap::from([(
+                "event".into(),
+                EvalBinding {
+                    value: json!({ "fooBar": "a", "foo_bar": "b" }),
+                    schema: Some(json!({
+                        "type": "object",
+                        "properties": {
+                            "fooBar": { "type": "string" },
+                            "foo_bar": { "type": "string" }
+                        },
+                        "required": ["fooBar", "foo_bar"]
+                    })),
+                },
+            )]),
+            disabled_namespaces: preflight_disabled(),
+            env: Default::default(),
+            timeout_ms: Some(10_000),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        dup_field,
+        DaemonResponse::EvalScript {
+            ok: false,
+            error: Some(ref msg),
+            ..
+        } if msg.contains("Duplicate normalized property")
+    ));
+
+    // Unsafe integer (> 2^53 - 1) and excessive nesting (> 64) fail fast host-side.
+    let unsafe_num = http_rpc(
+        &endpoint,
+        &DaemonRequest::EvalScript {
+            cwd: cwd.clone(),
+            language: "monty".into(),
+            code: "True".into(),
+            inputs: Default::default(),
+            bindings: BTreeMap::from([(
+                "data".into(),
+                EvalBinding {
+                    value: json!({ "n": 9_007_199_254_740_992_i64 }),
+                    schema: None,
+                },
+            )]),
+            disabled_namespaces: preflight_disabled(),
+            env: Default::default(),
+            timeout_ms: Some(10_000),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        unsafe_num,
+        DaemonResponse::EvalScript {
+            ok: false,
+            error: Some(ref msg),
+            ..
+        } if msg.contains("safe JSON integer")
+    ));
+
+    let mut deep = json!(1);
+    for _ in 0..70 {
+        deep = json!([deep]);
+    }
+    let too_deep = http_rpc(
+        &endpoint,
+        &DaemonRequest::EvalScript {
+            cwd,
+            language: "janet".into(),
+            code: "true".into(),
+            inputs: Default::default(),
+            bindings: BTreeMap::from([(
+                "data".into(),
+                EvalBinding {
+                    value: deep,
+                    schema: None,
+                },
+            )]),
+            disabled_namespaces: preflight_disabled(),
+            env: Default::default(),
+            timeout_ms: Some(10_000),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        too_deep,
+        DaemonResponse::EvalScript {
+            ok: false,
+            error: Some(ref msg),
+            ..
+        } if msg.contains("nesting depth")
+    ));
+
+    // Zero persistent workspaces created.
+    assert!(mgr.list_workspaces().await.is_empty());
 
     shutdown_daemon(&sock).await.unwrap();
     daemon.await.unwrap().unwrap();

@@ -86,36 +86,57 @@ fn run(
     };
     loop {
         let frame = wire.read()?;
-        let (run_id, program, inputs, bindings, preludes, modules, checkpoint) = match frame {
-            ParentMessage::Execute {
-                run_id,
-                program,
-                inputs,
-                bindings,
-                preludes,
-                modules,
-                checkpoint,
-            } => (
-                run_id, program, inputs, bindings, preludes, modules, checkpoint,
-            ),
-            ParentMessage::Checkpoint { run_id } => {
-                let Some(port) = &mut images else {
-                    return Err(io::Error::other(
-                        "Checkpoint requested without checkpoint port",
-                    ));
-                };
-                port.begin_checkpoint(&run_id)?;
-                port.save(&mut vm, &registry, usage, last_submission)
-                    .map_err(|_| io::Error::other("Monty checkpoint transfer failed"))?;
-                continue;
-            }
-            ParentMessage::Shutdown => return Ok(()),
-            _ => return Err(io::Error::other("Expected execute, checkpoint or shutdown")),
-        };
+        let (run_id, program, inputs, script_bindings, bindings, preludes, modules, checkpoint) =
+            match frame {
+                ParentMessage::Execute {
+                    run_id,
+                    program,
+                    inputs,
+                    script_bindings,
+                    bindings,
+                    preludes,
+                    modules,
+                    checkpoint,
+                } => (
+                    run_id,
+                    program,
+                    inputs,
+                    script_bindings,
+                    bindings,
+                    preludes,
+                    modules,
+                    checkpoint,
+                ),
+                ParentMessage::Checkpoint { run_id } => {
+                    let Some(port) = &mut images else {
+                        return Err(io::Error::other(
+                            "Checkpoint requested without checkpoint port",
+                        ));
+                    };
+                    port.begin_checkpoint(&run_id)?;
+                    port.save(&mut vm, &registry, usage, last_submission)
+                        .map_err(|_| io::Error::other("Monty checkpoint transfer failed"))?;
+                    continue;
+                }
+                ParentMessage::Shutdown => return Ok(()),
+                _ => return Err(io::Error::other("Expected execute, checkpoint or shutdown")),
+            };
         if run_id.is_empty()
             || program.format != "python"
             || program.source.len() > MAX_SOURCE_BYTES
             || serde_json::to_vec(&inputs)?.len() > MAX_INPUTS_BYTES
+            || (!script_bindings.is_empty()
+                && (images.is_some()
+                    || !matches!(
+                        program.repl,
+                        Some(RunnerReplOp::Eval {
+                            return_json: true,
+                            ..
+                        })
+                    )
+                    || script_bindings.len() > cant_protocol::runner::MAX_SCRIPT_BINDINGS
+                    || serde_json::to_vec(&script_bindings)?.len()
+                        > cant_protocol::runner::MAX_SCRIPT_BINDINGS_BYTES))
         {
             return Err(io::Error::other("Invalid Monty program"));
         }
@@ -155,6 +176,74 @@ fn run(
                     ) {
                         Err(reason) => Err(vm::error(reason)),
                         Ok(source) => {
+                            if !script_bindings.is_empty() {
+                                let mut seen = std::collections::BTreeSet::new();
+                                let mut parsed = Vec::with_capacity(script_bindings.len());
+                                for binding in script_bindings {
+                                    if !cant_protocol::runner::is_valid_module_name(&binding.name)
+                                        || matches!(
+                                            binding.name.as_str(),
+                                            "inputs" | "cant" | "tools" | "modules"
+                                        )
+                                        || !seen.insert(binding.name.clone())
+                                    {
+                                        return Err(io::Error::other(
+                                            "Invalid or duplicate script binding",
+                                        ));
+                                    }
+                                    let ty = match binding.schema_type {
+                                        Some(raw) => Some(
+                                            serde_json::from_value::<cant_lang_monty::Type>(raw)
+                                                .map_err(|e| {
+                                                    io::Error::other(format!(
+                                                        "Invalid script binding schema: {e}"
+                                                    ))
+                                                })?,
+                                        ),
+                                        None => None,
+                                    };
+                                    parsed.push((binding.name, binding.value, ty));
+                                }
+                                let type_refs: Vec<&cant_lang_monty::Type> =
+                                    parsed.iter().filter_map(|(_, _, ty)| ty.as_ref()).collect();
+                                if !type_refs.is_empty() {
+                                    let mut bank = cant_lang_monty::sdk::record_bank(&type_refs)
+                                        .map_err(io::Error::other)?;
+                                    if !bank.records.is_empty() {
+                                        let samples = vm.definitions(
+                                            &bank.samples,
+                                            monty_types::NamedValues::new(),
+                                            Some((
+                                                "_cant_script_records",
+                                                monty_types::ModuleFile {
+                                                    path: "/_cant_script_records.py".into(),
+                                                    source: std::mem::take(&mut bank.module),
+                                                },
+                                            )),
+                                        )?;
+                                        registry.records_mut().extend(&bank, &samples)?;
+                                    }
+                                }
+                                for (name, value, ty) in parsed {
+                                    let mut nv = monty_types::NamedValues::new();
+                                    let snippet = match ty {
+                                        Some(ty) => {
+                                            let payload =
+                                                values::decode(registry.records(), &ty, value)
+                                                    .map_err(io::Error::other)?;
+                                            nv.push("_cant_payload", payload);
+                                            format!(
+                                                "{name} = _cant_restore(_cant_payload)\n_cant_payload = None"
+                                            )
+                                        }
+                                        None => {
+                                            nv.push("_cant_payload", values::python(value));
+                                            format!("{name} = _cant_payload\n_cant_payload = None")
+                                        }
+                                    };
+                                    vm.isolated(&snippet, nv)?;
+                                }
+                            }
                             let bridge = Bridge {
                                 wire,
                                 run: &run_id,

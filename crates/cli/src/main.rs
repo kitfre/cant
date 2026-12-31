@@ -1385,6 +1385,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     language: active.as_str().into(),
                     code: source,
                     inputs: BTreeMap::new(),
+                    bindings: BTreeMap::new(),
                     disabled_namespaces: merge_disabled(&cfg, disable),
                     env: forwarded_env(),
                     timeout_ms: None,

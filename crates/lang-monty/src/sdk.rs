@@ -8,7 +8,7 @@ use crate::{binding, sdk_path, Call, MontyBinding, Type};
 use cant_host::{capabilities::register_builtin_capabilities, capability::CapabilityCatalog};
 use std::{collections::BTreeMap, fmt::Write};
 use types::Target;
-pub use types::{bank, hint, Bank, Field};
+pub use types::{bank, hint, record_bank, Bank, Field};
 
 fn builtins() -> Vec<MontyBinding> {
     let catalog = CapabilityCatalog::new();

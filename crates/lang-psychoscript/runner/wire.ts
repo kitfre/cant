@@ -89,7 +89,7 @@ function calls(runId: string) {
   };
 }
 
-function submission(frame: Execute) {
+function submission(frame: Execute, stateless: boolean) {
   const { program, inputs, checkpoint, preludes } = frame;
   check(program.format === "javascript" && typeof program.source === "string" &&
     Buffer.byteLength(program.source) <= MAX_SOURCE);
@@ -104,6 +104,19 @@ function submission(frame: Execute) {
   check(checkpoint === undefined || checkpoint === "inline" || checkpoint === "deferred");
   const op = program.repl;
   check(op !== undefined);
+  if (frame.scriptBindings !== undefined) {
+    check(stateless && op.op === "eval" && op.returnJson === true && Array.isArray(frame.scriptBindings) &&
+      frame.scriptBindings.length <= 32 &&
+      Buffer.byteLength(JSON.stringify(frame.scriptBindings)) <= MAX_INPUTS);
+    const seen = new Set<string>();
+    for (const b of frame.scriptBindings) {
+      check(b !== null && typeof b === "object" && !Array.isArray(b) &&
+        typeof b.name === "string" && /^[a-z][a-z0-9_]{0,47}$/.test(b.name) &&
+        b.name !== "inputs" && b.name !== "cant" && b.name !== "tools" && b.name !== "modules" &&
+        !seen.has(b.name));
+      seen.add(b.name);
+    }
+  }
   if (op.op === "eval") {
     const id = op.submissionId;
     check(typeof id === "number" && Number.isSafeInteger(id));
@@ -157,7 +170,7 @@ async function run() {
       continue;
     }
     check(frame.type === "execute");
-    const id = submission(frame);
+    const id = submission(frame, port === null);
     // Reject replay before executing anything, including host effects. The
     // updated frontier is only reported after a successful wire exchange.
     if (id !== undefined && port !== null) port.advance(id);

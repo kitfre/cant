@@ -1,4 +1,4 @@
-import { Host, Runtime, type Snapshot, fromBytes, toBytes } from "psychoscript";
+import { Host, Runtime, type Json, type Snapshot, fromBytes, toBytes } from "psychoscript";
 import { Modules, type ModuleSource } from "./modules.ts";
 import { UnsupportedCheckpoint } from "./checkpoint.ts";
 
@@ -22,6 +22,7 @@ export type Execute = {
   runId: string;
   program: { format: string; source: string; repl?: Query | { op: "eval"; submissionId?: number; returnJson?: boolean } };
   inputs: Record<string, string>;
+  scriptBindings?: Array<{ name: string; value: unknown }>;
   bindings: { apiPaths: string[][]; spreadApiPaths?: string[][]; languageBindings: Tool[] };
   checkpoint?: "inline" | "deferred";
   preludes?: unknown[];
@@ -196,7 +197,32 @@ export class Workspace {
     if (op.op !== "eval") return inspect(this.#session, tools, op, modules);
     this.#current = { token: Symbol(), runId, tools, call };
     try {
-      const result = await this.#session.eval(source, { runId, bindings: { inputs } });
+      const evalBindings: Record<string, Json> = Object.assign(Object.create(null), { inputs });
+      if (frame.scriptBindings?.length) {
+        const seen = new Set<string>();
+        for (const item of frame.scriptBindings) {
+          if (
+            typeof item.name !== "string" ||
+            !/^[a-z][a-z0-9_]{0,47}$/.test(item.name) ||
+            seen.has(item.name) ||
+            item.name === "inputs" ||
+            item.name === "cant" ||
+            item.name === "tools" ||
+            item.name === "modules"
+          ) {
+            return { ok: false, error: { name: "InvalidRequest", message: `Invalid or duplicate script binding '${item.name}'` } };
+          }
+          seen.add(item.name);
+          try {
+            checkJson(item.value);
+          } catch (error) {
+            const message = error instanceof Error ? error.message.toWellFormed() : "Expected JSON-serializable binding value";
+            return { ok: false, error: { name: "InvalidRequest", message: `Invalid value for script binding '${item.name}': ${message}` } };
+          }
+          evalBindings[item.name] = item.value as Json;
+        }
+      }
+      const result = await this.#session.eval(source, { runId, bindings: evalBindings });
       const logs: Reply["logs"] = (result.logs ?? []).map(line => ({ level: "log", values: [line.toWellFormed()] }));
       if (!result.ok) {
         const { kind, message, location } = result.error;

@@ -236,6 +236,41 @@ pub fn bank() -> Result<Bank, String> {
     })
 }
 
+/// Generate a standalone dataclass bank for stateless `EvalScript` caller schemas.
+/// Returns an empty `Bank` when `types` contain no nominal record types.
+pub fn record_bank(types: &[&Type]) -> Result<Bank, String> {
+    let mut names = Names::default();
+    for ty in types {
+        names.visit(ty)?;
+    }
+    if names.order.is_empty() {
+        return Ok(Bank {
+            module: String::new(),
+            public: String::new(),
+            samples: String::new(),
+            records: BTreeMap::new(),
+        });
+    }
+    let mut module =
+        String::from("from dataclasses import dataclass\nfrom typing import Literal\n\n");
+    let mut records = BTreeMap::new();
+    names.emit(Target::Bank, &mut module, &mut records)?;
+    let mut samples = String::from("import _cant_script_records as _cant_script_bank\n(\n");
+    module.push_str("_roots = (\n");
+    for name in records.keys() {
+        writeln!(module, "    {name},").unwrap();
+        writeln!(samples, "    object.__new__(_cant_script_bank.{name}),").unwrap();
+    }
+    module.push_str(")\n");
+    samples.push_str(")\n");
+    Ok(Bank {
+        module,
+        public: String::new(),
+        samples,
+        records,
+    })
+}
+
 pub(super) fn stub(bindings: &[MontyBinding]) -> Result<String, String> {
     let mut out = String::from(
         r#"import builtins as _b

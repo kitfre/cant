@@ -846,6 +846,7 @@ echo '{"type":"complete","runId":"r1","ok":false}'"#;
                 repl: None,
             },
             inputs: Default::default(),
+            script_bindings: vec![],
             bindings: Bindings {
                 api_paths: vec![],
                 spread_api_paths: vec![],

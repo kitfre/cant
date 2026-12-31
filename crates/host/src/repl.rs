@@ -856,6 +856,7 @@ impl ReplWorkspace {
                 repl: Some(runner_op),
             },
             inputs,
+            script_bindings: vec![],
             bindings,
         };
         let source =
@@ -1632,10 +1633,126 @@ impl ReplManager {
         language: String,
         code: String,
         inputs: BTreeMap<String, String>,
+        bindings: BTreeMap<String, cant_protocol::daemon::EvalBinding>,
         disabled_namespaces: Vec<String>,
         env: BTreeMap<String, String>,
         timeout_ms: Option<u64>,
     ) -> EvalScriptOutcome {
+        const RESERVED_KEYWORDS: &[&str] = &[
+            "true",
+            "false",
+            "null",
+            "nil",
+            "def",
+            "fn",
+            "let",
+            "var",
+            "const",
+            "function",
+            "class",
+            "import",
+            "from",
+            "export",
+            "return",
+            "if",
+            "elif",
+            "else",
+            "for",
+            "while",
+            "do",
+            "in",
+            "is",
+            "not",
+            "and",
+            "or",
+            "try",
+            "except",
+            "catch",
+            "finally",
+            "throw",
+            "raise",
+            "with",
+            "as",
+            "pass",
+            "break",
+            "continue",
+            "del",
+            "delete",
+            "lambda",
+            "yield",
+            "await",
+            "async",
+            "global",
+            "nonlocal",
+            "assert",
+            "this",
+            "super",
+            "new",
+            "void",
+            "typeof",
+            "instanceof",
+            "switch",
+            "case",
+            "default",
+            "debugger",
+            "eval",
+            "arguments",
+            "enum",
+            "implements",
+            "interface",
+            "package",
+            "private",
+            "protected",
+            "public",
+            "static",
+            "constructor",
+        ];
+        fn validate_binding_value(value: &Value, depth: usize) -> Result<(), String> {
+            const MAX_DEPTH: usize = 64;
+            const SAFE_MAX: i64 = (1i64 << 53) - 1;
+            const SAFE_MIN: i64 = -SAFE_MAX;
+            if depth > MAX_DEPTH {
+                return Err(format!("exceeds maximum nesting depth ({MAX_DEPTH})"));
+            }
+            match value {
+                Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        if !(SAFE_MIN..=SAFE_MAX).contains(&i) {
+                            return Err(format!(
+                                "integer {i} outside safe JSON integer range ({SAFE_MIN}..={SAFE_MAX})"
+                            ));
+                        }
+                        Ok(())
+                    } else if let Some(u) = n.as_u64() {
+                        if u > SAFE_MAX as u64 {
+                            return Err(format!(
+                                "integer {u} outside safe JSON integer range ({SAFE_MIN}..={SAFE_MAX})"
+                            ));
+                        }
+                        Ok(())
+                    } else {
+                        let f = n.as_f64().ok_or("invalid JSON number")?;
+                        if !f.is_finite() || f.abs() >= (1u64 << 53) as f64 {
+                            return Err(format!("float {f} must be finite with magnitude < 2^53"));
+                        }
+                        Ok(())
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        validate_binding_value(item, depth + 1)?;
+                    }
+                    Ok(())
+                }
+                Value::Object(map) => {
+                    for v in map.values() {
+                        validate_binding_value(v, depth + 1)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
         let started = Instant::now();
         let err_outcome = |msg: String, console: Vec<String>| EvalScriptOutcome {
             ok: false,
@@ -1679,6 +1796,90 @@ impl ReplManager {
                 vec![],
             );
         }
+        if bindings.len() > cant_protocol::runner::MAX_SCRIPT_BINDINGS {
+            return err_outcome(
+                format!(
+                    "InvalidRequest: Too many script bindings (max {})",
+                    cant_protocol::runner::MAX_SCRIPT_BINDINGS
+                ),
+                vec![],
+            );
+        }
+        if serde_json::to_vec(&bindings).map_or(true, |v| {
+            v.len() > cant_protocol::runner::MAX_SCRIPT_BINDINGS_BYTES
+        }) {
+            return err_outcome(
+                format!(
+                    "ReplPreparationError: Script bindings exceed {}-byte limit",
+                    cant_protocol::runner::MAX_SCRIPT_BINDINGS_BYTES
+                ),
+                vec![],
+            );
+        }
+        let reserved = modules::reserved_roots(&self.catalog);
+        let mut schema_compiler = crate::capability::semantic::BindingSchemaCompiler::new();
+        let mut script_bindings = Vec::with_capacity(bindings.len());
+        for (name, binding) in bindings {
+            if !cant_protocol::runner::is_valid_module_name(&name)
+                || reserved.contains(&name)
+                || RESERVED_KEYWORDS.contains(&name.as_str())
+            {
+                return err_outcome(
+                    format!("InvalidRequest: Invalid or reserved script binding name '{name}'"),
+                    vec![],
+                );
+            }
+            if let Err(e) = validate_binding_value(&binding.value, 0) {
+                return err_outcome(
+                    format!("InvalidRequest: Invalid value for binding '{name}': {e}"),
+                    vec![],
+                );
+            }
+            let schema_type = if let Some(raw_schema) = binding.schema {
+                let ty = match schema_compiler.compile(&name, &raw_schema) {
+                    Ok(ty) => ty,
+                    Err(e) => {
+                        return err_outcome(
+                            format!("InvalidRequest: Invalid schema for binding '{name}': {e}"),
+                            vec![],
+                        );
+                    }
+                };
+                if let Err(e) = ty.check_at(&binding.value, &name) {
+                    return err_outcome(
+                        format!("InvalidRequest: Binding '{name}' failed schema validation: {e}"),
+                        vec![],
+                    );
+                }
+                match serde_json::to_value(&ty) {
+                    Ok(val) => Some(val),
+                    Err(e) => {
+                        return err_outcome(
+                            format!("InvalidRequest: Cannot encode schema for '{name}': {e}"),
+                            vec![],
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            script_bindings.push(cant_protocol::runner::ScriptBinding {
+                name,
+                value: binding.value,
+                schema_type,
+            });
+        }
+        if serde_json::to_vec(&script_bindings).map_or(true, |v| {
+            v.len() > cant_protocol::runner::MAX_SCRIPT_BINDINGS_BYTES
+        }) {
+            return err_outcome(
+                format!(
+                    "ReplPreparationError: Compiled script bindings exceed {}-byte limit",
+                    cant_protocol::runner::MAX_SCRIPT_BINDINGS_BYTES
+                ),
+                vec![],
+            );
+        }
         let provider = match self.provider(&language) {
             Ok(p) => Arc::clone(p),
             Err(msg) => return err_outcome(format!("UnsupportedLanguage: {msg}"), vec![]),
@@ -1713,6 +1914,7 @@ impl ReplManager {
                 }),
             },
             inputs,
+            script_bindings,
             bindings: catalog.bindings(),
         };
         let meta = Arc::new(WorkspaceMeta::new(
@@ -2399,6 +2601,7 @@ impl ReplManager {
                         }),
                     },
                     inputs: BTreeMap::new(),
+                    script_bindings: vec![],
                     bindings: plan.bindings(),
                 },
                 plan.preludes,

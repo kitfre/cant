@@ -637,6 +637,7 @@ fn wide_single_and_aggregate_external_plans_fall_back_before_the_frame_limit() {
             repl: None,
         },
         inputs: [("payload".into(), "v".repeat(MAX_INPUTS_BYTES - 32))].into(),
+        script_bindings: vec![],
         bindings: Bindings {
             api_paths: metas.iter().map(|m| m.api_path.clone()).collect(),
             spread_api_paths: vec![],

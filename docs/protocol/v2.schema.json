@@ -3187,6 +3187,12 @@
         {
           "description": "Stateless one-shot script evaluation in any configured guest language,\nreturning a guest-language-agnostic JSON value with zero workspace or\ncheckpoint persistence.",
           "properties": {
+            "bindings": {
+              "additionalProperties": {
+                "$ref": "#/$defs/EvalBinding"
+              },
+              "type": "object"
+            },
             "code": {
               "type": "string"
             },
@@ -5469,6 +5475,19 @@
       "required": [
         "driver",
         "mode"
+      ],
+      "type": "object"
+    },
+    "EvalBinding": {
+      "description": "Caller-supplied structured value projected as a top-level guest binding\nfor stateless `DaemonRequest::EvalScript`.",
+      "properties": {
+        "schema": {
+          "description": "Optional JSON Schema (Cant's object/record schema subset). When provided,\nvalidated host-side and projected as a typed frozen record in Monty and a\nkeyword-keyed struct in Janet. When omitted, projected as plain native JSON."
+        },
+        "value": true
+      },
+      "required": [
+        "value"
       ],
       "type": "object"
     },

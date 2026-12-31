@@ -715,6 +715,7 @@ pub enum DaemonRequest {
         state: std.json.Value,
     },
     EvalScript {
+        bindings: Map<str, EvalBinding> = Map.new(),
         code: str,
         cwd: str,
         disabled_namespaces: Vec<str> = [],
@@ -1153,6 +1154,7 @@ priv enum DaemonRequestChunk4 {
         state: std.json.Value,
     },
     @std.Json(rename: "eval_script") EvalScript {
+        @std.Json(omit_empty) bindings: Map<str, EvalBinding> = Map.new(),
         code: str,
         cwd: str,
         @std.Json(omit_empty) disabled_namespaces: Vec<str> = [],
@@ -1317,7 +1319,7 @@ impl std.Json for DaemonRequest {
             .RoomDocument { channel_id, request, session_id } => std.Json.to_json(DaemonRequestChunk4.RoomDocument { channel_id, request, session_id }, mut out, mut at),
             .RoomCompute { channel_id, key, revision, session_id, state } => std.Json.to_json(DaemonRequestChunk4.RoomCompute { channel_id, key, revision, session_id, state }, mut out, mut at),
             .RoomComputeData { channel_id, data, key, revision, session_id, state } => std.Json.to_json(DaemonRequestChunk4.RoomComputeData { channel_id, data, key, revision, session_id, state }, mut out, mut at),
-            .EvalScript { code, cwd, disabled_namespaces, env, inputs, language, timeout_ms } => std.Json.to_json(DaemonRequestChunk4.EvalScript { code, cwd, disabled_namespaces, env, inputs, language, timeout_ms }, mut out, mut at),
+            .EvalScript { bindings, code, cwd, disabled_namespaces, env, inputs, language, timeout_ms } => std.Json.to_json(DaemonRequestChunk4.EvalScript { bindings, code, cwd, disabled_namespaces, env, inputs, language, timeout_ms }, mut out, mut at),
             .RoomEnvSnapshot { channel, session_id } => std.Json.to_json(DaemonRequestChunk4.RoomEnvSnapshot { channel, session_id }, mut out, mut at),
             .RoomEnvSet { channel, doc, name, session_id, shared, value } => std.Json.to_json(DaemonRequestChunk4.RoomEnvSet { channel, doc, name, session_id, shared, value }, mut out, mut at),
             .RoomEnvCompareAndSet { channel, doc, expected_rev, name, session_id, shared, value } => std.Json.to_json(DaemonRequestChunk4.RoomEnvCompareAndSet { channel, doc, expected_rev, name, session_id, shared, value }, mut out, mut at),
@@ -1431,7 +1433,7 @@ impl std.Json for DaemonRequest {
                     .RoomDocument { channel_id, request, session_id } => .RoomDocument { channel_id, request, session_id },
                     .RoomCompute { channel_id, key, revision, session_id, state } => .RoomCompute { channel_id, key, revision, session_id, state },
                     .RoomComputeData { channel_id, data, key, revision, session_id, state } => .RoomComputeData { channel_id, data, key, revision, session_id, state },
-                    .EvalScript { code, cwd, disabled_namespaces, env, inputs, language, timeout_ms } => .EvalScript { code, cwd, disabled_namespaces, env, inputs, language, timeout_ms },
+                    .EvalScript { bindings, code, cwd, disabled_namespaces, env, inputs, language, timeout_ms } => .EvalScript { bindings, code, cwd, disabled_namespaces, env, inputs, language, timeout_ms },
                     .RoomEnvSnapshot { channel, session_id } => .RoomEnvSnapshot { channel, session_id },
                     .RoomEnvSet { channel, doc, name, session_id, shared, value } => .RoomEnvSet { channel, doc, name, session_id, shared, value },
                     .RoomEnvCompareAndSet { channel, doc, expected_rev, name, session_id, shared, value } => .RoomEnvCompareAndSet { channel, doc, expected_rev, name, session_id, shared, value },
@@ -2256,6 +2258,12 @@ pub struct DriverSessionStorageStats {
 pub struct DriverSkillDelivery {
     driver: str,
     mode: SkillDeliveryMode,
+}
+
+@derive(std.Json)
+pub struct EvalBinding {
+    @std.Json(omit_empty) schema: Option<std.json.Value> = .None,
+    value: std.json.Value,
 }
 
 @derive(std.Json)
