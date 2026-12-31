@@ -560,9 +560,8 @@ impl RunnerExecutor {
         peer
     }
 
-    /// Read-only, with neither host dispatch nor the normal error path that
-    /// tears down the runner. The caller holds the workspace until the frame
-    /// drains, even if it has stopped waiting for the result.
+    /// Read-only, without host dispatch. The caller holds the workspace until
+    /// the frame drains, even if it has stopped waiting for the result.
     pub(crate) async fn search_user_bindings(
         &mut self,
         language: Language,
@@ -590,15 +589,24 @@ impl RunnerExecutor {
         let run = self.prepare(execution, language, preludes).await.ok()?;
         self.next_run_id += 1;
         let drain = Duration::from_secs(5);
-        Self::run_frame(
+        let result = Self::run_frame(
             self.child.as_mut()?,
             run,
             None,
             RunBudget::new(drain, drain),
         )
-        .await
-        .ok()
-        .map(|out| out.value)
+        .await;
+        if matches!(
+            result,
+            Err(ExecutorError::Runtime { .. } | ExecutorError::Budget { .. })
+        ) {
+            // If rotation rolls back, cold-restore rather than fence the next
+            // evaluation against a potentially desynchronized stream.
+            if let Some(mut child) = self.child.take() {
+                child.process.terminate().await;
+            }
+        }
+        result.ok().map(|out| out.value)
     }
 
     /// Ask an idle durable runner with pending deferred mutations to emit its

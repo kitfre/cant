@@ -1115,6 +1115,21 @@ async fn rotation_probe_preserves_live_runner_and_pending_notice() {
 }
 
 #[tokio::test]
+async fn rotation_probe_discards_desynchronized_child_but_keeps_clean_frontier() {
+    let f = Idle::new(false).await;
+    let mut ws = f.slot.lock().await;
+    // Stay alive after the malformed reply, as if ready for another submission.
+    let mut runner = crate::repl::tests::runner("echo malformed; read -r frame");
+    let _peer = runner.mock_checkpoint_link(OFFER).await;
+    ws.executor = Some(runner);
+    assert_eq!(ws.rotation_bindings().await, None);
+    f.unchanged(&ws);
+    assert!(!ws.executor.as_ref().unwrap().is_alive());
+    drop(ws);
+    f.mgr.shutdown().await;
+}
+
+#[tokio::test]
 async fn workspace_pins_survive_rotate_dead_and_clear_on_reset() {
     let f = Idle::new(false).await;
     let mut ws = f.slot.lock().await;
