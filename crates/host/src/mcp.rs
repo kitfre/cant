@@ -84,6 +84,68 @@ impl GuestPin {
         Ok(active)
     }
 
+    /// Resolve a CLI REPL request, returning `(daemon_primary, active_guest)`
+    /// while allowing secondary guests enabled on a mixed-guest daemon and
+    /// keeping strict primary-guest pinning for MCP bridges.
+    pub async fn resolve_repl(
+        &self,
+        socket: &Path,
+        autostart: Option<GuestId>,
+    ) -> Result<(GuestId, GuestId), String> {
+        let primary = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
+            let reply = match autostart {
+                Some(guest) => send_guest_request(socket, guest, &DaemonRequest::Ping).await?,
+                None => send_daemon_request_if_running(socket, &DaemonRequest::Ping)
+                    .await?
+                    .ok_or_else(|| "Cant daemon is not running.".to_owned())?,
+            };
+            pong_guest(reply)
+        })
+        .await
+        .map_err(|_| "Timed out verifying Cant daemon language.".to_owned())??;
+
+        let Some(expected) = self.expected else {
+            return Ok((primary, primary));
+        };
+        if expected == primary {
+            return Ok((primary, primary));
+        }
+        let want = match expected {
+            GuestId::Janet => cant_protocol::daemon::Backend::Janet,
+            GuestId::Monty => cant_protocol::daemon::Backend::Monty,
+            GuestId::PsychoScript => cant_protocol::daemon::Backend::PsychoScript,
+        };
+        let settings = tokio::time::timeout(
+            DISCOVERY_TIMEOUT,
+            send_daemon_request_if_running(
+                socket,
+                &DaemonRequest::BackendSettings { channel_id: None },
+            ),
+        )
+        .await
+        .map_err(|_| "Timed out checking daemon mixed-guest languages.".to_owned())??
+        .ok_or_else(|| "Cant daemon is no longer running.".to_owned())?;
+        if let DaemonResponse::BackendSettings { settings } = settings {
+            if settings.available.contains(&want) {
+                return Ok((primary, expected));
+            }
+            let available: Vec<&str> = settings.available.iter().map(|b| b.as_str()).collect();
+            return Err(format!(
+                "Daemon on {} uses {} (available: {}), not {}. Enable mixedGuests or set 'language' in the Cant config and restart Cant.",
+                socket.display(),
+                primary.as_str(),
+                available.join(", "),
+                expected.as_str()
+            ));
+        }
+        Err(format!(
+            "Daemon on {} uses {}, not {}. Enable mixedGuests or set 'language' in the Cant config, restart the daemon and reload the client to switch.",
+            socket.display(),
+            primary.as_str(),
+            expected.as_str()
+        ))
+    }
+
     fn check(&self, socket: &Path, active: GuestId) -> Result<(), String> {
         if let Some(expected) = self.expected {
             if active != expected {

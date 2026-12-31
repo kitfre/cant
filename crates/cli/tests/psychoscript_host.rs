@@ -276,9 +276,12 @@ async fn mixed_guests_isolate_live_state_checkpoints_and_reset() {
     let js_id = check(&mgr, PsychoScript, js_seed, "-40").await;
     assert_ne!(j_id, js_id);
 
-    // Neither the key alone nor a mismatched or unregistered selection may dispatch.
+    // Plain requests on a mixed host route to registered guests while keeping
+    // workspaces isolated; unregistered or mismatched selections still fail closed.
+    let plain_js = mgr.run(key(&root, PsychoScript), eval("n")).await.unwrap();
+    assert!(!plain_js.is_error && plain_js.raw_value.unwrap()["preview"] == "-40");
     assert!(mgr
-        .run(key(&root, PsychoScript), ReplRequest::Reset)
+        .run(key(&root, Monty), ReplRequest::Reset)
         .await
         .is_err());
     for (guest, claimed) in [(PsychoScript, Janet), (Monty, Monty)] {

@@ -36,7 +36,7 @@ impl Vm {
 
     pub fn os_policy() -> OsPolicy {
         OsPolicy {
-            datetime: DateTimeSource::CallHost,
+            datetime: DateTimeSource::System,
             sleep: SleepMode::CallHost,
             random_start: RandomStart::CallHost,
             ..OsPolicy::default()
@@ -239,5 +239,61 @@ mod tests {
             inputs,
         ).unwrap();
         assert_eq!(answer.as_ref().as_str(), Some("abc"));
+    }
+
+    #[test]
+    fn os_policy_allows_system_datetime_but_blocks_sleep_and_filesystem() {
+        let mut vm = Vm::new();
+        let ok = vm
+            .isolated(
+                "import datetime, time\nnow = datetime.datetime.now(datetime.timezone.utc)\ntoday = datetime.date.today()\n(now.year >= 2025, len(today.isoformat()) == 10, time.time() > 0)",
+                NamedValues::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            ok,
+            MontyObject::tuple(vec![
+                MontyObject::bool(true),
+                MontyObject::bool(true),
+                MontyObject::bool(true),
+            ])
+        );
+
+        let mut output = String::new();
+        let err = vm
+            .feed(
+                "import time\ntime.sleep(0)",
+                NamedValues::new(),
+                &mut output,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("External calls are disabled"));
+
+        let err = vm
+            .feed(
+                "import random\nrandom.random()",
+                NamedValues::new(),
+                &mut output,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("External calls are disabled"));
+
+        let err = vm
+            .feed(
+                "from pathlib import Path\nPath('/').exists()",
+                NamedValues::new(),
+                &mut output,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("External calls are disabled"));
     }
 }

@@ -205,9 +205,15 @@ enum Commands {
         /// Working directory for file/process capabilities (default: current dir)
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Require this daemon language; to switch, edit config.json and restart Cant
+        /// Guest language to run (janet, monty, or psychoscript on a mixed-guest daemon)
         #[arg(long, value_name = guest::LANGUAGES.as_str(), value_parser = guest::parse)]
         language: Option<GuestId>,
+        /// Evaluate one-shot code via EvalScript (no workspace/checkpoint; prints JSON)
+        #[arg(
+            long,
+            conflicts_with_all = ["session", "attach", "workspace_id", "driver", "op", "name", "query", "origin"]
+        )]
+        stateless: bool,
         /// Disable capability namespaces (repeatable, e.g. --disable web)
         #[arg(long = "disable")]
         disable: Vec<String>,
@@ -1209,7 +1215,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                             send_endpoint_request(&endpoint, &DaemonRequest::ListWorkspaces, None)
                                 .await?;
                         Some(
-                            lookup_attached_session(response, None, session, None)
+                            lookup_attached_session(response, None, session, None, None)
                                 .await?
                                 .session_id,
                         )
@@ -1319,6 +1325,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             workspace_id,
             cwd,
             language,
+            stateless,
             disable,
             driver,
             op,
@@ -1328,10 +1335,90 @@ async fn run(cli: Cli) -> Result<(), String> {
             code,
         } => {
             require_local("repl")?;
+            if std::env::var_os("CANT_REPL_LAUNCH").is_some() {
+                return Err("A managed REPL launch cannot use the CLI".into());
+            }
             let configured = guest::configured(&cfg)?;
             let selected = language.unwrap_or(configured);
             if selected.requires_checkpoints() {
                 cfg.require_full_config(selected)?;
+            }
+            let connection =
+                Connection::for_guests(&socket, configured, selected, cfg.mixed_guests);
+            if stateless {
+                let source = match code {
+                    Some(c) => c,
+                    None => {
+                        let mut buf = String::new();
+                        io::Read::read_to_string(&mut io::stdin().lock(), &mut buf)
+                            .map_err(|e| format!("Failed reading script from stdin: {e}"))?;
+                        buf
+                    }
+                };
+                if source.trim().is_empty() {
+                    return Err(
+                        "`cant repl --stateless` requires source code as an argument or on stdin."
+                            .into(),
+                    );
+                }
+                let raw_cwd = cwd
+                    .or_else(|| std::env::current_dir().ok())
+                    .ok_or("Cannot determine working directory")?;
+                let abs_cwd = if raw_cwd.is_absolute() {
+                    raw_cwd
+                } else {
+                    std::env::current_dir()
+                        .map_err(|e| format!("Cannot determine working directory: {e}"))?
+                        .join(raw_cwd)
+                };
+                let canon_cwd = abs_cwd
+                    .canonicalize()
+                    .map_err(|e| format!("Invalid --cwd {}: {e}", abs_cwd.display()))?;
+                let cwd_str = canon_cwd
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "Working directory must be valid UTF-8".to_string())?;
+                let (_primary, observed) = connection.resolve_repl(GuestPin::new(language)).await?;
+                let active = guest::active(selected, observed)?;
+                let req = DaemonRequest::EvalScript {
+                    cwd: cwd_str,
+                    language: active.as_str().into(),
+                    code: source,
+                    inputs: BTreeMap::new(),
+                    disabled_namespaces: merge_disabled(&cfg, disable),
+                    env: forwarded_env(),
+                    timeout_ms: None,
+                };
+                match connection.request(&req, true).await? {
+                    DaemonResponse::EvalScript {
+                        ok: true,
+                        value,
+                        console,
+                        ..
+                    } => {
+                        for line in console {
+                            eprintln!("{line}");
+                        }
+                        let rendered =
+                            serde_json::to_string(&value.unwrap_or(serde_json::Value::Null))
+                                .map_err(|e| format!("Failed formatting JSON result: {e}"))?;
+                        println!("{rendered}");
+                        return Ok(());
+                    }
+                    DaemonResponse::EvalScript {
+                        ok: false,
+                        error,
+                        console,
+                        ..
+                    } => {
+                        for line in console {
+                            eprintln!("{line}");
+                        }
+                        return Err(error.unwrap_or_else(|| "EvalScript failed".into()));
+                    }
+                    DaemonResponse::Error { message } => return Err(message),
+                    _ => return Err("Unexpected daemon response.".into()),
+                }
             }
             let plan = LaunchPlan::resolve(selected, &cfg, &socket);
             let worker_driver = if plan.supports_workers() {
@@ -1347,24 +1434,28 @@ async fn run(cli: Cli) -> Result<(), String> {
             };
             let destination =
                 Destination::new(plan, &worker_driver, session, cwd, attach, workspace_id)?;
-            let connection = Connection::for_guests(&socket, configured, selected);
-            let active =
-                guest::active(selected, connection.resolve(GuestPin::new(language)).await?)?;
-            if configured != active {
-                eprintln!(
-                    "Using active daemon language {} (config: {}; restart Cant to apply).",
-                    active.as_str(),
-                    configured.as_str()
-                );
-            }
+            let (primary, observed) = connection.resolve_repl(GuestPin::new(language)).await?;
+            let active = guest::active(selected, observed)?;
             let (session_id, cwd, attached) = match destination {
                 Destination::Attach { session, cwd, id } => {
+                    let list_pinned =
+                        id.is_some() || !matches!(connection, Connection::Auto(_, GuestId::Monty));
                     let response = connection
-                        .request(&DaemonRequest::ListWorkspaces, id.is_some())
+                        .request(&DaemonRequest::ListWorkspaces, list_pinned)
                         .await?;
-                    let ws = lookup_attached_session(response, cwd, session, id).await?;
+                    let ws = lookup_attached_session(
+                        response,
+                        cwd,
+                        session,
+                        id,
+                        Some(active.as_str().into()),
+                    )
+                    .await?;
                     if ws.language != active.as_str() {
-                        return Err("Workspace language differs from the active daemon; check `cant workspaces`.".into());
+                        return Err(
+                            "Workspace language differs from selected language; check `cant workspaces`."
+                                .into(),
+                        );
                     }
                     (ws.session_id, ws.cwd, Some(ws.workspace_id))
                 }
@@ -1379,9 +1470,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                 env: forwarded_env(),
             };
             if op.is_none() && code.is_none() {
+                let allow_jobs = active == GuestId::Monty && primary == GuestId::Monty;
                 run_interactive_repl(
                     connection,
                     active,
+                    allow_jobs,
                     key,
                     attached.as_deref(),
                     io::stdin().lock(),
@@ -1453,6 +1546,7 @@ fn resolve_attached_session<'a>(
     cwd: &Path,
     session: Option<&str>,
     workspace_id: Option<&str>,
+    language: Option<&str>,
 ) -> Result<&'a WorkspaceSummary, String> {
     const UTF8_ERROR: &str = "The attach directory must be valid UTF-8.";
     let cwd = cwd.to_str().ok_or(UTF8_ERROR)?;
@@ -1479,7 +1573,11 @@ fn resolve_attached_session<'a>(
     // A relative daemon cwd has no known base in this client.
     let mut candidates: Vec<_> = workspaces
         .iter()
-        .filter(|ws| ws.active && session.is_none_or(|sid| ws.session_id == sid))
+        .filter(|ws| {
+            ws.active
+                && session.is_none_or(|sid| ws.session_id == sid)
+                && (workspace_id.is_some() || language.is_none_or(|lang| ws.language == lang))
+        })
         .filter_map(|ws| {
             let root = Path::new(&ws.cwd);
             if !root.is_absolute() {
@@ -1518,11 +1616,16 @@ enum Connection<'a> {
 }
 
 impl<'a> Connection<'a> {
-    fn for_guests(socket: &'a Path, configured: GuestId, selected: GuestId) -> Self {
-        if configured != selected {
-            Self::RunningOnly(socket)
+    fn for_guests(
+        socket: &'a Path,
+        configured: GuestId,
+        selected: GuestId,
+        mixed_guests: bool,
+    ) -> Self {
+        if configured == selected || mixed_guests {
+            Self::Auto(socket, configured)
         } else {
-            Self::Auto(socket, selected)
+            Self::RunningOnly(socket)
         }
     }
 
@@ -1532,10 +1635,10 @@ impl<'a> Connection<'a> {
         }
     }
 
-    async fn resolve(self, pin: GuestPin) -> Result<GuestId, String> {
+    async fn resolve_repl(self, pin: GuestPin) -> Result<(GuestId, GuestId), String> {
         match self {
-            Self::Auto(path, guest) => pin.resolve(path, guest).await,
-            Self::RunningOnly(path) => pin.resolve_running(path).await,
+            Self::Auto(path, guest) => pin.resolve_repl(path, Some(guest)).await,
+            Self::RunningOnly(path) => pin.resolve_repl(path, None).await,
         }
     }
 
@@ -1558,6 +1661,7 @@ async fn lookup_attached_session(
     cwd: Option<PathBuf>,
     session: Option<String>,
     workspace_id: Option<String>,
+    language: Option<String>,
 ) -> Result<WorkspaceSummary, String> {
     match response {
         DaemonResponse::Workspaces { workspaces } => tokio::task::spawn_blocking(move || {
@@ -1567,6 +1671,7 @@ async fn lookup_attached_session(
                 cwd,
                 session.as_deref(),
                 workspace_id.as_deref(),
+                language.as_deref(),
             )
             .cloned()
         })
@@ -1583,7 +1688,9 @@ async fn send_repl(
     request: ReplRequest,
     attached: Option<&str>,
 ) -> Result<DaemonResponse, String> {
-    let pinned = attached.is_some() || key.language != GuestId::Monty.as_str();
+    let pinned = attached.is_some()
+        || !matches!(connection, Connection::Auto(_, GuestId::Monty))
+        || key.language != GuestId::Monty.as_str();
     let request = repl_request(key, request, attached);
     connection.request(&request, pinned).await
 }
@@ -1634,6 +1741,7 @@ fn interactive_request(line: &str) -> Result<ReplRequest, &'static str> {
 async fn run_interactive_repl(
     connection: Connection<'_>,
     active: GuestId,
+    jobs: bool,
     key: WorkspaceKey,
     attached: Option<&str>,
     input: impl BufRead,
@@ -1642,7 +1750,6 @@ async fn run_interactive_repl(
         "cant interactive REPL (session={}, lang={}, cwd={})",
         key.session_id, key.language, key.cwd
     );
-    let jobs = active == GuestId::Monty;
     let jobs_hint = if jobs { ":jobs, " } else { "" };
     println!("Enter one line of source at a time; :vars [name], :history [id], {jobs_hint}:reset, :help, :quit");
     let mut lines = input.lines();
@@ -1766,12 +1873,12 @@ mod tests {
             ws("pi-current", &std::env::current_dir().unwrap(), true),
         ];
         assert_eq!(
-            resolve_attached_session(&rows, dot, None, None)
+            resolve_attached_session(&rows, dot, None, None, None)
                 .unwrap()
                 .session_id,
             "pi-current"
         );
-        assert!(resolve_attached_session(&rows[..1], dot, None, None).is_err());
+        assert!(resolve_attached_session(&rows[..1], dot, None, None, None).is_err());
     }
 
     #[test]
@@ -1797,7 +1904,7 @@ mod tests {
             ws("codex-old", &b, false),
         ];
         let pick = |rows: &[WorkspaceSummary], path: &Path, sid| {
-            resolve_attached_session(rows, path, sid, None).map(|ws| ws.session_id.clone())
+            resolve_attached_session(rows, path, sid, None, None).map(|ws| ws.session_id.clone())
         };
         for path in [a.join("../b"), alias.join("src"), src.clone()] {
             assert_eq!(pick(&rows, &path, None).unwrap(), "pi-b");
@@ -1808,7 +1915,7 @@ mod tests {
         );
         assert!(pick(&rows[1..2], &src, None).is_err());
         rows.push(ws("codex-live", &alias, true));
-        let selected = resolve_attached_session(&rows, &src, None, None).unwrap();
+        let selected = resolve_attached_session(&rows, &src, None, None, None).unwrap();
         assert_eq!(selected.session_id, "codex-live");
         assert_eq!(Path::new(&selected.cwd), alias);
         rows.push(ws("codex-other", &a.join("../b"), true));
@@ -1845,7 +1952,7 @@ mod tests {
             ws("codex-near", &child, true),
         ];
         let pick = |rows: &[WorkspaceSummary], session, id| {
-            resolve_attached_session(rows, &child, session, Some(id)).cloned()
+            resolve_attached_session(rows, &child, session, Some(id), None).cloned()
         };
         assert!(pick(&rows, Some("pi-active"), "ws-1").is_err());
         rows[1].workspace_id = "ws-2".into();
@@ -1863,7 +1970,7 @@ mod tests {
         let socket = Path::new("fixture.sock");
         for guest in GuestId::ALL {
             assert!(matches!(
-                Connection::for_guests(socket, guest, guest),
+                Connection::for_guests(socket, guest, guest, false),
                 Connection::Auto(_, g) if g == guest
             ));
         }
@@ -1874,8 +1981,15 @@ mod tests {
             (GuestId::Monty, GuestId::PsychoScript),
         ] {
             assert!(matches!(
-                Connection::for_guests(socket, configured, selected),
+                Connection::for_guests(socket, configured, selected, false),
                 Connection::RunningOnly(_)
+            ));
+        }
+        // In mixed-guest mode, selecting a secondary guest auto-starts the configured primary daemon.
+        for selected in [GuestId::Monty, GuestId::PsychoScript] {
+            assert!(matches!(
+                Connection::for_guests(socket, GuestId::Janet, selected, true),
+                Connection::Auto(_, GuestId::Janet)
             ));
         }
     }
@@ -1924,7 +2038,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("fixture.sock");
-        let connection = Connection::for_guests(&socket, GuestId::Janet, GuestId::Monty);
+        let connection = Connection::for_guests(&socket, GuestId::Janet, GuestId::Monty, false);
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let fixture = async {
             for guest in ["monty", "janet"] {
@@ -1958,14 +2072,15 @@ mod tests {
             env: BTreeMap::new(),
         };
         let piped = async {
-            let active = connection
-                .resolve(GuestPin::new(Some(GuestId::Monty)))
+            let (primary, active) = connection
+                .resolve_repl(GuestPin::new(Some(GuestId::Monty)))
                 .await
                 .unwrap();
-            assert_eq!(active, GuestId::Monty);
+            assert_eq!((primary, active), (GuestId::Monty, GuestId::Monty));
             run_interactive_repl(
                 connection,
                 active,
+                active == GuestId::Monty && primary == GuestId::Monty,
                 key.clone(),
                 None,
                 &b":jobs\n:quit\n"[..],
@@ -2137,6 +2252,26 @@ mod tests {
         assert!(
             Cli::try_parse_from(["cant", "mcp", "--session", "demo", "--background-tool"]).is_err()
         );
+        assert!(Cli::try_parse_from([
+            "cant",
+            "repl",
+            "--language",
+            "monty",
+            "--stateless",
+            "1 + 1"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "cant",
+            "repl",
+            "--language",
+            "monty",
+            "--stateless",
+            "--session",
+            "demo",
+            "1 + 1"
+        ])
+        .is_err());
         assert!(Cli::try_parse_from(["cant", "repl", "--workspace-id", "demo"]).is_err());
         assert!(Cli::try_parse_from(["cant", "skills", "render", "--language", "mock"]).is_ok());
         assert!(matches!(
@@ -2157,6 +2292,102 @@ mod tests {
                 .command,
             Commands::Protocol(ProtocolCommand::Schema { compact: true })
         ));
+    }
+
+    #[tokio::test]
+    async fn repl_connection_resolves_secondary_guest_on_mixed_daemon() {
+        use cant_protocol::daemon::{Backend, BackendSettings};
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("mixed.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let fixture = async {
+            // 1. Mixed daemon accepts monty via GetBackendSettings.
+            let mut io = listener.accept().await.unwrap().0;
+            assert!(matches!(
+                read_mock_http_rpc(&mut io).await,
+                DaemonRequest::Ping
+            ));
+            write_mock_http_resp(
+                &mut io,
+                &DaemonResponse::Pong {
+                    version: "demo".into(),
+                    pid: 1,
+                    languages: vec!["janet".into()],
+                    drivers: vec![],
+                    supervised: false,
+                },
+            )
+            .await;
+            let mut io = listener.accept().await.unwrap().0;
+            assert!(matches!(
+                read_mock_http_rpc(&mut io).await,
+                DaemonRequest::BackendSettings { channel_id: None }
+            ));
+            write_mock_http_resp(
+                &mut io,
+                &DaemonResponse::BackendSettings {
+                    settings: BackendSettings {
+                        channel_id: None,
+                        revision: "rev-1".into(),
+                        available: vec![Backend::Janet, Backend::PsychoScript, Backend::Monty],
+                        default: Backend::Janet,
+                        channel_override: None,
+                        route: None,
+                        pins: vec![],
+                    },
+                },
+            )
+            .await;
+
+            // 2. Single-guest daemon rejects monty cleanly.
+            let mut io = listener.accept().await.unwrap().0;
+            assert!(matches!(
+                read_mock_http_rpc(&mut io).await,
+                DaemonRequest::Ping
+            ));
+            write_mock_http_resp(
+                &mut io,
+                &DaemonResponse::Pong {
+                    version: "demo".into(),
+                    pid: 1,
+                    languages: vec!["janet".into()],
+                    drivers: vec![],
+                    supervised: false,
+                },
+            )
+            .await;
+            let mut io = listener.accept().await.unwrap().0;
+            assert!(matches!(
+                read_mock_http_rpc(&mut io).await,
+                DaemonRequest::BackendSettings { channel_id: None }
+            ));
+            write_mock_http_resp(
+                &mut io,
+                &DaemonResponse::Error {
+                    message: "Backend settings require a mixed host.".into(),
+                },
+            )
+            .await;
+        };
+        let client = async {
+            let conn = Connection::for_guests(&socket, GuestId::Janet, GuestId::Monty, false);
+            let (primary, active) = conn
+                .resolve_repl(GuestPin::new(Some(GuestId::Monty)))
+                .await
+                .unwrap();
+            assert_eq!((primary, active), (GuestId::Janet, GuestId::Monty));
+            let err = conn
+                .resolve_repl(GuestPin::new(Some(GuestId::Monty)))
+                .await
+                .unwrap_err();
+            assert!(err.contains("janet") && err.contains("monty"), "{err}");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(fixture, client)
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

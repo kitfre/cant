@@ -452,12 +452,22 @@ content = files.read("greeting.txt").text
         serde_json::json!({"kind": "demo/card", "title": "alpha"})
     );
 
-    // Verify OsPolicy::CallHost is active after restore (datetime.now() blocked by OS call policy)
-    let os_check = mgr2
+    // Verify DateTimeSource::System works after restore while blocked OsPolicy calls
+    // (such as time.sleep) remain rejected with PermissionError.
+    let dt_check = mgr2
         .run(
             key.clone(),
-            eval("import datetime\ndatetime.datetime.now()"),
+            eval("import datetime\n(datetime.datetime.now(datetime.timezone.utc).year >= 2025, len(datetime.date.today().isoformat()) == 10)"),
         )
+        .await
+        .unwrap();
+    assert!(
+        !dt_check.is_error && dt_check.text.contains("True, True"),
+        "expected datetime to work after restore, got: {}",
+        dt_check.text
+    );
+    let os_check = mgr2
+        .run(key.clone(), eval("import time\ntime.sleep(0)"))
         .await
         .unwrap();
     assert!(

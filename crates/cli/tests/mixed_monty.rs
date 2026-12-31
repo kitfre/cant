@@ -94,9 +94,19 @@ async fn mixed_host_boots_with_monty_and_evaluates_both_janet_and_monty() {
         "unexpected monty tool_info schema: {monty_schema}"
     );
 
-    // Unmanaged direct `run` rejects secondary guest `monty` (must be routed via `run_guest` / managed / room).
-    assert!(mgr
+    // Plain `run` on a mixed host routes registered secondary guest `monty` cleanly,
+    // while an unregistered guest (`psychoscript`) still fails closed.
+    let plain_monty = mgr
         .run(make_key(GuestId::Monty), eval("1 + 1"))
+        .await
+        .unwrap();
+    assert!(
+        !plain_monty.is_error && plain_monty.text.contains("2"),
+        "{}",
+        plain_monty.text
+    );
+    assert!(mgr
+        .run(make_key(GuestId::PsychoScript), eval("1 + 1"))
         .await
         .is_err());
 

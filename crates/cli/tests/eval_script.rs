@@ -247,10 +247,15 @@ async fn eval_script_janet_and_monty_return_json_with_stateless_caps_and_disable
         }
     ));
 
-    // 3. Monty: native JSON, files.read, system.run (with env), http.request, inputs, None -> null.
+    // 3. Monty: native JSON, datetime (DateTimeSource::System), files.read,
+    // system.run (with env), http.request, inputs, None -> null.
     let monty_code = r#"
+import datetime
 from cant import files, system, http
 print("monty-preflight-log")
+today = datetime.date.today().isoformat()
+now_utc = datetime.datetime.now(datetime.timezone.utc)
+assert len(today) == 10 and now_utc.year >= 2025
 txt = files.read("note.txt").text.strip()
 env_val = system.run(["sh", "-c", 'printf "%s" "$BEAVER_TAG"']).stdout.strip()
 http_resp = http.request(inputs["url"]).body
@@ -340,6 +345,57 @@ http_resp = http.request(inputs["url"]).body
 
     // 5. Stateless guarantee: zero REPL workspaces created in ReplManager or SQLite.
     assert!(mgr.list_workspaces().await.is_empty());
+
+    // 6. Plain DaemonRequest::Repl works in both Janet and Monty on the same mixed daemon
+    //    with isolated persistent bindings, and Monty datetime works in stateful workspaces too.
+    let key_for = |lang: &str| cant_protocol::daemon::WorkspaceKey {
+        session_id: "cli".into(),
+        cwd: cwd.clone(),
+        language: lang.into(),
+        disabled_namespaces: vec![],
+        worker_driver: "agy".into(),
+        env: BTreeMap::new(),
+    };
+    let eval_req = |code: &str| cant_protocol::daemon::ReplRequest::Eval {
+        code: code.into(),
+        inputs: BTreeMap::new(),
+        tool_summary: None,
+    };
+    let janet_r1 = rpc(DaemonRequest::Repl {
+        key: key_for("janet"),
+        request: eval_req("(def shared-x 41) shared-x"),
+    })
+    .await;
+    assert!(
+        matches!(janet_r1, DaemonResponse::Repl(ref r) if !r.is_error && r.text.contains("41"))
+    );
+    let monty_r1 = rpc(DaemonRequest::Repl {
+        key: key_for("monty"),
+        request: eval_req(
+            "import datetime\nshared_x = datetime.date.today().year\nshared_x >= 2025",
+        ),
+    })
+    .await;
+    assert!(
+        matches!(monty_r1, DaemonResponse::Repl(ref r) if !r.is_error && r.text.contains("True"))
+    );
+    let janet_r2 = rpc(DaemonRequest::Repl {
+        key: key_for("janet"),
+        request: eval_req("(+ shared-x 1)"),
+    })
+    .await;
+    assert!(
+        matches!(janet_r2, DaemonResponse::Repl(ref r) if !r.is_error && r.text.contains("42"))
+    );
+    let monty_r2 = rpc(DaemonRequest::Repl {
+        key: key_for("monty"),
+        request: eval_req("shared_x >= 2025"),
+    })
+    .await;
+    assert!(
+        matches!(monty_r2, DaemonResponse::Repl(ref r) if !r.is_error && r.text.contains("True"))
+    );
+    assert_eq!(mgr.list_workspaces().await.len(), 2);
 
     shutdown_daemon(&sock).await.unwrap();
     daemon.await.unwrap().unwrap();

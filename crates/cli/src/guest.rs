@@ -63,7 +63,9 @@ impl LaunchPlan {
             GuestId::Janet => Self::Janet,
             GuestId::PsychoScript => Self::PsychoScript,
             GuestId::Monty => {
-                if monty_override()
+                if cfg.mixed_guests {
+                    Self::DurableMonty
+                } else if monty_override()
                     || StateStore::preflight_checkpoints(id, &cfg.persistence, socket, None)
                         .is_err()
                 {

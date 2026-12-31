@@ -1981,8 +1981,9 @@ impl ReplManager {
         target: ReplTarget<'_>,
         on_admitted: impl FnOnce(ReplAdmission<'_>, AdmittedRequest<'_>) -> T,
     ) -> Result<(ReplToolResponse, T), String> {
-        // Only a live launch or an observed room route selects a secondary
-        // provider. The caller's key can confirm the selection, not change it.
+        // Managed launches and room routes pin their own guest. Plain/attached
+        // CLI requests on a mixed host may select any registered guest via
+        // `key.language` (single-guest daemons still require `&self.language`).
         let provider = match target {
             ReplTarget::Room(route) if self.mixed_guests() => {
                 match self.comms.room_backend(&key.session_id, route)? {
@@ -1998,6 +1999,9 @@ impl ReplManager {
                     launch,
                 )?;
                 self.provider(language.id)?
+            }
+            ReplTarget::Plain | ReplTarget::Attached(_) if self.mixed_guests() => {
+                self.provider(&key.language)?
             }
             _ => &self.language,
         };
