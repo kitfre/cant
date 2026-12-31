@@ -4,7 +4,7 @@ use crate::capability::{
     is_path_disabled, Arguments, CallContext, Capability, CapabilityCatalog,
     CapabilityError as Error, CapabilityMeta,
 };
-use crate::repl::modules::{extension, reserved_roots};
+use crate::repl::modules::{language_layout, reserved_roots};
 use crate::store::checkpoints::{
     modules::{Draft, ModuleError, MAX_REVISION},
     ScopeGuard,
@@ -84,7 +84,7 @@ pub(super) fn register(catalog: &CapabilityCatalog) {
         (Op::List, "list", "List readable private drafts by name with absolute paths, without source."),
         (Op::Directory, "directory", "Ensure the private module directory exists and return its absolute path, even when empty."),
         (Op::Discard, "discard", "Delete exactly this private draft revision. Does not unload imported code."),
-        (Op::Promote, "promote", "Publish this draft revision to a new .cant/modules file in the workspace language, then discard that revision. Never overwrites, commits or reloads."),
+        (Op::Promote, "promote", "Publish this draft revision to a new .agents/modules/<lang> file in the workspace language, then discard that revision. Never overwrites, commits or reloads."),
     ] {
         catalog.register(Arc::new(ModuleOp(op, CapabilityMeta {
             tool_name: format!("__cant_modules_{name}"),
@@ -135,7 +135,7 @@ impl Capability for ModuleOp {
             require(["modules", "discard"])?;
         }
         let unavailable = || Error::Disabled("workspace modules".into());
-        let ext = extension(ctx.workspace.language).ok_or_else(unavailable)?;
+        let (lang_dir, ext) = language_layout(ctx.workspace.language).ok_or_else(unavailable)?;
         let guard = ctx
             .workspace
             .module_scope()
@@ -212,7 +212,7 @@ impl Capability for ModuleOp {
                 if draft.revision != rev {
                     return Err(store_error(ModuleError::Conflict));
                 }
-                let (path, recheck) = promote(guard, draft, ext).await?;
+                let (path, recheck) = promote(guard, draft, lang_dir, ext).await?;
                 // Recheck inside the retirement claim, after any wait for the store.
                 // Never roll back a visible file: a concurrent writer may now own it.
                 store.module_retire(guard, name, rev, recheck).await.map_err(|e| {
@@ -228,10 +228,11 @@ impl Capability for ModuleOp {
 async fn promote(
     guard: &ScopeGuard,
     draft: Draft,
+    lang_dir: &'static str,
     ext: &str,
 ) -> Result<(String, impl FnOnce() -> bool + Send + 'static), Error> {
     let filename = format!("{}.{ext}", draft.name);
-    let path = format!(".cant/modules/{filename}");
+    let path = format!(".agents/modules/{lang_dir}/{filename}");
     let scope = guard.clone();
     // Dropping a spawn_blocking handle alone does not cancel queued work.
     let cancel = CancellationToken::new();
@@ -239,6 +240,7 @@ async fn promote(
     let outcome = tokio::task::spawn_blocking(move || {
         publish(
             Path::new(&scope.scope().cwd),
+            lang_dir,
             &filename,
             draft.source.as_bytes(),
             || draft.is_current(),
@@ -248,6 +250,7 @@ async fn promote(
             move || {
                 verify(
                     Path::new(&scope.scope().cwd),
+                    lang_dir,
                     &filename,
                     &file,
                     draft.source.as_bytes(),
@@ -270,15 +273,28 @@ async fn promote(
     }
 }
 
-// Pin every directory from `/` down to `.cant/modules`. Reject a symlinked
-// workspace root, while allowing OS-level ancestor symlinks (such as macOS
-// `/var -> /private/var` or `/tmp -> /private/tmp`) by canonicalizing `cwd`
-// before walking with `O_NOFOLLOW`. Only create `.cant` and `modules`.
-pub(crate) fn open_modules_dir(cwd: &Path, create: bool) -> io::Result<File> {
-    if !cwd.is_absolute() || std::fs::symlink_metadata(cwd)?.file_type().is_symlink() {
-        return Err(io::Error::other("Invalid cwd"));
+// Pin every directory from `/` down to `.agents/modules/<lang>`. Reject a
+// symlinked root, while allowing OS-level ancestor symlinks (such as macOS
+// `/var -> /private/var` or `/tmp -> /private/tmp`) by canonicalizing `root`
+// before walking with `O_NOFOLLOW`. Only create `.agents`, `modules`, and `lang_dir`.
+pub(crate) fn open_modules_dir(root: &Path, lang_dir: &str, create: bool) -> io::Result<File> {
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(io::Error::other("Invalid root"));
     }
-    let canonical = std::fs::canonicalize(cwd)?;
+    // Strip trailing slashes and `/.` so POSIX `lstat` checks the final path
+    // component itself instead of dereferencing a symlinked root.
+    let normalized: std::path::PathBuf = root.components().collect();
+    if std::fs::symlink_metadata(&normalized)?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(io::Error::other("Invalid root"));
+    }
+    let canonical = std::fs::canonicalize(&normalized)?;
     let open = |dir: &File, part: &std::ffi::OsStr| {
         at::openat(
             dir,
@@ -292,11 +308,11 @@ pub(crate) fn open_modules_dir(cwd: &Path, create: bool) -> io::Result<File> {
     let path = canonical.strip_prefix("/").map_err(io::Error::other)?;
     for component in path.components() {
         let Component::Normal(part) = component else {
-            return Err(io::Error::other("Invalid cwd"));
+            return Err(io::Error::other("Invalid root"));
         };
         dir = open(&dir, part)?;
     }
-    for part in [".cant", "modules"] {
+    for part in [".agents", "modules", lang_dir] {
         if create {
             match at::mkdirat(&dir, part, Mode::RWXU) {
                 Ok(()) => dir.sync_all()?,
@@ -309,12 +325,13 @@ pub(crate) fn open_modules_dir(cwd: &Path, create: bool) -> io::Result<File> {
     Ok(dir)
 }
 
-fn directory(cwd: &Path, create: bool) -> io::Result<File> {
-    open_modules_dir(cwd, create)
+fn directory(cwd: &Path, lang_dir: &str, create: bool) -> io::Result<File> {
+    open_modules_dir(cwd, lang_dir, create)
 }
 
 fn publish(
     cwd: &Path,
+    lang_dir: &str,
     filename: &str,
     source: &[u8],
     current: impl FnOnce() -> bool,
@@ -328,7 +345,7 @@ fn publish(
         }
     };
     check()?;
-    let dir = directory(cwd, true)?;
+    let dir = directory(cwd, lang_dir, true)?;
     let temp = format!(".promote-{}", uuid::Uuid::new_v4());
     let mut file: File = at::openat(
         &dir,
@@ -342,7 +359,7 @@ fn publish(
         file.write_all(source)?;
         file.sync_all()?;
         check()?;
-        verify(cwd, &temp, &file, source)?;
+        verify(cwd, lang_dir, &temp, &file, source)?;
         // Recheck after staging: an editor can change the private file even
         // during this call. A later race is caught by the guarded discard.
         if !current() {
@@ -364,16 +381,26 @@ fn publish(
     }
     dir.sync_all()?;
     // If the path was exchanged, don't retire our only known good copy.
-    verify(cwd, filename, &file, source)?;
+    verify(cwd, lang_dir, filename, &file, source)?;
     check()?;
     Ok(file)
 }
 
-fn verify(cwd: &Path, filename: &str, file: &File, source: &[u8]) -> io::Result<()> {
+fn verify(
+    cwd: &Path,
+    lang_dir: &str,
+    filename: &str,
+    file: &File,
+    source: &[u8],
+) -> io::Result<()> {
     let mut bytes = vec![0; source.len()];
     file.read_exact_at(&mut bytes, 0)?;
     let meta = at::fstat(file)?;
-    let actual = at::statat(directory(cwd, false)?, filename, AtFlags::SYMLINK_NOFOLLOW)?;
+    let actual = at::statat(
+        directory(cwd, lang_dir, false)?,
+        filename,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?;
     if actual.st_dev != meta.st_dev
         || actual.st_ino != meta.st_ino
         || meta.st_nlink != 1
@@ -395,14 +422,14 @@ mod tests {
     fn promotes_exact_bytes_once_and_cancels_before_rename() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().canonicalize().unwrap();
-        let dir = cwd.join(".cant/modules");
+        let dir = cwd.join(".agents/modules/janet");
         let file = "greet.janet";
         let source = "# Hello 🌎\r\n".as_bytes();
-        assert!(publish(&cwd, file, source, || true, || dir.exists()).is_err());
-        assert!(publish(&cwd, file, source, || false, || false).is_err());
+        assert!(publish(&cwd, "janet", file, source, || true, || dir.exists()).is_err());
+        assert!(publish(&cwd, "janet", file, source, || false, || false).is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-        publish(&cwd, file, source, || true, || false).unwrap();
-        let err = publish(&cwd, file, b"replacement", || true, || false).unwrap_err();
+        publish(&cwd, "janet", file, source, || true, || false).unwrap();
+        let err = publish(&cwd, "janet", file, b"replacement", || true, || false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(dir.join(file)).unwrap(), source);
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
@@ -413,9 +440,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().canonicalize().unwrap();
         let name = "demo.js";
-        let path = cwd.join(".cant/modules").join(name);
-        let pinned = publish(&cwd, name, b"first", || true, || false).unwrap();
-        let recheck = || verify(&cwd, name, &pinned, b"first");
+        let path = cwd.join(".agents/modules/javascript").join(name);
+        let pinned = publish(&cwd, "javascript", name, b"first", || true, || false).unwrap();
+        let recheck = || verify(&cwd, "javascript", name, &pinned, b"first");
         recheck().unwrap();
         fs::write(&path, b"other").unwrap();
         assert!(recheck().is_err());
@@ -429,8 +456,16 @@ mod tests {
     fn cancellation_after_rename_never_rolls_back_the_visible_file() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().canonicalize().unwrap();
-        let path = cwd.join(".cant/modules/demo.js");
-        assert!(publish(&cwd, "demo.js", b"source", || true, || path.exists()).is_err());
+        let path = cwd.join(".agents/modules/javascript/demo.js");
+        assert!(publish(
+            &cwd,
+            "javascript",
+            "demo.js",
+            b"source",
+            || true,
+            || path.exists()
+        )
+        .is_err());
         assert_eq!(fs::read(path).unwrap(), b"source");
     }
 
@@ -438,10 +473,11 @@ mod tests {
     fn exchanged_directory_is_not_a_valid_publish_target() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().canonicalize().unwrap();
-        let dir = cwd.join(".cant/modules");
+        let dir = cwd.join(".agents/modules/janet");
         let moved = cwd.join("moved");
         let err = publish(
             &cwd,
+            "janet",
             "greet.janet",
             b"test",
             || true,
@@ -464,19 +500,36 @@ mod tests {
         let cwd = tmp.path().canonicalize().unwrap();
         let outside = cwd.join("other");
         fs::create_dir(&outside).unwrap();
-        let path = cwd.join(".cant/modules/greet.janet");
-        for link in [cwd.join(".cant"), cwd.join(".cant/modules"), path] {
+        let path = cwd.join(".agents/modules/janet/greet.janet");
+        for link in [
+            cwd.join(".agents"),
+            cwd.join(".agents/modules"),
+            cwd.join(".agents/modules/janet"),
+            path,
+        ] {
             symlink(&outside, &link).unwrap();
-            assert!(publish(&cwd, "greet.janet", b"test", || true, || false).is_err());
+            assert!(publish(&cwd, "janet", "greet.janet", b"test", || true, || false).is_err());
             assert_eq!(fs::read_link(&link).unwrap(), outside);
             assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
             fs::remove_file(&link).unwrap();
             fs::create_dir(&link).unwrap();
         }
-        // A symlinked workspace root itself is still rejected.
+        // A symlinked root itself is still rejected, including with trailing `/` or `/.`.
         let linked_root = cwd.join("linked-root");
         symlink(&outside, &linked_root).unwrap();
-        assert!(publish(&linked_root, "greet.janet", b"test", || true, || false).is_err());
+        let trailing_slash = std::path::PathBuf::from(format!("{}/", linked_root.display()));
+        let trailing_dot = std::path::PathBuf::from(format!("{}/.", linked_root.display()));
+        for candidate in [linked_root, trailing_slash, trailing_dot] {
+            assert!(publish(
+                &candidate,
+                "janet",
+                "greet.janet",
+                b"test",
+                || true,
+                || false
+            )
+            .is_err());
+        }
     }
 
     #[test]
@@ -491,10 +544,18 @@ mod tests {
         symlink(&real_parent, &alias_parent).unwrap();
         let aliased_cwd = alias_parent.join("workspace");
 
-        let pinned = publish(&aliased_cwd, "greet.janet", b"ok", || true, || false).unwrap();
-        verify(&aliased_cwd, "greet.janet", &pinned, b"ok").unwrap();
+        let pinned = publish(
+            &aliased_cwd,
+            "janet",
+            "greet.janet",
+            b"ok",
+            || true,
+            || false,
+        )
+        .unwrap();
+        verify(&aliased_cwd, "janet", "greet.janet", &pinned, b"ok").unwrap();
         assert_eq!(
-            fs::read(work.join(".cant/modules/greet.janet")).unwrap(),
+            fs::read(work.join(".agents/modules/janet/greet.janet")).unwrap(),
             b"ok"
         );
     }

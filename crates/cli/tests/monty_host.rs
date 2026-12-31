@@ -146,7 +146,7 @@ async fn wait_for(timeout: Duration, mut predicate: impl AsyncFnMut() -> bool) -
 async fn native_module_keeps_last_good_across_cold_restore_without_replay() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let dir = root.join(".cant/modules");
+    let dir = root.join(".agents/modules/python");
     fs::create_dir_all(&dir).unwrap();
     let source = dir.join("parcel.py");
     let marker = root.join("seal.txt");
@@ -168,7 +168,7 @@ async fn native_module_keeps_last_good_across_cold_restore_without_replay() {
     };
     let help = mgr.run(key.clone(), describe()).await.unwrap();
     assert!(!help.is_error, "{}", help.text);
-    assert_eq!(envelope(&help)["path"], ".cant/modules/parcel.py");
+    assert_eq!(envelope(&help)["path"], ".agents/modules/python/parcel.py");
     assert_eq!(envelope(&help)["import"], "from cant import parcel");
     assert_eq!(envelope(&help)["loaded"], false);
     let import = mgr

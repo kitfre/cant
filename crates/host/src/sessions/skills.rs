@@ -117,6 +117,10 @@ impl SkillDiscoveryRoots {
         }
     }
 
+    pub(crate) fn home_dir(&self) -> Option<&Path> {
+        self.home_dir.as_deref()
+    }
+
     #[cfg(test)]
     pub(crate) fn from_home(home: impl Into<PathBuf>) -> Self {
         Self {

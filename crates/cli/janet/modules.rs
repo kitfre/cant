@@ -23,6 +23,7 @@ impl Candidate<'_> {
             source: &self.record.source,
             origin: match self.record.origin {
                 ModuleOrigin::Repo => "repo",
+                ModuleOrigin::Global => "global",
                 ModuleOrigin::Workspace => "workspace",
             },
             sha256: &self.sha256,
@@ -41,7 +42,11 @@ impl<'a> Project<'a> {
         }
         // Count before parsing or resolving collisions. Never fall back to the
         // other origin when one side exceeds its independent snapshot budget.
-        for origin in [ModuleOrigin::Repo, ModuleOrigin::Workspace] {
+        for origin in [
+            ModuleOrigin::Repo,
+            ModuleOrigin::Global,
+            ModuleOrigin::Workspace,
+        ] {
             let group = sources.iter().filter(|s| s.origin == origin);
             if group.clone().count() > MAX_MODULES
                 || group.map(|s| s.source.len()).sum::<usize>() > MAX_MODULES_BYTES
@@ -100,6 +105,7 @@ impl<'a> Project<'a> {
     pub fn hint(&self, value: &mut Value) {
         for (origin, key) in [
             (ModuleOrigin::Repo, "projectNames"),
+            (ModuleOrigin::Global, "globalNames"),
             (ModuleOrigin::Workspace, "workspaceNames"),
         ] {
             let names: Vec<_> = self
@@ -166,10 +172,10 @@ impl Export<'_> {
 
     pub fn describe(&self) -> Value {
         let module = self.name.split('/').next().unwrap();
-        let path = if self.origin == "repo" {
-            format!(".cant/modules/{module}.janet")
-        } else {
-            format!("workspace:{module}")
+        let path = match self.origin {
+            "repo" => format!(".agents/modules/janet/{module}.janet"),
+            "global" => format!("~/.agents/modules/janet/{module}.janet"),
+            _ => format!("workspace:{module}"),
         };
         let mut row = json!({
             "name":self.name, "kind":"binding", "type":"function", "shadowsBuiltin":false,
@@ -236,6 +242,7 @@ fn independent_origin_budgets_and_no_fallback_to_a_malformed_twin() {
     let mut sources = Vec::new();
     for (prefix, origin) in [
         ("draft", ModuleOrigin::Workspace),
+        ("shared", ModuleOrigin::Global),
         ("file", ModuleOrigin::Repo),
     ] {
         for i in 0..MAX_MODULES {
@@ -249,10 +256,18 @@ fn independent_origin_budgets_and_no_fallback_to_a_malformed_twin() {
         }
     }
     let mut hint = json!({});
-    Project::read(&mut vm, &sources).unwrap().hint(&mut hint);
-    for key in ["workspaceNames", "projectNames"] {
+    let project = Project::read(&mut vm, &sources).unwrap();
+    project.hint(&mut hint);
+    for key in ["workspaceNames", "globalNames", "projectNames"] {
         assert_eq!(hint[key].as_array().unwrap().len(), MAX_MODULES);
     }
+    let global_row = project
+        .pending()
+        .find(|e| e.name == "shared0/box")
+        .unwrap()
+        .describe();
+    assert_eq!(global_row["origin"], "global");
+    assert_eq!(global_row["path"], "~/.agents/modules/janet/shared0.janet");
     sources[0].source.push(' ');
     assert!(Project::read(&mut vm, &sources)
         .unwrap()
@@ -261,7 +276,7 @@ fn independent_origin_budgets_and_no_fallback_to_a_malformed_twin() {
     sources[0].source = "(".into();
     sources[0].name = "file0".into();
     let project = Project::read(&mut vm, &sources).unwrap();
-    assert_eq!(project.modules().len(), MAX_MODULES * 2 - 2);
+    assert_eq!(project.modules().len(), MAX_MODULES * 3 - 2);
     assert!(project.modules().iter().all(|m| m.name != "file0"));
 }
 

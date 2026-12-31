@@ -182,7 +182,7 @@ async fn cold_restore_keeps_closures_not_tool_handles() {
 async fn native_module_keeps_last_good_across_cold_restore_without_replay() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let dir = root.join(".cant/modules");
+    let dir = root.join(".agents/modules/javascript");
     fs::create_dir_all(&dir).unwrap();
     let source = dir.join("parcel.js");
     let marker = root.join("seal.txt");
@@ -203,7 +203,7 @@ async fn native_module_keeps_last_good_across_cold_restore_without_replay() {
     };
     let help = run(&mgr, &key, describe()).await.raw_value.unwrap();
     let import = r#"import { parcel } from "cant""#;
-    assert_eq!(help["path"], ".cant/modules/parcel.js");
+    assert_eq!(help["path"], ".agents/modules/javascript/parcel.js");
     assert_eq!(help["import"], import);
     assert_eq!(help["loaded"], false);
     run(&mgr, &key, eval(import)).await;

@@ -44,35 +44,42 @@ function fixture() {
 
 test("discovery merges valid signatures before paging, without binding or running project code", async () => {
   const f = fixture();
-  f.modules.push({ ...parcel, name: "archive", origin: "workspace" },
-    { ...parcel, name: "broken", source: parcel.source + 'cant().files.read({path:"bad"})' });
-  const hints = { projectNames: ["parcel"], workspaceNames: ["archive"] };
+  f.modules.push(
+    { ...parcel, name: "global_box", origin: "global" },
+    { ...parcel, name: "archive", origin: "workspace" },
+    { ...parcel, name: "broken", source: parcel.source + 'cant().files.read({path:"bad"})' },
+  );
+  const hints = { projectNames: ["parcel"], globalNames: ["global_box"], workspaceNames: ["archive"] };
   expect((await f.run("typeof parcel")).value).toMatchObject({ ...hints, preview: '"undefined"' });
-  expect((await f.run("", { op: "search" })).value).toMatchObject({ ...hints, total: 5 });
+  expect((await f.run("", { op: "search" })).value).toMatchObject({ ...hints, total: 7 });
   const label = await f.describe();
   expect(label).toMatchObject({ name: "parcel.label", doc: "Identify a parcel.", signature: "parcel.label(id)",
-    origin: "repo", provenance: "module", path: ".cant/modules/parcel.js", import: load.slice(0, -1), loaded: false,
+    origin: "repo", provenance: "module", path: ".agents/modules/javascript/parcel.js", import: load.slice(0, -1), loaded: false,
     sha256: createHash("sha256").update(parcel.source).digest("hex") });
+  expect(await f.describe("global_box.label")).toMatchObject({
+    origin: "global", path: "~/.agents/modules/javascript/global_box.js",
+  });
   expect(await f.describe("archive.label")).toMatchObject({ origin: "workspace", path: "workspace:archive" });
-  expect((await f.run("", { op: "search", query: "identify", offset: 1, limit: 1 })).value)
-    .toEqual({ items: [label], total: 2, hasMore: false, nextOffset: null });
+  expect((await f.run("", { op: "search", query: "identify", offset: 2, limit: 1 })).value)
+    .toEqual({ items: [label], total: 3, hasMore: false, nextOffset: null });
   expect((await f.run("", { op: "search", origin: "user" })).value).toMatchObject({ total: 0 });
   expect((await f.run('import { broken } from "cant"')).ok).toBe(false);
   expect(f.calls).toEqual([]);
 });
 
-test("both origins may independently reach 32 modules and 256 KiB", async () => {
+test("all origins may independently reach 32 modules and 256 KiB", async () => {
   const f = fixture();
   const sources = (origin: ModuleSource["origin"]) => Array.from({ length: 32 }, (_, i) => ({
     origin, name: `${origin}${i}`, source: parcel.source.padEnd(8192),
   }));
-  f.modules = [...sources("repo"), ...sources("workspace")];
+  f.modules = [...sources("repo"), ...sources("global"), ...sources("workspace")];
   const hints = {
     projectNames: sources("repo").map(m => m.name).sort(),
+    globalNames: sources("global").map(m => m.name).sort(),
     workspaceNames: sources("workspace").map(m => m.name).sort(),
   };
   expect((await f.run("0")).value).toMatchObject(hints);
-  expect((await f.run("", { op: "search" })).value).toMatchObject({ ...hints, total: 129 });
+  expect((await f.run("", { op: "search" })).value).toMatchObject({ ...hints, total: 193 });
   f.modules[0].source += " ";
   expect(await f.describe("repo0.label")).toMatchObject({ kind: "missing" });
   f.modules.push({ ...parcel, origin: "workspace" });

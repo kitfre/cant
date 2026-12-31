@@ -99,7 +99,7 @@ function submission(frame: Execute) {
   check(preludes === undefined || (Array.isArray(preludes) && preludes.length === 0));
   if (frame.modules !== undefined) {
     check(Array.isArray(frame.modules) && frame.modules.every(m =>
-      typeof m.name === "string" && typeof m.source === "string" && (m.origin === "repo" || m.origin === "workspace")));
+      typeof m.name === "string" && typeof m.source === "string" && (m.origin === "repo" || m.origin === "global" || m.origin === "workspace")));
   }
   check(checkpoint === undefined || checkpoint === "inline" || checkpoint === "deferred");
   const op = program.repl;

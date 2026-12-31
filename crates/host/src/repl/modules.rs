@@ -9,25 +9,33 @@ use rustix::fs::{self as at, AtFlags, Mode, OFlags};
 use std::{collections::HashSet, fs::File, io::Read, os::unix::fs::MetadataExt, sync::LazyLock};
 
 const LIMIT: &str = "Modules omitted: directory or source limits exceeded.";
+const LIMIT_GLOBAL: &str =
+    "Modules omitted: global ~/.agents/modules directory or source limits exceeded.";
 const UNAVAILABLE: &str = "Modules omitted: cannot read module directory.";
+const UNAVAILABLE_GLOBAL: &str = "Modules omitted: cannot read global ~/.agents/modules directory.";
 const MAX_ENTRIES: usize = 128;
 
-// Both the filename and recovery guidance belong to the admitted guest, not
-// the daemon's primary language (a Janet host can also run PsychoScript).
-fn native(language: Language) -> Option<(&'static str, &'static str)> {
+// Both the language directory/extension and recovery guidance belong to the
+// admitted guest, not the daemon's primary language (a Janet host can also run
+// PsychoScript or Monty).
+fn native(language: Language) -> Option<(&'static str, &'static str, &'static str)> {
     let guest = language.guest()?;
     if language.program_format != guest.language().program_format {
         return None;
     }
     Some(match guest {
-        GuestId::Janet => ("janet", "modules/read"),
-        GuestId::Monty => ("py", "modules.read"),
-        GuestId::PsychoScript => ("js", "cant().modules.read"),
+        GuestId::Janet => ("janet", "janet", "modules/read"),
+        GuestId::Monty => ("python", "py", "modules.read"),
+        GuestId::PsychoScript => ("javascript", "js", "cant().modules.read"),
     })
 }
 
+pub(crate) fn language_layout(language: Language) -> Option<(&'static str, &'static str)> {
+    native(language).map(|(dir, ext, _)| (dir, ext))
+}
+
 pub(crate) fn extension(language: Language) -> Option<&'static str> {
-    native(language).map(|(ext, _)| ext)
+    language_layout(language).map(|(_, ext)| ext)
 }
 
 // Even a disabled or unregistered builtin owns its namespace. Don't infer this
@@ -56,9 +64,10 @@ pub(super) async fn discover(
     store: &StateStore,
     catalog: &CapabilityCatalog,
     visible: &[CapabilityMeta],
+    home_dir: Option<PathBuf>,
     conflict: &mut Option<String>,
 ) -> Result<Vec<ModuleSource>, &'static str> {
-    let Some((ext, read)) = native(meta.language) else {
+    let Some((lang_dir, ext, read)) = native(meta.language) else {
         return Ok(vec![]);
     };
     let admitted = |path: [&str; 2]| visible.iter().any(|m| m.api_path == path);
@@ -82,26 +91,52 @@ pub(super) async fn discover(
         }
     }
     let cwd = PathBuf::from(&meta.cwd);
-    let repo = tokio::task::spawn_blocking(move || scan(&cwd, ext, &reserved))
-        .await
-        .map_err(|_| UNAVAILABLE)??;
-    let (modules, warning) = merge(repo, drafts, read);
+    let (repo, global) = tokio::task::spawn_blocking(move || {
+        let repo = scan(&cwd, lang_dir, ext, &reserved)?;
+        let global_root = home_dir
+            .as_deref()
+            .filter(|home| home.is_absolute())
+            .filter(
+                |home| match (std::fs::canonicalize(&cwd), std::fs::canonicalize(home)) {
+                    (Ok(c), Ok(h)) => c != h,
+                    _ => true,
+                },
+            );
+        let global = match global_root {
+            Some(home) => scan(home, lang_dir, ext, &reserved).map_err(|err| {
+                if err == LIMIT {
+                    LIMIT_GLOBAL
+                } else {
+                    UNAVAILABLE_GLOBAL
+                }
+            })?,
+            None => Candidates::new(),
+        };
+        Ok::<_, &'static str>((repo, global))
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)??;
+    let (modules, warning) = merge(repo, global, drafts, read);
     *conflict = warning;
     Ok(modules)
 }
 
 // Preserve even unusable filenames until after collision detection. Neither
-// broken syntax nor a failed read may silently choose the other origin.
+// broken syntax nor a failed read may silently choose another origin.
 type Candidates = BTreeMap<String, Option<String>>;
 
 fn merge(
     repo: Candidates,
+    mut global: Candidates,
     mut drafts: Candidates,
     read: &str,
 ) -> (Vec<ModuleSource>, Option<String>) {
     let mut modules = Vec::new();
     let mut conflicts = Vec::new();
     for (name, source) in repo {
+        // Repo modules override global modules of the same name (even if the
+        // repo candidate is unreadable, never silently fall back to global).
+        global.remove(&name);
         if drafts.remove(&name).is_some() {
             conflicts.push(name);
         } else if let Some(source) = source {
@@ -109,6 +144,17 @@ fn merge(
                 name,
                 source,
                 origin: ModuleOrigin::Repo,
+            });
+        }
+    }
+    for (name, source) in global {
+        if drafts.remove(&name).is_some() {
+            conflicts.push(name);
+        } else if let Some(source) = source {
+            modules.push(ModuleSource {
+                name,
+                source,
+                origin: ModuleOrigin::Global,
             });
         }
     }
@@ -121,15 +167,16 @@ fn merge(
             });
         }
     }
+    conflicts.sort();
     let warning = (!conflicts.is_empty()).then(|| format!(
-        "Module conflict: {} in both workspace and repo. Neither offered. Inspect the draft with {read} or an editor, then rename or remove one file.",
+        "Module conflict: {} in both workspace and project/global modules. Neither offered. Inspect the draft with {read} or an editor, then rename or remove one file.",
         conflicts.join(", ")
     ));
     (modules, warning)
 }
 
-fn directory(cwd: &Path) -> Result<Option<File>, &'static str> {
-    match crate::capabilities::modules::open_modules_dir(cwd, false) {
+fn directory(root: &Path, lang_dir: &str) -> Result<Option<File>, &'static str> {
+    match crate::capabilities::modules::open_modules_dir(root, lang_dir, false) {
         Ok(dir) => Ok(Some(dir)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(UNAVAILABLE),
@@ -162,10 +209,15 @@ fn source(dir: &File, name: &str) -> Option<String> {
     (text.len() as u64 == meta.len() && !text.contains('\0')).then_some(text)
 }
 
-fn scan(cwd: &Path, ext: &str, reserved: &HashSet<String>) -> Result<Candidates, &'static str> {
-    let mut repo = Candidates::new();
-    let Some(dir) = directory(cwd)? else {
-        return Ok(repo);
+fn scan(
+    root: &Path,
+    lang_dir: &str,
+    ext: &str,
+    reserved: &HashSet<String>,
+) -> Result<Candidates, &'static str> {
+    let mut found = Candidates::new();
+    let Some(dir) = directory(root, lang_dir)? else {
+        return Ok(found);
     };
     let mut bytes = 0;
     let mut count = 0;
@@ -196,11 +248,11 @@ fn scan(cwd: &Path, ext: &str, reserved: &HashSet<String>) -> Result<Candidates,
                 return Err(LIMIT);
             }
         }
-        if repo.insert(name.into(), source).is_some() {
+        if found.insert(name.into(), source).is_some() {
             return Err(UNAVAILABLE);
         }
     }
-    Ok(repo)
+    Ok(found)
 }
 
 // The runner knows which candidates parsed and did not collide. Consume its
@@ -211,6 +263,7 @@ pub(super) fn take_hint(value: &mut Value, map: &mut Option<String>) {
     };
     let hints = [
         ("Project", object.remove("projectNames")),
+        ("Global", object.remove("globalNames")),
         ("Workspace", object.remove("workspaceNames")),
     ];
     let Some(map) = map else { return };
@@ -246,12 +299,12 @@ mod tests {
     fn guest_format_selects_one_native_source_and_reserves_displaced_roots() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let dir = root.join(".cant/modules");
-        fs::create_dir_all(&dir).unwrap();
         let reserved = reserved_roots(&CapabilityCatalog::new());
         // Even without registered tools, keep both background.* and the
         // corresponding jobs.* SDK aliases reserved.
-        for ext in ["janet", "py", "js"] {
+        for (lang_dir, ext) in [("janet", "janet"), ("python", "py"), ("javascript", "js")] {
+            let dir = root.join(".agents/modules").join(lang_dir);
+            fs::create_dir_all(&dir).unwrap();
             for name in ["demo", "background", "jobs", "system"] {
                 fs::write(dir.join(format!("{name}.{ext}")), ext).unwrap();
             }
@@ -261,8 +314,8 @@ mod tests {
             (GuestId::Monty, "py"),
             (GuestId::PsychoScript, "js"),
         ] {
-            let ext = extension(guest.language()).unwrap();
-            let repo = scan(&root, ext, &reserved).unwrap();
+            let (lang_dir, ext) = language_layout(guest.language()).unwrap();
+            let repo = scan(&root, lang_dir, ext, &reserved).unwrap();
             assert_eq!(
                 repo,
                 Candidates::from([("demo".into(), Some(expected.into()))])
@@ -272,14 +325,14 @@ mod tests {
             program_format: "javascript",
             ..GuestId::Monty.language()
         };
-        assert_eq!(extension(mismatched), None);
+        assert_eq!(language_layout(mismatched), None);
     }
 
     #[test]
     fn invalid_siblings_do_not_hide_valid_candidates_or_escape_the_workspace() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let dir = root.join(".cant/modules");
+        let dir = root.join(".agents/modules/janet");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("demo_2.janet"), "ok").unwrap();
         fs::write(
@@ -306,7 +359,8 @@ mod tests {
         let reserved = reserved_roots(&CapabilityCatalog::new());
         assert_eq!(
             merge(
-                scan(&root, "janet", &reserved).unwrap(),
+                scan(&root, "janet", "janet", &reserved).unwrap(),
+                BTreeMap::new(),
                 BTreeMap::new(),
                 "modules/read"
             )
@@ -320,12 +374,16 @@ mod tests {
 
         let nested = root.join("nested");
         fs::create_dir(&nested).unwrap();
-        symlink(root.join(".cant"), nested.join(".cant")).unwrap();
-        assert_eq!(scan(&nested, "janet", &reserved), Err(UNAVAILABLE));
-        fs::remove_file(nested.join(".cant")).unwrap();
-        fs::create_dir(nested.join(".cant")).unwrap();
-        symlink(&dir, nested.join(".cant/modules")).unwrap();
-        assert_eq!(scan(&nested, "janet", &reserved), Err(UNAVAILABLE));
+        symlink(root.join(".agents"), nested.join(".agents")).unwrap();
+        assert_eq!(scan(&nested, "janet", "janet", &reserved), Err(UNAVAILABLE));
+        fs::remove_file(nested.join(".agents")).unwrap();
+        fs::create_dir(nested.join(".agents")).unwrap();
+        symlink(root.join(".agents/modules"), nested.join(".agents/modules")).unwrap();
+        assert_eq!(scan(&nested, "janet", "janet", &reserved), Err(UNAVAILABLE));
+        fs::remove_file(nested.join(".agents/modules")).unwrap();
+        fs::create_dir(nested.join(".agents/modules")).unwrap();
+        symlink(&dir, nested.join(".agents/modules/janet")).unwrap();
+        assert_eq!(scan(&nested, "janet", "janet", &reserved), Err(UNAVAILABLE));
     }
 
     #[test]
@@ -336,38 +394,226 @@ mod tests {
             ("duplicate".into(), Some("same".into())),
             ("ok".into(), Some("ok".into())),
         ]);
+        let global = Candidates::from([
+            ("ok".into(), Some("shadowed-global".into())),
+            ("binary".into(), Some("never-fallback".into())),
+            ("global_only".into(), Some("from-global".into())),
+            ("global_clash".into(), Some("global-ver".into())),
+        ]);
         let drafts = Candidates::from([
             ("binary".into(), Some("valid".into())),
             ("broken_draft".into(), None),
             ("duplicate".into(), Some("same".into())),
+            ("global_clash".into(), Some("draft-ver".into())),
             ("invalid".into(), None),
             ("private".into(), Some("valid".into())),
         ]);
-        let (sources, warning) = merge(repo, drafts, "modules/read");
-        assert_eq!(sources.len(), 2);
+        let (sources, warning) = merge(repo, global, drafts, "modules/read");
+        assert_eq!(sources.len(), 3);
         assert_eq!(
-            (&*sources[0].name, sources[0].origin),
-            ("ok", ModuleOrigin::Repo)
+            (&*sources[0].name, sources[0].origin, &*sources[0].source),
+            ("ok", ModuleOrigin::Repo, "ok")
         );
         assert_eq!(
-            (&*sources[1].name, sources[1].origin),
-            ("private", ModuleOrigin::Workspace)
+            (&*sources[1].name, sources[1].origin, &*sources[1].source),
+            ("global_only", ModuleOrigin::Global, "from-global")
+        );
+        assert_eq!(
+            (&*sources[2].name, sources[2].origin, &*sources[2].source),
+            ("private", ModuleOrigin::Workspace, "valid")
         );
         let warning = warning.unwrap();
         assert!(
-            warning.contains("binary, broken_draft, duplicate") && warning.contains("modules/read")
+            warning.contains("binary, broken_draft, duplicate, global_clash")
+                && warning.contains("modules/read")
         );
     }
 
     #[test]
+    fn repo_unreadable_candidate_shadows_global_instead_of_falling_back() {
+        let repo = Candidates::from([("helper".into(), None)]);
+        let global = Candidates::from([
+            ("helper".into(), Some("global-helper".into())),
+            ("shared".into(), Some("global-shared".into())),
+        ]);
+        let (sources, warning) = merge(repo, global, Candidates::new(), "modules/read");
+        assert!(warning.is_none());
+        assert_eq!(
+            sources,
+            vec![ModuleSource {
+                name: "shared".into(),
+                source: "global-shared".into(),
+                origin: ModuleOrigin::Global,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_loads_global_modules_and_deduplicates_when_cwd_equals_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let repo = root.join("repo");
+        fs::create_dir_all(home.join(".agents/modules/janet")).unwrap();
+        fs::create_dir_all(repo.join(".agents/modules/janet")).unwrap();
+        fs::write(
+            home.join(".agents/modules/janet/shared.janet"),
+            "global-shared",
+        )
+        .unwrap();
+        fs::write(home.join(".agents/modules/janet/over.janet"), "global-over").unwrap();
+        fs::write(repo.join(".agents/modules/janet/over.janet"), "repo-over").unwrap();
+
+        let store = StateStore::in_memory();
+        let catalog = CapabilityCatalog::new();
+        crate::capabilities::files::register(&catalog);
+        let visible = catalog.metas();
+        let meta_for = |cwd: &Path| {
+            WorkspaceMeta::new(
+                "sess-1".into(),
+                cwd,
+                "ws-1".into(),
+                GuestId::Janet.language(),
+            )
+        };
+
+        let mut conflict = None;
+        let found = discover(
+            &meta_for(&repo),
+            &store,
+            &catalog,
+            &visible,
+            Some(home.clone()),
+            &mut conflict,
+        )
+        .await
+        .unwrap();
+        assert!(conflict.is_none());
+        assert_eq!(
+            found,
+            vec![
+                ModuleSource {
+                    name: "over".into(),
+                    source: "repo-over".into(),
+                    origin: ModuleOrigin::Repo,
+                },
+                ModuleSource {
+                    name: "shared".into(),
+                    source: "global-shared".into(),
+                    origin: ModuleOrigin::Global,
+                },
+            ]
+        );
+
+        // When cwd == home, only scan once as Repo (never double-emit as Global).
+        let mut conflict = None;
+        let same = discover(
+            &meta_for(&home),
+            &store,
+            &catalog,
+            &visible,
+            Some(home.clone()),
+            &mut conflict,
+        )
+        .await
+        .unwrap();
+        assert!(conflict.is_none());
+        assert_eq!(
+            same,
+            vec![
+                ModuleSource {
+                    name: "over".into(),
+                    source: "global-over".into(),
+                    origin: ModuleOrigin::Repo,
+                },
+                ModuleSource {
+                    name: "shared".into(),
+                    source: "global-shared".into(),
+                    origin: ModuleOrigin::Repo,
+                },
+            ]
+        );
+
+        // Missing, relative, and nonexistent home dirs skip global cleanly.
+        for home_opt in [
+            None,
+            Some(PathBuf::from("relative/home")),
+            Some(root.join("does-not-exist")),
+        ] {
+            let mut conflict = None;
+            let res = discover(
+                &meta_for(&repo),
+                &store,
+                &catalog,
+                &visible,
+                home_opt,
+                &mut conflict,
+            )
+            .await
+            .unwrap();
+            assert!(conflict.is_none());
+            assert_eq!(
+                res,
+                vec![ModuleSource {
+                    name: "over".into(),
+                    source: "repo-over".into(),
+                    origin: ModuleOrigin::Repo,
+                }]
+            );
+        }
+
+        // Symlinked $HOME (including with trailing slash) or symlinked ~/.agents fails closed with a distinct message.
+        let linked_home = root.join("linked-home");
+        symlink(&home, &linked_home).unwrap();
+        for bad_home in [
+            linked_home.clone(),
+            PathBuf::from(format!("{}/", linked_home.display())),
+        ] {
+            let mut conflict = None;
+            let err = discover(
+                &meta_for(&repo),
+                &store,
+                &catalog,
+                &visible,
+                Some(bad_home),
+                &mut conflict,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, UNAVAILABLE_GLOBAL);
+        }
+        let home_with_link = root.join("home-with-link");
+        fs::create_dir(&home_with_link).unwrap();
+        symlink(home.join(".agents"), home_with_link.join(".agents")).unwrap();
+        let mut conflict = None;
+        let err = discover(
+            &meta_for(&repo),
+            &store,
+            &catalog,
+            &visible,
+            Some(home_with_link),
+            &mut conflict,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, UNAVAILABLE_GLOBAL);
+    }
+
+    #[test]
     fn runner_names_are_private_to_the_map() {
-        let envelope = json!({"projectNames":["repo"], "workspaceNames":["draft"], "preview":"ok"});
+        let envelope = json!({
+            "projectNames": ["repo"],
+            "globalNames": ["shared"],
+            "workspaceNames": ["draft"],
+            "preview": "ok"
+        });
         for mut map in [None, Some("Here: files/".to_owned())] {
             let mut value = envelope.clone();
             take_hint(&mut value, &mut map);
             assert_eq!(value, json!({"preview":"ok"}));
             if let Some(text) = map {
-                assert!(text.starts_with("Here: files/\nProject: repo\nWorkspace: draft"));
+                assert!(text
+                    .starts_with("Here: files/\nProject: repo\nGlobal: shared\nWorkspace: draft"));
             }
         }
     }
@@ -376,15 +622,18 @@ mod tests {
     fn reject_overfull_snapshots_instead_of_selecting_a_directory_prefix() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let dir = root.join(".cant/modules");
+        let dir = root.join(".agents/modules/janet");
         fs::create_dir_all(&dir).unwrap();
         let reserved = HashSet::new();
         for i in 0..=MAX_MODULES {
             fs::write(dir.join(format!("demo{i}.janet")), "").unwrap();
         }
-        assert_eq!(scan(&root, "janet", &reserved), Err(LIMIT));
+        assert_eq!(scan(&root, "janet", "janet", &reserved), Err(LIMIT));
         fs::remove_file(dir.join(format!("demo{MAX_MODULES}.janet"))).unwrap();
-        assert_eq!(scan(&root, "janet", &reserved).unwrap().len(), MAX_MODULES);
+        assert_eq!(
+            scan(&root, "janet", "janet", &reserved).unwrap().len(),
+            MAX_MODULES
+        );
         for i in 0..=MAX_MODULES_BYTES / MAX_MODULE_SOURCE_BYTES {
             fs::write(
                 dir.join(format!("demo{i}.janet")),
@@ -392,6 +641,6 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(scan(&root, "janet", &reserved), Err(LIMIT));
+        assert_eq!(scan(&root, "janet", "janet", &reserved), Err(LIMIT));
     }
 }

@@ -60,7 +60,7 @@ def render(cant, name, guest):
 def disabled_calls(profile):
     if profile == "pi":
         return []
-    disabled = {"agents": r"\bagents[/_.][\w*]"}
+    disabled = {"agents": r"(?<!\.)\bagents/[\w*]|\bagents[_.][\w*]"}
     if profile == "antigravity":
         config = Path("adapters/antigravity/mcp_config.json")
         disabled.update({

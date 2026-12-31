@@ -147,13 +147,17 @@ impl<'a> Catalog<'a> {
         let mut catalog = Self::default();
         // Never truncate one side of an ambiguity. The wire budget applies
         // independently to each origin.
-        let oversized = [ModuleOrigin::Repo, ModuleOrigin::Workspace]
-            .into_iter()
-            .any(|origin| {
-                let matching = files.iter().filter(|s| s.origin == origin);
-                matching.clone().count() > MAX_MODULES
-                    || matching.map(|s| s.source.len()).sum::<usize>() > MAX_MODULES_BYTES
-            });
+        let oversized = [
+            ModuleOrigin::Repo,
+            ModuleOrigin::Global,
+            ModuleOrigin::Workspace,
+        ]
+        .into_iter()
+        .any(|origin| {
+            let matching = files.iter().filter(|s| s.origin == origin);
+            matching.clone().count() > MAX_MODULES
+                || matching.map(|s| s.source.len()).sum::<usize>() > MAX_MODULES_BYTES
+        });
         let files = if oversized { &[] } else { files };
         if files.is_empty() && registry.modules.loaded.is_empty() {
             return Ok(catalog);
@@ -174,11 +178,9 @@ impl<'a> Catalog<'a> {
             }
         }
         for (name, file) in unique {
-            let entry = file
-                .ok_or("ambiguous repo and workspace sources")
-                .and_then(|file| {
-                    candidate(file).ok_or("expected plain def declarations with literal docstrings")
-                });
+            let entry = file.ok_or("ambiguous module sources").and_then(|file| {
+                candidate(file).ok_or("expected plain def declarations with literal docstrings")
+            });
             catalog.entries.insert(name, entry);
         }
         let names: BTreeSet<_> = catalog
@@ -240,6 +242,7 @@ _cant_check"#,pin=registry.sdk.pin),input)?;
     pub fn hints(&self, value: &mut Value) {
         for (origin, key) in [
             (ModuleOrigin::Repo, "projectNames"),
+            (ModuleOrigin::Global, "globalNames"),
             (ModuleOrigin::Workspace, "workspaceNames"),
         ] {
             let names: Vec<_> = self
@@ -304,7 +307,8 @@ impl Row<'_> {
     pub fn describe(&self) -> Value {
         let module = self.module;
         let path = match self.help.origin {
-            ModuleOrigin::Repo => format!(".cant/modules/{module}.py"),
+            ModuleOrigin::Repo => format!(".agents/modules/python/{module}.py"),
+            ModuleOrigin::Global => format!("~/.agents/modules/python/{module}.py"),
             ModuleOrigin::Workspace => format!("workspace:{module}"),
         };
         let mut row = json!({
@@ -619,5 +623,53 @@ mod tests {
         let sources = [v2];
         let catalog = Catalog::new(&mut vm, &registry, &sources).unwrap();
         assert!(catalog.rows(&registry.modules).is_empty());
+    }
+
+    #[test]
+    fn global_modules_report_tilde_path_hint_and_origin_staleness() {
+        let mut vm = Vm::new();
+        let mut registry = Registry::default();
+        registry.init_fresh(&mut vm, Vec::new()).unwrap();
+        let global = ModuleSource {
+            name: "parcel".into(),
+            source: "def label():\n    'Global label.'\n    return 1".into(),
+            origin: ModuleOrigin::Global,
+        };
+        let catalog = Catalog::new(&mut vm, &registry, std::slice::from_ref(&global)).unwrap();
+        let mut hints = json!({});
+        catalog.hints(&mut hints);
+        assert_eq!(hints["globalNames"], json!(["parcel"]));
+        let rows = catalog.rows(&registry.modules);
+        assert_eq!(rows.len(), 1);
+        let described = rows[0].describe();
+        assert_eq!(described["origin"], "global");
+        assert_eq!(described["path"], "~/.agents/modules/python/parcel.py");
+
+        // Load from Global, then shadow with an identical-source Repo file:
+        // origin change must mark the loaded binding stale and require reload.
+        let code = registry
+            .modules
+            .prepare(
+                &mut vm,
+                &registry.sdk.pin,
+                &catalog,
+                "from cant import parcel",
+            )
+            .unwrap();
+        vm.isolated(code, NamedValues::new()).unwrap();
+        let repo = ModuleSource {
+            origin: ModuleOrigin::Repo,
+            ..global
+        };
+        let next = Catalog::new(&mut vm, &registry, std::slice::from_ref(&repo)).unwrap();
+        let stale_row = next.rows(&registry.modules)[0].describe();
+        assert_eq!(stale_row["origin"], "global");
+        assert_eq!(stale_row["loaded"], true);
+        assert_eq!(stale_row["stale"], true);
+        assert_eq!(stale_row["availableSha256"], described["sha256"]);
+        assert!(registry
+            .modules
+            .prepare(&mut vm, &registry.sdk.pin, &next, "from cant import parcel")
+            .is_err());
     }
 }

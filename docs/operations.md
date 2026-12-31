@@ -34,7 +34,7 @@ Workspace drafts are ordinary UTF-8 files under `<Cant data dir>/modules/<opaque
 
 You can read the files without Cant. For automatic rediscovery, back up and restore the entire Cant data directory together. On first directory creation or save, Cant records only a scope nonce in v29 `meta`—no module rows, names, paths, revisions or source.
 
-Drafts survive upgrades, restores and REPL reset or close. Losing a scope leaves its files on disk; a new scope doesn't inherit them. Promoted files in the checkout's `.cant/modules/` are outside this backup.
+Drafts survive upgrades, restores and REPL reset or close. Losing a scope leaves its files on disk; a new scope doesn't inherit them. Promoted files in the checkout's `.agents/modules/<lang>/` and global files in `~/.agents/modules/<lang>/` are outside this backup.
 
 List omits malformed files. Inspect the directory directly for missing drafts or after an editor conflict. Avoid concurrent edits: Cant can't prevent writes through already-open file descriptors. After an external edit, restore or conflict, read the draft again: its revision is a fingerprint, not a counter.
 

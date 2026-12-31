@@ -875,6 +875,10 @@ impl ReplWorkspace {
                     &self.store,
                     &self.catalog,
                     catalog.projection.metas(),
+                    self.sessions
+                        .skill_roots()
+                        .home_dir()
+                        .map(Path::to_path_buf),
                     &mut conflict,
                 ),
             )

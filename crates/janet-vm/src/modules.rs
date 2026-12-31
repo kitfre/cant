@@ -39,7 +39,7 @@ impl ProjectModule<'_> {
                 .sha256
                 .bytes()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-            || !matches!(self.origin, "repo" | "workspace")
+            || !matches!(self.origin, "repo" | "global" | "workspace")
         {
             return Err(Error("invalid Janet project module"));
         }

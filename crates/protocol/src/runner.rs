@@ -30,6 +30,7 @@ pub fn is_valid_module_name(name: &str) -> bool {
 #[serde(rename_all = "lowercase")]
 pub enum ModuleOrigin {
     Repo,
+    Global,
     Workspace,
 }
 

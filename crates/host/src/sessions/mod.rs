@@ -1315,7 +1315,7 @@ impl SessionManager {
         crate::config::CantConfig::load()
     }
 
-    pub(super) fn skill_roots(&self) -> skills::SkillDiscoveryRoots {
+    pub(crate) fn skill_roots(&self) -> skills::SkillDiscoveryRoots {
         self.skill_roots.read().unwrap().clone()
     }
 

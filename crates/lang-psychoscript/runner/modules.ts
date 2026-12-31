@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { globalNames, parseProgram, type Runtime } from "psychoscript";
 
-export type ModuleSource = { name: string; origin: "repo" | "workspace"; source: string };
+export type ModuleSource = { name: string; origin: "repo" | "global" | "workspace"; source: string };
 type Module = {
   name: string;
   origin: ModuleSource["origin"];
@@ -111,13 +111,13 @@ export class Modules {
       if (blocked.has(item.name)) throw new Error(`Loaded module ${item.name} conflicts with the current catalog`);
       this.#loaded.set(item.name, item);
     }
-    for (const origin of ["repo", "workspace"]) {
+    for (const origin of ["repo", "global", "workspace"]) {
       const group = sources.filter(s => s.origin === origin);
       if (group.length > 32 || group.reduce((n, s) => n + Buffer.byteLength(s.source), 0) > 256 << 10) return;
     }
     const names = new Set<string>();
     for (const { name } of sources) {
-      if (names.has(name)) this.#candidates.set(name, "Ambiguous module: both repo and workspace sources exist");
+      if (names.has(name)) this.#candidates.set(name, "Ambiguous module: duplicate module sources exist");
       names.add(name);
     }
     for (const source of sources) {
@@ -135,18 +135,19 @@ export class Modules {
   }
 
   hints() {
-    const projectNames: string[] = [], workspaceNames: string[] = [];
+    const projectNames: string[] = [], globalModuleNames: string[] = [], workspaceNames: string[] = [];
     // An ordinary declaration later in this submission can occupy a candidate root.
     const current = new Map(this.session.bindings().map(b => [b.name, b.cellId]));
     for (const candidate of this.#candidates.values()) {
       if (typeof candidate === "string") continue;
       const { name, origin } = candidate.info;
       if (current.get(name) === this.#loaded.get(name)?.cellId) {
-        (origin === "repo" ? projectNames : workspaceNames).push(name);
+        (origin === "repo" ? projectNames : origin === "global" ? globalModuleNames : workspaceNames).push(name);
       }
     }
     return {
       ...(projectNames.length && { projectNames: projectNames.sort() }),
+      ...(globalModuleNames.length && { globalNames: globalModuleNames.sort() }),
       ...(workspaceNames.length && { workspaceNames: workspaceNames.sort() }),
     };
   }
@@ -166,7 +167,7 @@ export class Modules {
       return info.exports.map(e => ({
         name: `${module}.${e.name}`, signature: `${module}.${e.name}(${e.params.join(", ")})`, doc: e.doc,
         origin, module, provenance: "module", kind: "binding", type: "function", initialized: !!loaded, loaded: !!loaded,
-        path: origin === "repo" ? `.cant/modules/${module}.js` : `workspace:${module}`,
+        path: origin === "repo" ? `.agents/modules/javascript/${module}.js` : origin === "global" ? `~/.agents/modules/javascript/${module}.js` : `workspace:${module}`,
         import: `import { ${module} } from "cant"`, sha256,
         ...(loaded && (available?.sha256 !== sha256 || available.origin !== origin) &&
           { stale: true, availableSha256: available?.sha256 }),

@@ -6,7 +6,7 @@ const PARCEL: &str = r#"(defn label "Add a parcel label." [id] (string "box-" id
 
 fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let modules = dir.path().join(".cant/modules");
+    let modules = dir.path().join(".agents/modules/janet");
     fs::create_dir_all(&modules).unwrap();
     fs::write(dir.path().join("index.txt"), FILE).unwrap();
     fs::write(modules.join("parcel.janet"), PARCEL).unwrap();
@@ -76,7 +76,7 @@ async fn repo_discovery_is_not_import_or_execution() {
     let row = detail.raw_value.unwrap();
     assert_eq!(row["origin"], "repo");
     assert_eq!(row["provenance"], "module");
-    assert_eq!(row["path"], ".cant/modules/parcel.janet");
+    assert_eq!(row["path"], ".agents/modules/janet/parcel.janet");
     assert_eq!(row["signature"], "(parcel/contents path)");
     assert_eq!(row["import"], "(import cant/parcel)");
     assert_eq!(row["sha256"], format!("{:x}", Sha256::digest(PARCEL)));
@@ -277,7 +277,7 @@ async fn reload_publishes_only_a_complete_revision_even_across_restart() {
     ] {
         denied(&mut disk, &code).await;
         assert_eq!(fs::read_to_string(&draft).unwrap(), SECOND);
-        assert!(!root.join(".cant/modules/stamp.janet").exists());
+        assert!(!root.join(".agents/modules/janet/stamp.janet").exists());
     }
     assert_eq!(
         preview(&mut disk, r#"(get (modules/read "stamp") :source)"#).await,
@@ -319,7 +319,7 @@ async fn reload_publishes_only_a_complete_revision_even_across_restart() {
 #[tokio::test]
 async fn only_explicit_promotion_shares_a_draft_with_another_session() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(".cant/modules/stamp.janet");
+    let path = dir.path().join(".agents/modules/janet/stamp.janet");
     let mut owner = session(dir.path(), SID);
     let first = save(&mut owner, FIRST, 0).await;
     let second = save(&mut owner, SECOND, first).await;
