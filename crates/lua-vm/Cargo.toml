@@ -1,0 +1,17 @@
+[package]
+name = "cant-lua-vm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+
+[build-dependencies]
+cc = "1"
+sha2 = "0.10"

@@ -1,3 +1,6 @@
 # Preserve the release bytes, including spaces after generated boot image rows.
 third-party/janet/janet.c -text whitespace=-blank-at-eol
 third-party/janet/janet.h -text
+
+# Keep the pinned upstream hashes, including Lua release EOF blank lines.
+third-party/lua/* -text whitespace=-blank-at-eof
