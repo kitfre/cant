@@ -447,6 +447,22 @@ pub enum DaemonRequest {
         state: Value,
         data: String,
     },
+    /// Stateless one-shot script evaluation in any configured guest language,
+    /// returning a guest-language-agnostic JSON value with zero workspace or
+    /// checkpoint persistence.
+    EvalScript {
+        cwd: String,
+        language: String,
+        code: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        inputs: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        disabled_namespaces: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
     RoomEnvSnapshot {
         channel: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -574,6 +590,13 @@ fn default_channel_read_limit() -> usize {
 
 fn default_notify_mode() -> String {
     "active".into()
+}
+
+fn deserialize_some_value<'de, D>(de: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(de).map(Some)
 }
 
 pub(super) fn default_true() -> bool {
@@ -848,6 +871,20 @@ pub enum DaemonResponse {
         revision: u64,
         value: Value,
         data: RoomBindingRevision,
+    },
+    EvalScript {
+        ok: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some_value"
+        )]
+        value: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        console: Vec<String>,
+        duration_ms: u64,
     },
     RoomEnv {
         snapshot: RoomEnvSnapshot,

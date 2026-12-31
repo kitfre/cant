@@ -140,6 +140,12 @@ pub enum RunnerReplOp {
     Eval {
         #[serde(rename = "submissionId", skip_serializing_if = "Option::is_none")]
         submission_id: Option<u64>,
+        #[serde(
+            default,
+            rename = "returnJson",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        return_json: bool,
     },
     Describe {
         name: String,
@@ -401,6 +407,7 @@ mod tests {
                 source: "(+ 1 2)".into(),
                 repl: Some(RunnerReplOp::Eval {
                     submission_id: Some(9),
+                    return_json: false,
                 }),
             },
             inputs: BTreeMap::new(),
@@ -429,6 +436,7 @@ mod tests {
                 source: "(+ 1 2)".into(),
                 repl: Some(RunnerReplOp::Eval {
                     submission_id: Some(10),
+                    return_json: false,
                 }),
             },
             inputs: BTreeMap::new(),

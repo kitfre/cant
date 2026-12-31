@@ -161,7 +161,6 @@ impl RunnerExecutor {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn with_timeouts(mut self, guest: Duration, wall: Duration) -> Self {
         self.guest_timeout = guest;
         self.wall_timeout = wall;
@@ -419,7 +418,7 @@ impl RunnerExecutor {
         let run_id = format!("r{}", self.next_run_id + 1);
         let child = self.ensure_started().await.map_err(PrepareError::Startup)?;
         if !child.identity.submission_ids {
-            if let Some(RunnerReplOp::Eval { submission_id }) = &mut execution.program.repl {
+            if let Some(RunnerReplOp::Eval { submission_id, .. }) = &mut execution.program.repl {
                 *submission_id = None;
             }
         }

@@ -107,6 +107,7 @@ function submission(frame: Execute) {
   if (op.op === "eval") {
     const id = op.submissionId;
     check(typeof id === "number" && Number.isSafeInteger(id));
+    check(op.returnJson === undefined || typeof op.returnJson === "boolean");
     return id;
   }
   check(op.op === "inspect" || op.op === "search" || op.op === "describe");
@@ -125,16 +126,22 @@ async function run() {
   check(Number.isInteger(mb) && mb >= 64 && mb <= 1024);
   const limit = mb * 1024 * 1024;
   const args = process.argv.slice(2);
-  const fd = /^--checkpoint-fd=([1-9]\d*)$/.exec(args[0]);
-  check(args.length === 1 && fd !== null && Number(fd[1]) >= 3);
+  let fdNum: number | null = null;
+  if (args.length === 1) {
+    const fd = /^--checkpoint-fd=([1-9]\d*)$/.exec(args[0]);
+    check(fd !== null && Number(fd[1]) >= 3);
+    fdNum = Number(fd[1]);
+  } else {
+    check(args.length === 0);
+  }
   send({ type: "ready", protocolVersion: 1, runner: {
     id: "psychoscript", programFormat: "javascript", submissionIds: true,
     additiveBindings: true, mountedPreludes: false, projectModules: true,
   } });
-  const port = admit(Number(fd[1]));
-  const workspace = new Workspace(port.bytes);
+  const port = fdNum !== null ? admit(fdNum) : null;
+  const workspace = new Workspace(port?.bytes);
   checkMemory(limit);
-  port.accept();
+  if (port !== null) port.accept();
   const save = (limit: number) => workspace.save(limit);
   let lastRun = 0;
   for (;;) {
@@ -145,6 +152,7 @@ async function run() {
     check(Number.isSafeInteger(run) && run > lastRun && runId === `r${run}`);
     lastRun = run;
     if (frame.type === "checkpoint") {
+      check(port !== null);
       port.report(runId, save);
       continue;
     }
@@ -152,7 +160,7 @@ async function run() {
     const id = submission(frame);
     // Reject replay before executing anything, including host effects. The
     // updated frontier is only reported after a successful wire exchange.
-    if (id !== undefined) port.advance(id);
+    if (id !== undefined && port !== null) port.advance(id);
     const result = await workspace.execute(frame, id === undefined ? () => fatal() : calls(runId));
     checkMemory(limit);
     try {
@@ -166,7 +174,7 @@ async function run() {
       if (!(error instanceof FrameTooLarge)) throw error;
       send({ type: "complete", runId, ok: false, error: { name: error.name, message: error.message } });
     }
-    if (id !== undefined && frame.checkpoint !== "deferred") port.report(runId, save);
+    if (id !== undefined && port !== null && frame.checkpoint !== "deferred") port.report(runId, save);
   }
 }
 

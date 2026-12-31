@@ -20,7 +20,7 @@ type Query = {
 export type Execute = {
   type: "execute";
   runId: string;
-  program: { format: string; source: string; repl?: Query | { op: "eval"; submissionId?: number } };
+  program: { format: string; source: string; repl?: Query | { op: "eval"; submissionId?: number; returnJson?: boolean } };
   inputs: Record<string, string>;
   bindings: { apiPaths: string[][]; spreadApiPaths?: string[][]; languageBindings: Tool[] };
   checkpoint?: "inline" | "deferred";
@@ -202,6 +202,23 @@ export class Workspace {
         const { kind, message, location } = result.error;
         const at = location && !message.includes("\n    at ") ? ` (${location.line}:${location.column})` : "";
         return { ok: false, logs, error: { name: kind.toWellFormed(), message: message.toWellFormed() + at } };
+      }
+      if (op.returnJson) {
+        if (result.truncated) {
+          return { ok: false, logs, error: { name: "JsonValueError", message: "Script return value exceeded serialization limit" } };
+        }
+        const normalized = result.value === undefined ? null : result.value;
+        try {
+          checkJson(normalized);
+          const encoded = JSON.stringify(normalized);
+          if (Buffer.byteLength(encoded) > (1 << 20)) {
+            return { ok: false, logs, error: { name: "JsonValueError", message: "Script JSON result exceeds 1048576-byte limit" } };
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message.toWellFormed() : "Expected JSON-serializable return value";
+          return { ok: false, logs, error: { name: "JsonValueError", message } };
+        }
+        return { ok: true, logs, value: { kind: "javascript", json: normalized } };
       }
       const preview = JSON.stringify(result.value);
       return { ok: true, logs, value: { kind: "javascript", preview, truncated: !!result.truncated, ...modules?.hints() } };

@@ -14,7 +14,7 @@
 
 /* Keep these declarations in sync with src/lib.rs. */
 enum { CAP = 2097152, CONSOLE = 65536, DEPTH = 64, NODES = 65536, FORMS = 4096 };
-enum Op { START, INSTALL, SCAN, EXACT, MOUNTS, MODULE_EXPORTS, EVAL, RESUME, DENY, COMPUTE };
+enum Op { START, INSTALL, SCAN, EXACT, MOUNTS, MODULE_EXPORTS, EVAL, RESUME, DENY, COMPUTE, EVAL_JSON };
 enum Event { FATAL = -1, OK, COMPLETE, CALL, FAILED, LIMIT, UNSUPPORTED };
 typedef struct { size_t len, printed, tape_len; uint32_t serial; } Report;
 
@@ -39,7 +39,7 @@ typedef struct {
     JanetFiber *pending;
     JanetArray *forms, *input_cell;
     enum { FRESH, MOUNTED, SEALED, BROKEN } phase;
-    int pure, sandboxed, attempted_tool;
+    int pure, sandboxed, attempted_tool, return_json;
     int32_t next_form;
     Janet null, inputs_key, project_let;
     size_t printed;
@@ -879,6 +879,7 @@ static void release_fiber(Bridge *b) {
 /* Also called on longjmp: no allocation, including on a failed compile. */
 static void finish(Bridge *b) {
     b->submission = 0;
+    b->return_json = 0;
     release_fiber(b);
     if (b->forms) janet_gcunroot(janet_wrap_array(b->forms));
     b->forms = NULL;
@@ -891,7 +892,10 @@ static void finish(Bridge *b) {
 static int advance(Bridge *b, int op, Reader *r, Writer *w, Report *out, int lock) {
     Janet input = janet_wrap_nil(), value;
     JanetSignal sig = op == DENY ? JANET_SIGNAL_ERROR : JANET_SIGNAL_OK;
-    if (op == EVAL) prepare(b, r);
+    if (op == EVAL || op == EVAL_JSON) {
+        b->return_json = op == EVAL_JSON;
+        prepare(b, r);
+    }
     else {
         input = decode(r, 0);
         if (r->n) janet_panic("trailing input");
@@ -924,6 +928,13 @@ static int advance(Bridge *b, int op, Reader *r, Writer *w, Report *out, int loc
         number(w, sizeof(msg) - 1, 4);
         put(w, msg, sizeof(msg) - 1);
         return FAILED;
+    }
+    if (b->return_json) {
+        w->len = 0;
+        w->nodes = 0;
+        encode(w, value, 0);
+        out->tape_len = 0;
+        return COMPLETE;
     }
     present(b, w, value, out);
     return COMPLETE;
@@ -981,7 +992,7 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
             event = discover(b, &r, &w, op == EXACT);
             if (event != OK) w.len = 0;
             break;
-        case EVAL: case RESUME: case DENY: event = advance(b, op, &r, &w, out, lock); break;
+        case EVAL: case EVAL_JSON: case RESUME: case DENY: event = advance(b, op, &r, &w, out, lock); break;
         case COMPUTE: event = compute(b, &r, &w, lock); break;
         default: event = FATAL;
     }

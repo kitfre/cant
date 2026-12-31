@@ -96,3 +96,24 @@ test("cold admission rejects a raw image with pending work before ACK", async ()
   const bytes = toBytes(session.save());
   expect(() => new Workspace(bytes)).toThrow(/pending/i);
 });
+
+test("returnJson returns bounded native JSON and rejects non-JSON values", async () => {
+  const vm = new Workspace();
+  const runJson = (source: string) => vm.execute({
+    type: "execute", runId: "rj", inputs: { tag: "ok" },
+    program: { format: "javascript", source, repl: { op: "eval", submissionId: 1, returnJson: true } },
+    bindings: { apiPaths: [read.path], languageBindings: [read] },
+  }, () => ({ text: "hello" }));
+
+  const obj = await runJson(`({ run: true, reason: inputs.tag, items: [1, 2], text: cant().files.read({ path: "a" }).text })`);
+  expect(obj.ok).toBe(true);
+  expect(obj.value).toEqual({ kind: "javascript", json: { run: true, reason: "ok", items: [1, 2], text: "hello" } });
+
+  const undef = await runJson(`undefined`);
+  expect(undef.ok).toBe(true);
+  expect(undef.value).toEqual({ kind: "javascript", json: null });
+
+  const unsafeInt = await runJson(`9007199254740992`);
+  expect(unsafeInt.ok).toBe(false);
+  expect(unsafeInt.error?.name).toBe("JsonValueError");
+});

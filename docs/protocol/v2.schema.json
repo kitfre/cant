@@ -3185,6 +3185,57 @@
           "type": "object"
         },
         {
+          "description": "Stateless one-shot script evaluation in any configured guest language,\nreturning a guest-language-agnostic JSON value with zero workspace or\ncheckpoint persistence.",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "disabled_namespaces": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "inputs": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "language": {
+              "type": "string"
+            },
+            "timeout_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "eval_script",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "cwd",
+            "language",
+            "code"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "channel": {
               "type": "string"
@@ -4375,6 +4426,41 @@
             "revision",
             "value",
             "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "console": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "duration_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "eval_script",
+              "type": "string"
+            },
+            "value": true
+          },
+          "required": [
+            "type",
+            "ok",
+            "duration_ms"
           ],
           "type": "object"
         },

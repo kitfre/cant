@@ -778,6 +778,7 @@ impl ReplWorkspace {
                 };
                 RunnerReplOp::Eval {
                     submission_id: Some(next),
+                    return_json: false,
                 }
             }
             ReplRequest::Inspect {
@@ -825,7 +826,7 @@ impl ReplWorkspace {
             _ => false,
         };
         let (submission_id, describe_name) = match &runner_op {
-            RunnerReplOp::Eval { submission_id } => (*submission_id, None),
+            RunnerReplOp::Eval { submission_id, .. } => (*submission_id, None),
             RunnerReplOp::Describe { name } => (None, Some(name.clone())),
             _ => (None, None),
         };
@@ -1219,6 +1220,35 @@ fn redact_value(value: &mut Value, display: &mut Option<Value>) {
     }
 }
 
+const EVAL_SCRIPT_DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const EVAL_SCRIPT_MIN_TIMEOUT_MS: u64 = 1_000;
+const EVAL_SCRIPT_MAX_TIMEOUT_MS: u64 = 120_000;
+
+pub struct EvalScriptOutcome {
+    pub ok: bool,
+    pub value: Option<Value>,
+    pub error: Option<String>,
+    pub console: Vec<String>,
+    pub duration_ms: u64,
+}
+
+fn format_script_console(entries: &[ConsoleEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|entry| {
+            entry
+                .values
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => serde_json::to_string(other).unwrap_or_default(),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
 fn format_console(entries: &[ConsoleEntry]) -> Vec<String> {
     entries
         .iter()
@@ -1585,6 +1615,229 @@ impl ReplManager {
         for slot in workspaces {
             slot.workspace.lock().await.clear_workspace().await;
         }
+    }
+
+    /// Evaluate a stateless one-shot script in any configured guest language
+    /// (`janet`, `monty`, or `psychoscript`), returning a bounded native JSON
+    /// value with zero workspace or checkpoint persistence. Dropping the future
+    /// (e.g. client disconnect, timeout, or daemon shutdown) kills the runner.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn eval_script(
+        &self,
+        cwd: String,
+        language: String,
+        code: String,
+        inputs: BTreeMap<String, String>,
+        disabled_namespaces: Vec<String>,
+        env: BTreeMap<String, String>,
+        timeout_ms: Option<u64>,
+    ) -> EvalScriptOutcome {
+        let started = Instant::now();
+        let err_outcome = |msg: String, console: Vec<String>| EvalScriptOutcome {
+            ok: false,
+            value: None,
+            error: Some(msg),
+            console,
+            duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        };
+        if cwd.trim().is_empty() || !Path::new(&cwd).is_absolute() {
+            return err_outcome(
+                "InvalidRequest: cwd must be an absolute directory path".into(),
+                vec![],
+            );
+        }
+        let cwd_path = match tokio::fs::metadata(&cwd).await {
+            Ok(meta) if meta.is_dir() => tokio::fs::canonicalize(&cwd)
+                .await
+                .unwrap_or_else(|_| PathBuf::from(&cwd)),
+            Ok(_) => {
+                return err_outcome(
+                    format!("InvalidRequest: cwd '{cwd}' is not a directory"),
+                    vec![],
+                );
+            }
+            Err(e) => {
+                return err_outcome(
+                    format!("InvalidRequest: cwd '{cwd}' is not accessible: {e}"),
+                    vec![],
+                );
+            }
+        };
+        if code.len() > MAX_SOURCE_BYTES {
+            return err_outcome(
+                format!("ReplPreparationError: Script exceeds {MAX_SOURCE_BYTES}-byte limit"),
+                vec![],
+            );
+        }
+        if serde_json::to_vec(&inputs).map_or(true, |v| v.len() > MAX_INPUTS_BYTES) {
+            return err_outcome(
+                format!("ReplPreparationError: Script inputs exceed {MAX_INPUTS_BYTES}-byte limit"),
+                vec![],
+            );
+        }
+        let provider = match self.provider(&language) {
+            Ok(p) => Arc::clone(p),
+            Err(msg) => return err_outcome(format!("UnsupportedLanguage: {msg}"), vec![]),
+        };
+        let command = match provider.runner_command() {
+            Ok(cmd) => cmd,
+            Err(msg) => return err_outcome(format!("RunnerLaunchError: {msg}"), vec![]),
+        };
+        let timeout = std::time::Duration::from_millis(
+            timeout_ms
+                .unwrap_or(EVAL_SCRIPT_DEFAULT_TIMEOUT_MS)
+                .clamp(EVAL_SCRIPT_MIN_TIMEOUT_MS, EVAL_SCRIPT_MAX_TIMEOUT_MS),
+        );
+        let disabled = Self::disabled_namespaces(provider.identity(), &disabled_namespaces, None);
+        let mut contracts = [GenerationContracts::default()];
+        let catalog = CallCatalog::plan(
+            &self.catalog,
+            provider.as_ref(),
+            vec![],
+            vec![],
+            &Default::default(),
+            &disabled,
+            &mut contracts,
+        );
+        let execution = RunnerExecution {
+            program: Program {
+                format: provider.identity().program_format.into(),
+                source: code,
+                repl: Some(RunnerReplOp::Eval {
+                    submission_id: Some(1),
+                    return_json: true,
+                }),
+            },
+            inputs,
+            bindings: catalog.bindings(),
+        };
+        let meta = Arc::new(WorkspaceMeta::new(
+            String::new(),
+            &cwd_path,
+            String::new(),
+            provider.identity(),
+        ));
+        *meta.contracts.lock().unwrap() = contracts.into_iter().next().unwrap();
+        let ctx = CallContext {
+            cwd: cwd_path,
+            session_id: String::new(),
+            worker_driver: String::new(),
+            disabled_namespaces: catalog.disabled_namespaces,
+            env,
+            file_coverage: Arc::new(FileCoverageLedger::default()),
+            outputs: Default::default(),
+            pins: Default::default(),
+            workspace: meta,
+            catalog: Arc::clone(&self.catalog),
+            extra_capabilities: catalog.extra,
+            bindings: catalog.projection,
+            jobs: Arc::clone(&self.jobs),
+            comms: Arc::clone(&self.comms),
+            sessions: Arc::clone(&self.sessions),
+        };
+        let dispatch = Dispatch {
+            ctx,
+            exact_tools: catalog.exact_tools,
+            scope: None,
+        };
+        let mut executor = RunnerExecutor::new(command)
+            .with_live_memory_mb(self.budgets.live_memory_mb)
+            .with_timeouts(timeout, timeout);
+        let run_future = async {
+            let prepared = executor
+                .prepare_with_checkpoint(
+                    execution,
+                    provider.identity(),
+                    vec![],
+                    cant_protocol::runner::CheckpointMode::Inline,
+                    async { Ok(vec![]) },
+                )
+                .await
+                .map_err(|err| match err {
+                    PrepareError::MountsChanged => ExecutorError::Runtime {
+                        name: "CatalogChanged".into(),
+                        message: "Mounted preludes changed".into(),
+                        console: vec![],
+                    },
+                    PrepareError::Startup(error) => error,
+                    PrepareError::Frame(message) => ExecutorError::Guest {
+                        name: "ReplPreparationError".into(),
+                        message,
+                        console: vec![],
+                    },
+                })?;
+            executor.execute_prepared(prepared, dispatch).await
+        };
+        let result = tokio::time::timeout(timeout, run_future).await;
+        drop(executor);
+        let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let mut outcome = match result {
+            Err(_) => EvalScriptOutcome {
+                ok: false,
+                value: None,
+                error: Some(format!(
+                    "TimeoutError: script exceeded {}ms timeout",
+                    timeout.as_millis()
+                )),
+                console: vec![],
+                duration_ms,
+            },
+            Ok(Err(ExecutorError::Guest {
+                name,
+                message,
+                console,
+            }))
+            | Ok(Err(ExecutorError::Runtime {
+                name,
+                message,
+                console,
+            })) => EvalScriptOutcome {
+                ok: false,
+                value: None,
+                error: Some(format!("{name}: {message}")),
+                console: format_script_console(&console),
+                duration_ms,
+            },
+            Ok(Err(ExecutorError::Budget { exceeded, console })) => EvalScriptOutcome {
+                ok: false,
+                value: None,
+                error: Some(format!("BudgetExceeded: {exceeded}")),
+                console: format_script_console(&console),
+                duration_ms,
+            },
+            Ok(Ok(output)) => {
+                let console = format_script_console(&output.console);
+                match output.value.as_object().and_then(|m| m.get("json")).cloned() {
+                    Some(value) => EvalScriptOutcome {
+                        ok: true,
+                        value: Some(value),
+                        error: None,
+                        console,
+                        duration_ms,
+                    },
+                    None => EvalScriptOutcome {
+                        ok: false,
+                        value: None,
+                        error: Some(
+                            "JsonValueError: runner did not return a JSON value (check runner binary version)"
+                                .into(),
+                        ),
+                        console,
+                        duration_ms,
+                    },
+                }
+            }
+        };
+        if let Some(value) = &mut outcome.value {
+            redact_value(value, &mut None);
+        }
+        if let Some(error) = &mut outcome.error {
+            *error = crate::pool::runtime::redact(std::mem::take(error));
+        }
+        for line in &mut outcome.console {
+            *line = crate::pool::runtime::redact(std::mem::take(line));
+        }
+        outcome
     }
 
     pub fn store(&self) -> &Arc<StateStore> {
@@ -2134,6 +2387,7 @@ impl ReplManager {
                         source: String::new(),
                         repl: Some(RunnerReplOp::Eval {
                             submission_id: Some(1),
+                            return_json: false,
                         }),
                     },
                     inputs: BTreeMap::new(),

@@ -702,6 +702,7 @@ mod tests {
                 source: "pass".into(),
                 repl: Some(RunnerReplOp::Eval {
                     submission_id: Some(1),
+                    return_json: false,
                 }),
             },
             inputs: Default::default(),

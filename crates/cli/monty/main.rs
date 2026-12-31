@@ -19,8 +19,8 @@ use bindings::Registry;
 use bridge::{Bridge, Wire};
 use cant_protocol::runner::{
     BudgetExceeded, BudgetKind, CheckpointMode, ChildMessage, MountedPrelude, ParentMessage,
-    RoomComputation, RunnerIdentity, RunnerReplOp, RunnerUsage, MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
-    RUNNER_PROTOCOL_VERSION,
+    RoomComputation, RunnerIdentity, RunnerReplOp, RunnerUsage, SerializedError, MAX_INPUTS_BYTES,
+    MAX_SOURCE_BYTES, RUNNER_PROTOCOL_VERSION,
 };
 use std::io;
 use values::Results;
@@ -124,7 +124,7 @@ fn run(
             .ok_or_else(|| io::Error::other("Missing REPL operation"))?;
         let is_eval = matches!(op, RunnerReplOp::Eval { .. });
         if let Some(port) = &mut images {
-            if let RunnerReplOp::Eval { submission_id } = op {
+            if let RunnerReplOp::Eval { submission_id, .. } = op {
                 let id = submission_id
                     .filter(|&id| id > 0)
                     .ok_or_else(|| io::Error::other("Missing Monty submission ID"))?;
@@ -142,7 +142,10 @@ fn run(
         } else {
             let catalog = modules::Catalog::new(&mut vm, &registry, &modules)?;
             match op {
-                RunnerReplOp::Eval { submission_id } => {
+                RunnerReplOp::Eval {
+                    submission_id,
+                    return_json,
+                } => {
                     charge(&mut usage, &program.source)?;
                     match registry.modules.prepare(
                         &mut vm,
@@ -160,12 +163,43 @@ fn run(
                                 records: registry.records(),
                                 routes: &registry.routes,
                             };
-                            vm.eval(source, bridge)?.map(|value| {
-                                let mut reply =
-                                    results.reply(value, submission_id, registry.records());
-                                catalog.hints(&mut reply);
-                                reply
-                            })
+                            match vm.eval(source, bridge)? {
+                                Ok(value) if return_json => {
+                                    let converted =
+                                        values::Budget::with_records(registry.records())
+                                            .json(value.as_ref());
+                                    match converted.and_then(|json_val| {
+                                        let size = serde_json::to_vec(&json_val)
+                                            .map_err(|e| e.to_string())?
+                                            .len();
+                                        if size > (1 << 20) {
+                                            Err(format!(
+                                                "Script JSON result exceeds {}-byte limit",
+                                                1usize << 20
+                                            ))
+                                        } else {
+                                            Ok(json_val)
+                                        }
+                                    }) {
+                                        Ok(json_val) => Ok(serde_json::json!({
+                                            "kind": "python",
+                                            "json": json_val,
+                                        })),
+                                        Err(message) => Err(SerializedError {
+                                            name: "JsonValueError".into(),
+                                            message,
+                                            stack: None,
+                                        }),
+                                    }
+                                }
+                                Ok(value) => {
+                                    let mut reply =
+                                        results.reply(value, submission_id, registry.records());
+                                    catalog.hints(&mut reply);
+                                    Ok(reply)
+                                }
+                                Err(e) => Err(e),
+                            }
                         }
                     }
                 }

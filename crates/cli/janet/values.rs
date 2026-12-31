@@ -123,6 +123,51 @@ pub fn computation(value: Value) -> io::Result<Vec<u8>> {
     bounded(&json(value).map_err(io::Error::other)?)
 }
 
+const MAX_SCRIPT_JSON_BYTES: usize = 1 << 20;
+
+/// Convert a Janet return value from a one-shot `EvalScript` into bounded JSON,
+/// mapping both `nil` and `cant/null` to `null` and accepting keyword or string keys.
+pub fn script_json(v: Value) -> Result<Json, String> {
+    let converted = script_json_inner(v)?;
+    let size = serde_json::to_vec(&converted)
+        .map_err(|e| format!("Failed to serialize JSON result: {e}"))?
+        .len();
+    if size > MAX_SCRIPT_JSON_BYTES {
+        return Err(format!(
+            "Script JSON result exceeds {MAX_SCRIPT_JSON_BYTES}-byte limit"
+        ));
+    }
+    Ok(converted)
+}
+
+fn script_json_inner(v: Value) -> Result<Json, String> {
+    Ok(match v {
+        Value::Nil | Value::Null => Json::Null,
+        Value::Bool(b) => b.into(),
+        Value::I64(i) => i.into(),
+        Value::U64(u) => u.into(),
+        Value::F64(n) => float(n)?.into(),
+        Value::String(s) => s.into(),
+        Value::Tuple(items) => Json::Array(
+            items
+                .into_iter()
+                .map(script_json_inner)
+                .collect::<Result<_, _>>()?,
+        ),
+        Value::Struct(pairs) => {
+            let mut obj = Map::new();
+            for (key, value) in pairs {
+                let (Key::String(key) | Key::Keyword(key)) = key;
+                if obj.insert(key, script_json_inner(value)?).is_some() {
+                    return Err("Conflicting object keys".into());
+                }
+            }
+            Json::Object(obj)
+        }
+        _ => return Err("Expected JSON-serializable return value".into()),
+    })
+}
+
 fn view(candidate: Value, mounts: &Frozen) -> Option<Json> {
     let Value::Struct(fields) = &candidate else {
         return None;

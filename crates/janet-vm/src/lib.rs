@@ -239,6 +239,7 @@ pub struct Step {
 pub enum Event {
     Call { serial: u32, args: Vec<Value> },
     Complete(Presentation),
+    CompleteValue(Value),
     Failed(Value),
 }
 
@@ -265,6 +266,7 @@ enum Op {
     Resume,
     Deny,
     Compute,
+    EvalJson,
 }
 #[repr(C)]
 struct ImageLimitsFfi {
@@ -319,6 +321,7 @@ unsafe extern "C" {
 pub struct Vm {
     handle: NonNull<c_void>,
     buffer: Vec<u8>,
+    return_json: bool,
     thread: PhantomData<Rc<()>>, // !Send + !Sync even if the handle representation changes
 }
 impl Drop for Vm {
@@ -347,6 +350,7 @@ impl Vm {
         let mut vm = Self {
             handle,
             buffer,
+            return_json: false,
             thread: PhantomData,
         };
         vm.control(Op::Start, if sandbox { &[1] } else { &[] })?;
@@ -555,6 +559,29 @@ impl Vm {
         submission_id: Option<NonZeroU64>,
         modules: &[ProjectModule<'_>],
     ) -> Result<Step, Error> {
+        self.eval_op(Op::Eval, source, inputs, submission_id, modules)
+    }
+
+    /// Evaluate a script and return its final value directly as a decoded `Value`
+    /// (`Event::CompleteValue`) rather than a formatted `Presentation`.
+    pub fn eval_json_with_modules(
+        &mut self,
+        source: &str,
+        inputs: &BTreeMap<String, String>,
+        submission_id: Option<NonZeroU64>,
+        modules: &[ProjectModule<'_>],
+    ) -> Result<Step, Error> {
+        self.eval_op(Op::EvalJson, source, inputs, submission_id, modules)
+    }
+
+    fn eval_op(
+        &mut self,
+        op: Op,
+        source: &str,
+        inputs: &BTreeMap<String, String>,
+        submission_id: Option<NonZeroU64>,
+        modules: &[ProjectModule<'_>],
+    ) -> Result<Step, Error> {
         let mut data = Encoder::default();
         data.bytes
             .extend(submission_id.map_or(0, NonZeroU64::get).to_le_bytes());
@@ -567,7 +594,12 @@ impl Vm {
         for module in modules {
             module.encode(&mut data)?;
         }
-        self.step(Op::Eval, &data.bytes)
+        self.return_json = matches!(op, Op::EvalJson);
+        let res = self.step(op, &data.bytes);
+        if res.is_err() {
+            self.return_json = false;
+        }
+        res
     }
     pub fn resume(&mut self, reply: Result<&Value, &Value>) -> Result<Step, Error> {
         let (op, v) = match reply {
@@ -585,7 +617,13 @@ impl Vm {
         }
     }
     fn step(&mut self, op: Op, data: &[u8]) -> Result<Step, Error> {
-        let (tag, r) = self.run(op, data)?;
+        let (tag, r) = match self.run(op, data) {
+            Ok(res) => res,
+            Err(e) => {
+                self.return_json = false;
+                return Err(e);
+            }
+        };
         let console = str::from_utf8(&self.buffer[CAP..CAP + r.printed])
             .unwrap_or("<invalid UTF-8 console output>")
             .to_owned();
@@ -595,8 +633,17 @@ impl Vm {
         let mut input = Reader::new(data);
         let event = match tag {
             1 => {
-                let candidate = (!data.is_empty()).then(|| input.value(0)).transpose()?;
-                Event::Complete(Reader::new(tape).presentation(candidate)?)
+                let want_json = self.return_json;
+                self.return_json = false;
+                if want_json {
+                    if !tape.is_empty() {
+                        return Err(Error("unexpected Janet tape on JSON result"));
+                    }
+                    Event::CompleteValue(input.value(0)?)
+                } else {
+                    let candidate = (!data.is_empty()).then(|| input.value(0)).transpose()?;
+                    Event::Complete(Reader::new(tape).presentation(candidate)?)
+                }
             }
             2 => {
                 let Value::Tuple(args) = input.value(0)? else {
@@ -607,8 +654,14 @@ impl Vm {
                     args,
                 }
             }
-            3 => Event::Failed(input.value(0)?),
-            _ => return Err(Error("invalid Janet step")),
+            3 => {
+                self.return_json = false;
+                Event::Failed(input.value(0)?)
+            }
+            _ => {
+                self.return_json = false;
+                return Err(Error("invalid Janet step"));
+            }
         };
         input.finish()?;
         Ok(Step { console, event })

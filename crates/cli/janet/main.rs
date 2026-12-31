@@ -30,6 +30,11 @@ use std::{
 
 type Reply<T = Json> = Result<T, SerializedError>;
 
+enum EvalResult {
+    Presentation(Presentation),
+    Value(Value),
+}
+
 fn error(name: &str, message: impl Into<String>) -> SerializedError {
     SerializedError {
         name: name.into(),
@@ -154,7 +159,7 @@ impl Wire {
         registry: &Registry,
         run: &str,
         mut step: Step,
-    ) -> io::Result<Reply<Presentation>> {
+    ) -> io::Result<Reply<EvalResult>> {
         let mut calls = 0;
         loop {
             if !step.console.is_empty() {
@@ -165,7 +170,8 @@ impl Wire {
                 })?;
             }
             let response = match step.event {
-                Event::Complete(result) => return Ok(Ok(result)),
+                Event::Complete(result) => return Ok(Ok(EvalResult::Presentation(result))),
+                Event::CompleteValue(value) => return Ok(Ok(EvalResult::Value(value))),
                 Event::Failed(v) => return Ok(Err(values::failure(v))),
                 Event::Call { serial, args } => {
                     // Bound suspensions, including locally rejected calls.
@@ -255,7 +261,7 @@ impl Wire {
             // Track attempts, not successful cache inserts. Reject replay before
             // touching the VM, including after a failed or unretained submission.
             let id = match op {
-                RunnerReplOp::Eval { submission_id } => submission_id.and_then(NonZeroU64::new),
+                RunnerReplOp::Eval { submission_id, .. } => submission_id.and_then(NonZeroU64::new),
                 _ => None,
             };
             if let Some(id) = id {
@@ -278,15 +284,28 @@ impl Wire {
             registry.sync(&mut vm, checked)?;
             let project = Project::read(&mut vm, &modules)?;
             let reply = match op {
-                RunnerReplOp::Eval { .. } => {
-                    let step = vm
-                        .eval_with_modules(&program.source, &inputs, id, &project.modules())
-                        .map_err(io::Error::other)?;
-                    self.eval(&mut vm, &registry, &run_id, step)?.map(|result| {
-                        let mut value = values::complete(result, id, mounts);
-                        project.hint(&mut value);
-                        value
-                    })
+                RunnerReplOp::Eval { return_json, .. } => {
+                    let step = if return_json {
+                        vm.eval_json_with_modules(&program.source, &inputs, id, &project.modules())
+                    } else {
+                        vm.eval_with_modules(&program.source, &inputs, id, &project.modules())
+                    }
+                    .map_err(io::Error::other)?;
+                    match self.eval(&mut vm, &registry, &run_id, step)? {
+                        Ok(EvalResult::Presentation(result)) => {
+                            let mut value = values::complete(result, id, mounts);
+                            project.hint(&mut value);
+                            Ok(value)
+                        }
+                        Ok(EvalResult::Value(val)) => match values::script_json(val) {
+                            Ok(json_val) => Ok(serde_json::json!({
+                                "kind": "janet",
+                                "json": json_val,
+                            })),
+                            Err(message) => Err(error("JsonValueError", message)),
+                        },
+                        Err(e) => Err(e),
+                    }
                 }
                 op => registry.metadata(&mut vm, mounts, &project, op)?,
             };

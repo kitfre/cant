@@ -1033,6 +1033,36 @@ pub(crate) async fn dispatch_rpc<'a>(
                 Err(message) => DaemonResponse::Error { message },
             }
         }
+        DaemonRequest::EvalScript {
+            cwd,
+            language,
+            code,
+            inputs,
+            disabled_namespaces,
+            env,
+            timeout_ms,
+        } => {
+            let outcome = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return None,
+                outcome = manager.eval_script(
+                    cwd,
+                    language,
+                    code,
+                    inputs,
+                    disabled_namespaces,
+                    env,
+                    timeout_ms,
+                ) => outcome,
+            };
+            DaemonResponse::EvalScript {
+                ok: outcome.ok,
+                value: outcome.value,
+                error: outcome.error,
+                console: outcome.console,
+                duration_ms: outcome.duration_ms,
+            }
+        }
         DaemonRequest::RoomDocument {
             session_id,
             channel_id,
