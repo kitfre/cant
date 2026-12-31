@@ -32,6 +32,11 @@ ci: fmt-check lint test skills-check blood-client-check
 guest-check:
     python3 -I scripts/guest-check.py
 
+# Native Lua worker and its host integration, without optional JS tooling.
+test-lua:
+    just test --test lua_host --test guest_catalog --test eval_script
+    just test --bin cant-lua-runner
+
 # Optional JavaScript guest. Keep Bun out of the normal Cargo build.
 build-psychoscript:
     cargo build --locked --target-dir target -p cant --bin cant

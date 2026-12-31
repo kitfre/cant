@@ -261,6 +261,16 @@ impl RunnerExecutable {
         )
     }
 
+    pub fn pin_sibling_lua(exe: &Path) -> Result<Self, String> {
+        Self::pin_sibling(
+            exe,
+            "cant-lua-runner",
+            "cant-lua",
+            option_env!("CANT_BUILD_LUA_SHA256"),
+            "CANT_BUILD_LUA_SHA256",
+        )
+    }
+
     /// Resolve and pin the sibling `cant-monty-runner` next to `exe`, enforcing
     /// an optional lowercase hex SHA-256 `CANT_BUILD_MONTY_SHA256` digest pin.
     pub fn pin_sibling_monty(exe: &Path, pin: Option<&str>) -> Result<Self, String> {

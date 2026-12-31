@@ -226,6 +226,7 @@ fn preflight_guest_switch(
         )?;
     }
     match target {
+        GuestId::Lua => RunnerExecutable::pin_sibling_lua(exe).map(drop),
         GuestId::Janet => RunnerExecutable::pin_sibling_janet(exe, janet_pin).map(drop),
         GuestId::PsychoScript => RunnerExecutable::pin_sibling_psychoscript(exe).map(drop),
         GuestId::Monty => preflight_monty_runner(exe, monty_pin, monty_runner_env),
@@ -450,6 +451,9 @@ pub(super) fn daemon_command(
     }
     let exe = daemon_executable()?;
     // Report a missing opt-in runner here: detached daemon stderr is discarded.
+    if guest == GuestId::Lua {
+        crate::runner_process::RunnerExecutable::pin_sibling_lua(&exe)?;
+    }
     if guest == GuestId::PsychoScript {
         crate::runner_process::RunnerExecutable::pin_sibling_psychoscript(&exe)?;
     }

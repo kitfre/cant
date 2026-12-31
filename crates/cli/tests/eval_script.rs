@@ -53,7 +53,12 @@ fn open_mixed(state: &Path, extra: Vec<Arc<dyn GuestLanguage>>) -> Arc<ReplManag
         PathBuf::from(env!("CARGO_BIN_EXE_cant-monty-runner")),
     )));
 
-    let mut additional: Vec<Arc<dyn GuestLanguage>> = vec![monty];
+    let mut additional: Vec<Arc<dyn GuestLanguage>> = vec![
+        monty,
+        Arc::new(cant_lang_lua::LuaLanguage::with_runner(
+            RunnerExecutable::from(PathBuf::from(env!("CARGO_BIN_EXE_cant-lua-runner"))),
+        )),
+    ];
     additional.extend(extra);
 
     Arc::new(
@@ -112,7 +117,7 @@ fn preflight_disabled() -> Vec<String> {
 }
 
 #[tokio::test]
-async fn eval_script_janet_and_monty_return_json_with_stateless_caps_and_disabled_namespaces() {
+async fn eval_script_native_guests_return_json_with_stateless_caps_and_disabled_namespaces() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let work = dir.path().join("work");
@@ -133,6 +138,37 @@ async fn eval_script_janet_and_monty_return_json_with_stateless_caps_and_disable
         let ep = endpoint.clone();
         async move { http_rpc(&ep, &req, None).await.unwrap() }
     };
+
+    let lua_code = r#"
+        print('checking')
+        return {note=files.read{path=inputs.path}.text, denied=sessions==nil,
+                empty=json.array{}, missing=cant.null}
+    "#;
+    let lua = rpc(DaemonRequest::EvalScript {
+        cwd: cwd.clone(),
+        language: "lua".into(),
+        code: lua_code.into(),
+        inputs: BTreeMap::from([("path".into(), "note.txt".into())]),
+        bindings: Default::default(),
+        disabled_namespaces: preflight_disabled(),
+        env: Default::default(),
+        timeout_ms: Some(10000),
+    })
+    .await;
+    let DaemonResponse::EvalScript {
+        ok: true,
+        value: Some(value),
+        console,
+        ..
+    } = lua
+    else {
+        panic!("{lua:?}")
+    };
+    assert_eq!(
+        value,
+        json!({"note":"hello-eval-script\n","denied":true,"empty":[],"missing":null})
+    );
+    assert!(console.iter().any(|s| s.contains("checking")));
 
     // 1. Janet: native JSON (keyword keys, mutable table & array, nil/cant/null),
     // stateless files/read, system/run (with env), http/request, inputs, console.
@@ -425,6 +461,26 @@ async fn eval_script_timeout_and_http_disconnect_cancel_promptly() {
     let daemon = tokio::spawn(run_daemon_with_guard(guard, Arc::clone(&mgr)));
     let endpoint = DaemonEndpoint::Unix(sock.clone());
 
+    let lua = http_rpc(
+        &endpoint,
+        &DaemonRequest::EvalScript {
+            cwd: cwd.clone(),
+            language: "lua".into(),
+            code: "while true do end".into(),
+            inputs: Default::default(),
+            bindings: Default::default(),
+            disabled_namespaces: preflight_disabled(),
+            env: Default::default(),
+            timeout_ms: Some(500),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&lua,DaemonResponse::EvalScript{ok:false,error:Some(e),..} if e.contains("TimeoutError")),
+        "{lua:?}"
+    );
     // 1. Timeout enforcement (1s) kills slow script promptly.
     let t0 = Instant::now();
     let resp = http_rpc(
@@ -672,7 +728,7 @@ fn rss_event_value() -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn eval_script_typed_and_untyped_bindings_across_janet_and_monty() {
+async fn eval_script_typed_and_untyped_bindings_across_native_guests() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let work = dir.path().join("work");
@@ -704,6 +760,35 @@ async fn eval_script_typed_and_untyped_bindings_across_janet_and_monty() {
         ),
     ]);
 
+    let lua_code = "return {author=event.author.name, limit=data.limit, title=event.title}";
+    let lua = http_rpc(
+        &endpoint,
+        &DaemonRequest::EvalScript {
+            cwd: cwd.clone(),
+            language: "lua".into(),
+            code: lua_code.into(),
+            inputs: Default::default(),
+            bindings: bindings.clone(),
+            disabled_namespaces: preflight_disabled(),
+            env: Default::default(),
+            timeout_ms: Some(10000),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let DaemonResponse::EvalScript {
+        ok: true,
+        value: Some(value),
+        ..
+    } = lua
+    else {
+        panic!("{lua:?}")
+    };
+    assert_eq!(
+        value,
+        json!({"author":"Alice","limit":5,"title":bindings["event"].value["title"]})
+    );
     // 1. Monty: typed frozen dataclass (`RssEvent`, `EventAuthor`), optional None,
     //    open `data: {}` leaf, `cant.to_wire(event)`, and untyped dict `data`.
     let monty_code = r#"

@@ -100,7 +100,7 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 			const client = managedClient(options);
 			return installManaged(pi, client, fileURLToPath(import.meta.url));
 		}
-		if (options.defaultLanguage === "janet" || options.defaultLanguage === "psychoscript") {
+		if (options.defaultLanguage === "janet" || options.defaultLanguage === "psychoscript" || options.defaultLanguage === "lua") {
 			throw new Error("This guest requires a managed launch.");
 		}
 		const descriptionWaitMs = options.descriptionWaitMs ?? 1_500;

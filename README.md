@@ -33,13 +33,13 @@ Prebuilt tarballs for Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) are publ
 cargo install --locked --git https://github.com/kitfre/cant.git cant
 ```
 
-From a local checkout, run `cargo install --locked --path crates/cli` (or `cargo build --release --locked` and put `"$PWD/target/release"` first on `PATH`). Both `cargo install` and release tarballs include `cant`, `cant-janet-runner`, and `cant-monty-runner` from the same build. No system Python, Janet, or container runtime is required. The optional PsychoScript runner needs Bun and is built separately with `just build-psychoscript`.
+From a local checkout, run `cargo install --locked --path crates/cli` (or `cargo build --release --locked` and put `"$PWD/target/release"` first on `PATH`). Both `cargo install` and release tarballs include `cant`, `cant-janet-runner`, `cant-lua-runner`, and `cant-monty-runner` from the same build. No system Python, Janet, or container runtime is required. The optional PsychoScript runner needs Bun and is built separately with `just build-psychoscript`.
 
 Use Cant only with trusted projects and agents. Host operations run with your user permissions (see [Security and limits](#security-and-limits)).
 
 ## Features
 
-- **Persistent, serializable REPLs:** Keep variables, parsed data, and helper functions live across turns in Janet (default), Monty (Python subset), or PsychoScript (JavaScript), including mixed-guest hosts. Definitions survive daemon restarts without replaying side effects.
+- **Persistent, serializable REPLs:** Keep variables, parsed data, and helper functions live across turns in Janet (default), Lua 5.4, Monty (Python subset), or PsychoScript (JavaScript), including mixed-guest hosts. Definitions survive daemon restarts without replaying side effects.
 - **Cross-harness runtime with automatic MCP projection:** Connect Pi, Claude Code, Antigravity, Codex, stdio MCP, or the CLI to the same daemon. Configured MCP servers and mounted client tools project automatically into typed, discoverable calls in your chosen guest language (`op="search"`, `op="describe"`).
 - **Reusable modules:** Prototype helpers as private workspace drafts (`modules/*`), review and reload explicitly, promote to `.agents/modules/<lang>/` for the repository, or keep personal helpers globally in `~/.agents/modules/<lang>/` (project overrides global).
 - **Collaborative agent environments:** Coordinate peers across channels and hub/subchannel groups (`channels/*`), share CAS-guarded state and watches in Room Env (`room/*`), manage append-only context frames and checkpoints (`ctx/*`), and lease isolated Git or `jj` worktrees (`workspaces/*`).
@@ -52,12 +52,13 @@ New to Cant? Start with the [Walkthrough](docs/walkthrough.md) to run your first
 A daemon serves one default guest (`"language"` in `config.json`, defaulting to `"janet"`), or runs multiple guests side by side when `"mixedGuests": true` is enabled. See [Operations](docs/operations.md#switching-languages) for switching guests or running isolated daemons.
 
 - **Janet 1.43.1** (default on Linux and macOS): Slash and kebab names, keyword options, macros, and `(doc)`. Works with the CLI, managed Pi, Antigravity, and `cant mcp --session demo`. See the [Janet guide](skills/repl/references/janet/index.md).
+- **Lua 5.4.9**: Sandboxed Lua with dotted host calls, shared mutable closures and graph checkpoints. Set "language" to "lua" and restart, then try `cant repl --language lua 'files.read{path="README.md", limit=5}.text'`. See the [Lua guide](skills/repl/references/lua/index.md).
 - **Monty 1.7.0**: Embedded Python subset with `from cant import ...` and frozen result records (`cant.to_wire(x)` converts records to plain JSON). File and process I/O go through Cant host calls rather than CPython. See the [Monty guide](skills/repl/references/monty/index.md).
-- **PsychoScript** (optional): JavaScript guest built with `just build-psychoscript` (bundles Bun). Runs standalone or in mixed mode alongside Janet and Monty. See [docs/psychoscript.md](docs/psychoscript.md) and the [PsychoScript guide](skills/repl/references/psychoscript/index.md).
+- **PsychoScript** (optional): JavaScript guest built with `just build-psychoscript` (bundles Bun). Runs standalone or in mixed mode alongside Janet, Lua and Monty. See [docs/psychoscript.md](docs/psychoscript.md) and the [PsychoScript guide](skills/repl/references/psychoscript/index.md).
 
-Between turns, bindings and definitions stay live while large tool output stays bounded (`output/*` searches saved logs). Across daemon restarts, all three bundled runners checkpoint definitions and restore them without replaying side effects, history, permissions, or result IDs. If a runner upgrade invalidates an old checkpoint, Cant fails closed and instructs the agent to run `op="reset"`. Reset and close clear live REPL bindings, history, and workspace pins; private module drafts, room state, published documents, and `ctx/*` frames live separately and survive resets.
+Between turns, bindings and definitions stay live while large tool output stays bounded (`output/*` searches saved logs). Across daemon restarts, all four runners checkpoint definitions and restore them without replaying side effects, history, permissions, or result IDs. If a runner upgrade invalidates an old checkpoint, Cant fails closed and instructs the agent to run `op="reset"`. Reset and close clear live REPL bindings, history, and workspace pins; private module drafts, room state, published documents, and `ctx/*` frames live separately and survive resets.
 
-On Linux with Rust and Bun 1.4+, `just guest-check` verifies all three guests in isolated workspaces without a running daemon or model login.
+On Linux with Rust and Bun 1.4+, `just guest-check` verifies all four guests in isolated workspaces without a running daemon or model login.
 
 ## Supported agents
 

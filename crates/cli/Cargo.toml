@@ -23,6 +23,10 @@ path = "monty/main.rs"
 name = "cant-janet-runner"
 path = "janet/main.rs"
 
+[[bin]]
+name = "cant-lua-runner"
+path = "lua/main.rs"
+
 [[test]]
 name = "janet_host"
 path = "tests/janet_host.rs"
@@ -32,6 +36,9 @@ name = "monty_host"
 path = "tests/monty_host.rs"
 
 [dependencies]
+regex.workspace = true
+cant-lang-lua = { path = "../lang-lua" }
+cant-lua-vm = { path = "../lua-vm" }
 cant-host = { path = "../host" }
 cant-janet-vm = { path = "../janet-vm" }
 cant-lang-janet = { path = "../lang-janet" }

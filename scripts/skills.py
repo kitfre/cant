@@ -98,6 +98,7 @@ def guide(cant, guest, profile):
 
 def check_content(root, docs, disabled):
     wrong_guest = {
+        "lua": r"```(?:python|scheme)|\bMonty\b|\bfrom cant import\b|\bjobs\.(?:start|output)\b",
         "psychoscript": (r"```(?:python|scheme)|\bMonty\b|\bfrom cant import\b|\broom\.(?:put|setFn|set_fn)\b"
                          r"|\bjobs\.(?:start|output)\b|\b(?:session_id|lease_id|slot_id|expected_version)\b"),
         "monty": r"```scheme|#[tf]\b|#:|\((?:define\b|[\w-]+/|last-result\b|results?\b(?!\.))",

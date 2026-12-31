@@ -65,6 +65,17 @@ pub struct Visible {
     pub name: String,
     pub ty: String,
     pub approx_bytes: u64,
+    pub module: Option<LoadedModule>,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct LoadedModule {
+    pub provenance: String,
+    pub exports: Vec<String>,
+}
+pub struct Module<'a> {
+    pub name: &'a str,
+    pub source: &'a str,
+    pub provenance: &'a str,
 }
 
 /// Dotted Lua name and the exact host path to dispatch.
@@ -130,6 +141,7 @@ enum Op {
     Init,
     Install,
     Mount,
+    Modules,
     Bind,
     Eval,
     EvalJson,
@@ -337,6 +349,23 @@ impl Vm {
         self.fresh = false;
         Ok(())
     }
+    /// Replace available source, without executing or unloading anything.
+    pub fn set_modules(&mut self, modules: &[Module<'_>]) -> Result<(), Error> {
+        check(self.mode == Mode::Live, "modules unavailable")?;
+        let mut data = vec![];
+        for m in modules {
+            check(
+                valid(m.name) && valid(m.provenance) && !m.provenance.contains('\n'),
+                "invalid module",
+            )?;
+            field(&mut data, m.name)?;
+            field(&mut data, m.source)?;
+            field(&mut data, m.provenance)?;
+        }
+        self.control(Op::Modules, &data, &[])?;
+        self.fresh = false;
+        Ok(())
+    }
     pub fn eval(&mut self, source: &str) -> Result<Step, Error> {
         self.eval_with_inputs(source, &Value::Object(Default::default()))
     }
@@ -420,6 +449,14 @@ impl Vm {
         while !data.is_empty() {
             let name = json::text(&mut data).ok_or_else(|| Error("invalid Lua name".into()))?;
             let ty = json::text(&mut data).ok_or_else(|| Error("invalid Lua type".into()))?;
+            let info =
+                json::text(&mut data).ok_or_else(|| Error("invalid module metadata".into()))?;
+            let module = info
+                .split_once('\n')
+                .map(|(provenance, names)| LoadedModule {
+                    provenance: provenance.into(),
+                    exports: names.lines().map(String::from).collect(),
+                });
             let bytes = data
                 .split_off(..8)
                 .and_then(|s| s.try_into().ok())
@@ -427,6 +464,7 @@ impl Vm {
             items.push(Visible {
                 name,
                 ty,
+                module,
                 approx_bytes: u64::from_ne_bytes(bytes),
             });
         }

@@ -17,13 +17,14 @@ const MAX_ENTRIES: usize = 128;
 
 // Both the language directory/extension and recovery guidance belong to the
 // admitted guest, not the daemon's primary language (a Janet host can also run
-// PsychoScript or Monty).
+// PsychoScript, Lua or Monty).
 fn native(language: Language) -> Option<(&'static str, &'static str, &'static str)> {
     let guest = language.guest()?;
     if language.program_format != guest.language().program_format {
         return None;
     }
     Some(match guest {
+        GuestId::Lua => ("lua", "lua", "modules.read"),
         GuestId::Janet => ("janet", "janet", "modules/read"),
         GuestId::Monty => ("python", "py", "modules.read"),
         GuestId::PsychoScript => ("javascript", "js", "cant().modules.read"),

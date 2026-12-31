@@ -505,7 +505,10 @@ impl SessionManager {
                     // A native handle may contain another guest's instructions even
                     // without a room, a prior Cant turn, or a projected seed.
                     let refresh_guest = turns_on_handle == 0
-                        && matches!(syntax, PromptSyntax::Janet | PromptSyntax::PsychoScript);
+                        && matches!(
+                            syntax,
+                            PromptSyntax::Janet | PromptSyntax::PsychoScript | PromptSyntax::Lua
+                        );
                     let effective_prompt = if refresh_guest && channel_id.is_none() {
                         format!("{}\n\n{effective_prompt}", pin_language.repl_guidance())
                     } else {

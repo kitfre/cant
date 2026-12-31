@@ -64,7 +64,7 @@ class InstallRollbackTest(unittest.TestCase):
         self._write_set(self.cand, "new", include_legacy=False, supervised=True)
 
     def _write_set(self, dest: Path, tag: str, *, include_legacy: bool, supervised: bool, smoke_fail: bool = False):
-        names = ["cant", "cant-janet-runner", "cant-monty-runner", "cant-psychoscript-runner"]
+        names = ["cant", "cant-janet-runner", "cant-monty-runner", "cant-lua-runner", "cant-psychoscript-runner"]
         if include_legacy:
             names.append("cant-janet-runner-previous")
         for name in names:

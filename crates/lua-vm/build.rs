@@ -3,7 +3,10 @@ use std::{collections::BTreeSet, env, fs, path::Path};
 
 fn main() {
     let upstream = Path::new("../../third-party/lua");
-    println!("cargo:rerun-if-changed={}", upstream.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        upstream.join("README.md").display()
+    );
     let manifest = fs::read_to_string(upstream.join("README.md")).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&manifest)),
@@ -26,6 +29,7 @@ fn main() {
     for (expected, name) in manifest.lines().filter_map(|s| s.split_once("  ")) {
         assert!(files.remove(name), "missing Lua {name}");
         let path = upstream.join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
         let digest = Sha256::digest(fs::read(&path).unwrap());
         assert_eq!(format!("{digest:x}"), expected, "unexpected Lua {name}");
         if name != "LICENSE" {
@@ -43,7 +47,6 @@ fn main() {
         }
     }
     assert!(files.is_empty(), "unverified Lua files: {files:?}");
-    println!("cargo:rerun-if-changed=.");
     for path in fs::read_dir(".")
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -53,6 +56,7 @@ fn main() {
             path.extension().and_then(|e| e.to_str()),
             Some("c" | "h" | "inc")
         ) {
+            println!("cargo:rerun-if-changed={}", path.display());
             image.update(Sha256::digest(fs::read(path).unwrap()));
         }
     }

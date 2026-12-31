@@ -19,7 +19,7 @@ import tempfile
 import time
 
 REQUIRED = {"cant", "cant-janet-runner", "cant-monty-runner"}
-CANDIDATE = REQUIRED | {"cant-psychoscript-runner"}
+CANDIDATE = REQUIRED | {"cant-lua-runner", "cant-psychoscript-runner"}
 LEGACY_PREVIOUS = (
     "cant-janet-runner-previous",
     "cant-janet-runner-previous-2",
@@ -103,6 +103,8 @@ def validate_candidate(cand_dir: Path, bin_dir: Path, manifest_path: Path | None
 
     present = {p.name for p in cand_dir.iterdir() if p.name in MANAGED}
     require(REQUIRED <= present <= CANDIDATE, f"unexpected candidate binary set: {sorted(present)}")
+    if (bin_dir / "cant-lua-runner").exists():
+        require("cant-lua-runner" in present, "cannot drop installed cant-lua-runner")
     if (bin_dir / "cant-psychoscript-runner").exists():
         require("cant-psychoscript-runner" in present, "cannot drop installed cant-psychoscript-runner")
 
@@ -123,7 +125,7 @@ def validate_candidate(cand_dir: Path, bin_dir: Path, manifest_path: Path | None
         )
         require(expected == cand_hashes, "candidate binary digests do not match manifest")
 
-    # Smoke-check candidate host + sibling Janet runner in an isolated temp dir
+    # Smoke-check candidate host + native Janet and optional Lua siblings in an isolated temp dir
     # before touching bin_dir so any host/runner contract skew fails staging.
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -153,89 +155,94 @@ def validate_candidate(cand_dir: Path, bin_dir: Path, manifest_path: Path | None
         require(res.returncode == 0 and bool(res.stdout.strip()),
                 f"candidate smoke check failed ({res.returncode}): {res.stderr.strip()}")
 
-        sock = tmp_path / "run/smoke.sock"
-        daemon = subprocess.Popen(
-            [str(cand_dir / "cant"), "--socket", str(sock), "daemon"],
-            cwd=tmp,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            deadline = time.monotonic() + 15.0
-            ready = False
-            while time.monotonic() < deadline:
-                if daemon.poll() is not None:
-                    break
-                ping = subprocess.run(
-                    [str(cand_dir / "cant"), "--socket", str(sock), "ping"],
+        guests = ["janet"]
+        if "cant-lua-runner" in present:
+            guests.append("lua")
+        for guest in guests:
+            (tmp_path / "config/cant/config.json").write_text(json.dumps({"language": guest}))
+            sock = tmp_path / "run/smoke.sock"
+            daemon = subprocess.Popen(
+                [str(cand_dir / "cant"), "--socket", str(sock), "daemon"],
+                cwd=tmp,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 15.0
+                ready = False
+                while time.monotonic() < deadline:
+                    if daemon.poll() is not None:
+                        break
+                    ping = subprocess.run(
+                        [str(cand_dir / "cant"), "--socket", str(sock), "ping"],
+                        cwd=tmp,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    if ping.returncode == 0:
+                        ready = True
+                        break
+                    time.sleep(0.05)
+                if not ready:
+                    daemon.terminate()
+                    _, derr = daemon.communicate(timeout=5)
+                    raise ValueError(f"candidate daemon failed smoke startup: {derr.strip()}")
+
+                ev = subprocess.run(
+                    [
+                        str(cand_dir / "cant"),
+                        "--socket",
+                        str(sock),
+                        "repl",
+                        "--session",
+                        "smoke",
+                        "--cwd",
+                        tmp,
+                        "1 + 1" if guest == "lua" else "(+ 1 1)",
+                    ],
                     cwd=tmp,
                     env=env,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=30,
                 )
-                if ping.returncode == 0:
-                    ready = True
-                    break
-                time.sleep(0.05)
-            if not ready:
-                daemon.terminate()
-                _, derr = daemon.communicate(timeout=5)
-                raise ValueError(f"candidate daemon failed smoke startup: {derr.strip()}")
-
-            ev = subprocess.run(
-                [
-                    str(cand_dir / "cant"),
-                    "--socket",
-                    str(sock),
-                    "repl",
-                    "--session",
-                    "smoke",
-                    "--cwd",
-                    tmp,
-                    "(+ 1 1)",
-                ],
-                cwd=tmp,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            combined = f"{ev.stdout}\n{ev.stderr}"
-            require(
-                ev.returncode == 0
-                and "2" in ev.stdout
-                and "lost" not in combined.lower()
-                and "unavailable" not in combined.lower(),
-                f"candidate Janet smoke eval failed ({ev.returncode}): {combined.strip()}",
-            )
-        finally:
-            try:
-                subprocess.run(
-                    [str(cand_dir / "cant"), "--socket", str(sock), "shutdown"],
-                    cwd=tmp,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
+                combined = f"{ev.stdout}\n{ev.stderr}"
+                require(
+                    ev.returncode == 0
+                    and "2" in ev.stdout
+                    and "lost" not in combined.lower()
+                    and "unavailable" not in combined.lower(),
+                    f"candidate {guest} smoke eval failed ({ev.returncode}): {combined.strip()}",
                 )
-            except (OSError, subprocess.SubprocessError):
-                pass
-            if daemon.poll() is None:
-                daemon.terminate()
+            finally:
                 try:
-                    daemon.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    daemon.kill()
-                    daemon.wait(timeout=5)
-            if daemon.stderr is not None:
-                daemon.stderr.close()
+                    subprocess.run(
+                        [str(cand_dir / "cant"), "--socket", str(sock), "shutdown"],
+                        cwd=tmp,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                if daemon.poll() is None:
+                    daemon.terminate()
+                    try:
+                        daemon.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        daemon.kill()
+                        daemon.wait(timeout=5)
+                if daemon.stderr is not None:
+                    daemon.stderr.close()
     return cand_hashes
 
 

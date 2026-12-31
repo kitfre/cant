@@ -21,7 +21,7 @@ import sys
 import tempfile
 
 REQUIRED = {"cant", "cant-janet-runner", "cant-monty-runner"}
-CANDIDATE = REQUIRED | {"cant-psychoscript-runner"}
+CANDIDATE = REQUIRED | {"cant-lua-runner", "cant-psychoscript-runner"}
 LEGACY_PREVIOUS = ("cant-janet-runner-previous", "cant-janet-runner-previous-2",
                    "cant-janet-runner-previous-3", "cant-janet-runner-previous-4")
 MANAGED = CANDIDATE | set(LEGACY_PREVIOUS)

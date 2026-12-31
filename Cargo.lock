@@ -285,14 +285,17 @@ dependencies = [
  "cant-host",
  "cant-janet-vm",
  "cant-lang-janet",
+ "cant-lang-lua",
  "cant-lang-monty",
  "cant-lang-psychoscript",
+ "cant-lua-vm",
  "cant-protocol",
  "clap",
  "libc",
  "monty",
  "monty-alloc",
  "monty-types",
+ "regex",
  "ruff_python_ast",
  "ruff_python_parser",
  "serde",
@@ -356,6 +359,16 @@ dependencies = [
 
 [[package]]
 name = "cant-lang-janet"
+version = "0.1.0"
+dependencies = [
+ "cant-host",
+ "cant-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cant-lang-lua"
 version = "0.1.0"
 dependencies = [
  "cant-host",

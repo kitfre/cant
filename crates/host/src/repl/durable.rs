@@ -576,6 +576,7 @@ impl ReplManager {
                 let backend = match provider.identity().guest() {
                     Some(GuestId::Janet) => cant_protocol::daemon::Backend::Janet,
                     Some(GuestId::PsychoScript) => cant_protocol::daemon::Backend::PsychoScript,
+                    Some(GuestId::Lua) => cant_protocol::daemon::Backend::Lua,
                     Some(GuestId::Monty) => cant_protocol::daemon::Backend::Monty,
                     None => continue,
                 };

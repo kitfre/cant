@@ -515,7 +515,7 @@ async fn explicit_guest_override_and_guest_policy_v1_routing() {
 }
 
 #[tokio::test]
-async fn three_guest_mixed_host_advertises_and_routes_monty() {
+async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
     use crate::config::GuestId;
     use cant_protocol::daemon::{AdapterScope, Backend, WsServerFrame};
     use serde_json::json;
@@ -525,7 +525,12 @@ async fn three_guest_mixed_host_advertises_and_routes_monty() {
     let hub = Arc::new(CommsHub::with_store(store.clone()));
     hub.enable_mixed_backends_with(
         store.backend_policy().unwrap(),
-        vec![Backend::Janet, Backend::PsychoScript, Backend::Monty],
+        vec![
+            Backend::Janet,
+            Backend::PsychoScript,
+            Backend::Monty,
+            Backend::Lua,
+        ],
     );
     let mgr = Arc::new(SessionManager::build_with_languages(
         hub,
@@ -540,7 +545,7 @@ async fn three_guest_mixed_host_advertises_and_routes_monty() {
         Some(store),
         Arc::new(JobManager::new(Default::default())),
         TEST_JANET,
-        vec![TEST_PSYCHOSCRIPT, TEST_MONTY],
+        vec![TEST_PSYCHOSCRIPT, TEST_MONTY, GuestId::Lua.language()],
     ));
     mgr.enable_janet_launches();
     mgr.daemon_socket.set(w.dir.join("fixture.sock")).unwrap();
@@ -553,14 +558,19 @@ async fn three_guest_mixed_host_advertises_and_routes_monty() {
         ..Default::default()
     };
 
-    // Backend settings expose all three guests.
+    // Backend settings expose all four guests.
     let settings = mgr.backend_settings(Some(&w.room), None).unwrap();
     assert_eq!(
         settings.available,
-        vec![Backend::Janet, Backend::PsychoScript, Backend::Monty]
+        vec![
+            Backend::Janet,
+            Backend::PsychoScript,
+            Backend::Monty,
+            Backend::Lua
+        ]
     );
 
-    // Attach guest_policy_v1 adapter and verify it sees all 3 guests and can vote Monty.
+    // Attach guest_policy_v1 adapter and verify it sees all 4 guests and can vote Lua.
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let (session, _) = mgr.adapters.attach(
         "ab-3way".into(),
@@ -580,13 +590,18 @@ async fn three_guest_mixed_host_advertises_and_routes_monty() {
             } => {
                 assert_eq!(
                     available,
-                    vec![Backend::Janet, Backend::PsychoScript, Backend::Monty]
+                    vec![
+                        Backend::Janet,
+                        Backend::PsychoScript,
+                        Backend::Monty,
+                        Backend::Lua
+                    ]
                 );
                 call_id
             }
             other => panic!("expected GuestPolicyV1, got {other:?}"),
         };
-        session.resolve_result(&call_id, true, Some(json!({ "guest": "monty" })), None);
+        session.resolve_result(&call_id, true, Some(json!({ "guest": "lua" })), None);
         (session, rx)
     });
     let voted = mgr
@@ -597,15 +612,23 @@ async fn three_guest_mixed_host_advertises_and_routes_monty() {
     wait_for_status(&mut events, &voted.id, SessionStatus::Idle).await;
     assert_eq!(
         mgr.inner.lock().unwrap().sessions[&voted.id].repl_guest,
-        Some(GuestId::Monty)
+        Some(GuestId::Lua)
     );
 
-    // Pi driver advertises all three guests; explicit guest: Some(Backend::Monty)
+    // Pi driver advertises all four guests; explicit guest: Some(Backend::Monty)
     // wins on agy without calling policy, and rejects codex (Managed::Primary).
     assert_eq!(
         mgr.available_backends_for_driver(InteractiveDriver::Pi),
-        vec![Backend::Janet, Backend::PsychoScript, Backend::Monty]
+        vec![
+            Backend::Janet,
+            Backend::PsychoScript,
+            Backend::Monty,
+            Backend::Lua
+        ]
     );
+    assert!(mgr
+        .available_backends_for_driver(InteractiveDriver::Codex)
+        .contains(&Backend::Lua));
     let explicit_monty = mgr
         .start_with_admission(
             StartSessionOpts {

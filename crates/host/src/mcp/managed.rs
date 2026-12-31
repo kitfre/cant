@@ -1,4 +1,4 @@
-//! A managed PsychoScript MCP process is bound to one launch. Neither the
+//! A managed MCP process is bound to one launch. Neither the
 //! schema hint nor the MCP caller can authorize it; the daemon checks each op.
 use super::*;
 use cant_protocol::daemon::ReplLaunchId;
@@ -37,6 +37,7 @@ impl Target {
         let uuid = uuid::Uuid::parse_str(&launch).map_err(|_| INVALID)?;
         let guest = match required("CANT_REPL_GUEST")?.as_str() {
             "psychoscript" => GuestId::PsychoScript,
+            "lua" => GuestId::Lua,
             "monty" if driver == "agy" => GuestId::Monty,
             _ => return Err(INVALID.into()),
         };
@@ -220,6 +221,23 @@ mod tests {
                 .is_err(),
                 "{key}"
             );
+        }
+        for driver in ["agy", "codex"] {
+            let lua = Target::select(driver, socket, |k| {
+                if k == "CANT_REPL_GUEST" {
+                    Some("lua".into())
+                } else {
+                    launch(k)
+                }
+            })
+            .unwrap();
+            assert_eq!(lua.guest, GuestId::Lua);
+            assert!(lua
+                .scope(&mut json!({"op":"history","language":"lua"}))
+                .is_some());
+            assert!(lua
+                .scope(&mut json!({"op":"history","language":"janet"}))
+                .is_none());
         }
         // Monty managed MCP is accepted for agy and rejected for codex.
         let monty_env = |k: &str| {

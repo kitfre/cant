@@ -5,6 +5,7 @@ members = [
     "crates/host",
     "crates/janet-vm",
     "crates/lua-vm",
+    "crates/lang-lua",
     "crates/lang-janet",
     "crates/lang-monty",
     "crates/lang-psychoscript",

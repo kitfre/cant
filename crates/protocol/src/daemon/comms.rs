@@ -318,6 +318,7 @@ pub enum Backend {
     Janet,
     PsychoScript,
     Monty,
+    Lua,
 }
 
 impl Backend {
@@ -326,6 +327,7 @@ impl Backend {
             Self::Janet => "janet",
             Self::PsychoScript => "psychoscript",
             Self::Monty => "monty",
+            Self::Lua => "lua",
         }
     }
 }

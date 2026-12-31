@@ -40,9 +40,12 @@ static int lookup(lua_State *L, void *key, int i) {
 static int env_index(lua_State *L) {
     return lookup(L, &BASE, 2) || lookup(L, &TOOLS, 2) || lookup(L, &USER, 2);
 }
-static void check_name(lua_State *L, int i) {
+static int valid_name(lua_State *L, int i) {
     Span s = span(L, i);
-    if (!s.n || memchr(s.p, 0, s.n) || lookup(L, &BASE, i) || lookup(L, &TOOLS, i))
+    return s.n && !memchr(s.p, 0, s.n) && !lookup(L, &BASE, i) && !lookup(L, &TOOLS, i);
+}
+static void check_name(lua_State *L,int i) {
+    if (!valid_name(L,i))
         luaL_error(L, "invalid or reserved global name");
 }
 static int env_write(lua_State *L) {
@@ -94,7 +97,7 @@ static int text_load(lua_State *L) {
 static void log_bytes(Vm *v, const char *p, size_t n) {
     if (n > sizeof v->console - v->printed)
         n = sizeof v->console - v->printed;
-    memcpy(v->console + v->printed, p, n);
+    if (n) memcpy(v->console + v->printed, p, n);
     v->printed += n;
 }
 static int capture(lua_State *L) {
@@ -191,8 +194,11 @@ static int json_lib(lua_State *L) {
     lua_setfield(L, -2, "null");
     return 1;
 }
+#include "modules.inc"
 static int cant_lib(lua_State *L) {
     lua_newtable(L);
+    lua_pushboolean(L,0); lua_pushcclosure(L,import_module,1); lua_setfield(L,-2,"import");
+    lua_pushboolean(L,1); lua_pushcclosure(L,import_module,1); lua_setfield(L,-2,"reload");
     lua_pushlightuserdata(L, &NULL_VALUE);
     lua_setfield(L, -2, "null");
     return 1;
@@ -205,6 +211,10 @@ static void initialize(lua_State *L) {
     store(L, &TOOLS);
     lua_newtable(L);
     store(L, &NAMES);
+    candidates(L,(Span){0});
+    lua_pushlightuserdata(L,&MODULE); permanent(L,-1,"#module/info"); lua_pop(L,1);
+    lua_pushlightuserdata(L,&BASE); permanent(L,-1,"#locked"); lua_pop(L,1);
+    lua_pushcfunction(L,readonly); permanent(L,-1,"#readonly"); lua_pop(L,1);
     lua_pushliteral(L, "");
     store(L, &PATHS);
     lua_pushlightuserdata(L, &NULL_VALUE);
@@ -354,6 +364,7 @@ static int resolve(lua_State *L) {
         return luaL_error(L, "tool unavailable");
     }
     Span name = span(L, 1);
+    if (name.n && name.p[name.n-1]=='.') return luaL_error(L,"tool unavailable");
     root(L, &TOOLS);
     while (name.n && lua_istable(L, -1)) {
         push(L, component(&name));

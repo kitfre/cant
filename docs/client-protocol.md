@@ -20,8 +20,13 @@ A trusted local client can install helpers over the daemon socket. Send only the
 {"type":"mount_prelude","name":"demo.card","language":"monty","preview_kinds":["demo.card/v1"],"source":"def _demo__card(label) -> 'preview:Card':\n    return Card({'kind': 'demo.card/v1', 'text': label})\n","exports":[{"name":"demo.card","signature":"demo.card(label)","doc":"Build a labeled card."}]}
 ```
 
+```json
+{"type":"mount_prelude","name":"demo.card","language":"lua","source":"return {card=function(label) return {kind='demo.card/v1', text=label} end}","exports":[{"name":"demo.card","signature":"demo.card(label)","doc":"Build a labeled card."}]}
+```
+
 The host hashes the language, preview kinds, source, and exports, and checks changed source in a fresh runner without host capabilities before saving. This check isn't proof of purity. `prelude_mounted` includes `name`, `sha256`, and `updated`. An unchanged mount skips validation and writing. `{"type":"list_preludes"}` lists the active set including source; `{"type":"unmount_prelude","name":"demo.card"}` removes the active guest's mount, not the other guest's copy.
 
+- Lua initializers return a plain table of functions with exactly the declared names, under one frozen namespace. Keep the helpers stateless. For live calls, capture the resolver with `local resolve = ...` and call `resolve("files.read"){path=p}` inside the function, not during initialization. Room computations cannot use the resolver. Lua returns plain values, not preview views.
 - Keep definition names distinct. Monty exports use a single root per mount and two or three dotted components. Define `demo.card` as `_demo__card` or `demo.panel.draw` as `_demo__panel__draw`, with the public path in both export name and signature. Use plain top-level functions with literal defaults, no decorators or parameter annotations. Private helpers start with `_`, without `__`; `_host`, `_cap_…` and `_cant_…` are reserved. The optional return tag declares a `data:Name` or `preview:Name` wrapper for a dictionary.
 - Republish older unqualified Monty mounts with qualified exports; existing rows stay inert. A changed mount set requires a fresh workspace generation. Switching a name between a mounted export and an adapter requires a fresh generation. Cant reports `catalog_changed` before executing the request; nothing is replayed.
 - Mount names match `[a-z][a-z0-9._-]{0,63}`. Limits: 64 KiB of source, 8 preview kinds, and 128 documented exports per mount; 32 mounts and 512 KiB of encoded JSON per active set. Use `search` and `describe` to discover exports. Don't assume client helpers exist on a standalone daemon.

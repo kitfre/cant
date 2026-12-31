@@ -6,14 +6,14 @@ const MAX_NAME_BYTES: usize = 128;
 pub(super) fn names<'a>(guest: GuestId, bindings: impl Iterator<Item = &'a str>) -> Vec<String> {
     let separator = match guest {
         GuestId::Janet => '/',
-        GuestId::Monty | GuestId::PsychoScript => '.',
+        GuestId::Lua | GuestId::Monty | GuestId::PsychoScript => '.',
     };
     let identifier = |part: &str| {
         !part.is_empty()
             && part.bytes().enumerate().all(|(i, b)| {
                 b.is_ascii_alphabetic()
                     || b == b'_'
-                    || (b == b'$' && guest != GuestId::Monty)
+                    || (b == b'$' && !matches!(guest, GuestId::Monty | GuestId::Lua))
                     || (i > 0 && (b.is_ascii_digit() || (b == b'-' && guest == GuestId::Janet)))
             })
     };

@@ -1993,6 +1993,7 @@ impl SessionManager {
             Backend::Janet => GuestId::Janet,
             Backend::PsychoScript => GuestId::PsychoScript,
             Backend::Monty => GuestId::Monty,
+            Backend::Lua => GuestId::Lua,
         }
     }
 
@@ -2006,6 +2007,7 @@ impl SessionManager {
                 "janet" => Backend::Janet,
                 "psychoscript" => Backend::PsychoScript,
                 "monty" => Backend::Monty,
+                "lua" => Backend::Lua,
                 _ => continue,
             };
             if !out.contains(&backend) {
@@ -2083,6 +2085,7 @@ impl SessionManager {
             (None, Some(Backend::Janet)) => GuestId::Janet,
             (None, Some(Backend::PsychoScript)) => GuestId::PsychoScript,
             (None, Some(Backend::Monty)) => GuestId::Monty,
+            (None, Some(Backend::Lua)) => GuestId::Lua,
             (None, None) => self.language.id.parse().map_err(str::to_owned)?,
         };
         self.check_janet_start(opts, driver, guest)?;

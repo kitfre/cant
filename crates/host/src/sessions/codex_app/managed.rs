@@ -1,4 +1,4 @@
-//! Process-local MCP registration for managed PsychoScript threads.
+//! Process-local MCP registration for managed guest threads.
 use serde_json::{json, Value};
 use tokio::process::Command;
 

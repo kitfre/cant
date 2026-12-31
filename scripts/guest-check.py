@@ -25,7 +25,7 @@ def main():
         run("bun", "run", "build", cwd=RUNNER)
         run(sys.executable, "-I", "scripts/test-skill-examples.py", "--cant", "target/debug/cant",
             "--check-runtime")
-        run("cargo", "test", *cargo, "--test", "guest_catalog", "--test", "psychoscript_host",
+        run("cargo", "test", *cargo, "--test", "guest_catalog", "--test", "lua_host", "--test", "eval_script", "--test", "psychoscript_host",
             "--test", "psychoscript_mcp", "--", "--include-ignored")
 
 

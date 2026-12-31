@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Guest IDs supported by this release. Use ping for the guests enabled on a daemon.
-pub const SUPPORTED_GUEST_LANGUAGES: &[&str] = &["janet", "monty", "psychoscript"];
+pub const SUPPORTED_GUEST_LANGUAGES: &[&str] = &["janet", "monty", "psychoscript", "lua"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

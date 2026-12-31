@@ -65,6 +65,15 @@ CELLS = {
         receive='channels.join("#orchard")\nroom.get("room/sample", channel="#orchard")',
         cold='saved + ":" + files.read("sample").text',
     ),
+    "lua": dict(
+        seed='files.write{path="sample", content="seed"}; saved = files.read{path="sample"}.text; return saved',
+        start='task = background.start{script="cat", args={"sample"}, notify="off"}',
+        status='jobs.tail{id=task.id}.status',
+        output='jobs.tail{id=task.id}.output',
+        publish='channels.open{name="orchard"}; room.set{name="room/sample", value=saved, channel="#orchard", basedOn=0}',
+        receive='channels.join{channel="#orchard"}; return room.get{key="room/sample", channel="#orchard"}',
+        cold='saved .. ":" .. files.read{path="sample"}.text',
+    ),
     "psychoscript": dict(
         seed='cant().files.write({path:"sample", content:"seed"}); '
              'const saved = cant().files.read({path:"sample"}).text; saved',
@@ -149,7 +158,7 @@ def exercise(cant, guest, work, check_runtime):
 
     # Use only these read-only sections. Other examples send messages or start jobs.
     guide = ROOT / "skills/repl/references" / guest
-    readme = ROOT / "README.md"
+    readme = ROOT / "docs/walkthrough.md"
     protocol = ROOT / "docs/client-protocol.md"
     monty = guest == "monty"
     try:
@@ -166,13 +175,31 @@ def exercise(cant, guest, work, check_runtime):
             names = ["agents.start", "jobs.start", "web.search", "jobs.list"]
             if guest == "janet":
                 names = [name.replace(".", "/") for name in names]
-            elif guest == "psychoscript":
+            elif guest in ("lua", "psychoscript"):
                 names[1] = "background.start"
             for name, visible in zip(names, [False, profile == "codex", profile == "codex", True]):
                 reply = submit(dict(op="describe", name=name), profile, disabled)
                 found = reply.get("status") == "ok" and reply["rawValue"]["kind"] != "missing"
                 assert found == visible, (profile, name, reply)
 
+        if guest == "lua":
+            code, = fences(guide / "index.md", "lua", "Read a few lines")
+            assert "## Install" in evaluate(code)["preview"]
+            assert request(dict(op="describe", name="files.read"))["capability"]["apiPath"] == "files.read"
+            mounts = map(json.loads, fences(protocol, "json", "Client-mounted helpers and previews"))
+            mount, = [m for m in mounts if m["language"] == guest]
+            assert rpc(path, **mount)["type"] == "prelude_mounted"
+            expected = {"kind": "demo.card/v1", "text": "North"}
+            result = request(dict(op="eval", code='card=demo.card; return card("North")'), "helpers")
+            assert result["value"] == expected and "view" not in result, result
+            run(cant, "shutdown")
+            run(cant, "ping")
+            assert request(dict(op="eval", code='card("North")'), "helpers")["value"] == expected
+            payload = dict(language=guest, source="function(s) return demo.card(s.label) end",
+                           state={"label": "North"}, preludes=rpc(path, type="list_preludes")["preludes"])
+            assert json.loads(run(runner, "--room-compute", data=json.dumps(payload).encode())) == expected
+            print("lua: skill examples, profile discovery, cold mount and one-shot compute passed")
+            return
         if guest == "psychoscript":
             examples = fences(guide / "index.md", "json", "Start small")
             search, describe, read = map(json.loads, examples)
@@ -256,7 +283,7 @@ def main():
             guests = [entry["id"] for entry in catalog["guests"]]
             assert set(guests) == CELLS.keys(), ("runtime fixtures differ from catalog", guests, list(CELLS))
         else:
-            guests = ["janet", "monty"]
+            guests = ["janet", "monty", "lua"]
             if args.with_psychoscript:
                 guests.append("psychoscript")
         for guest in guests:

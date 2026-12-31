@@ -73,9 +73,11 @@ export async function installManaged(pi: ExtensionAPI, client: ManagedClient, ex
 	const name = MANAGED_NAMES[client.guest];
 	const fileReader = client.guest === "janet"
 		? /\bfiles\/read\b/.test(info.description) && GUESTS.janet.reader
-		: client.guest === "monty"
-			? /\bfiles\.read\b/.test(info.description) && 'files.read("/absolute/path/SKILL.md")["text"]'
-			: /\bcant\(\)\.files\.read\(/.test(info.description) && 'cant().files.read({path: "/absolute/path/SKILL.md"}).text';
+		: client.guest === "lua"
+			? /\bfiles\.read\b/.test(info.description) && 'files.read{path="/absolute/path/SKILL.md"}.text'
+			: client.guest === "monty"
+				? /\bfiles\.read\b/.test(info.description) && 'files.read("/absolute/path/SKILL.md")["text"]'
+				: /\bcant\(\)\.files\.read\(/.test(info.description) && 'cant().files.read({path: "/absolute/path/SKILL.md"}).text';
 	const parameters = replParameters(info);
 	const schema = JSON.stringify(parameters);
 	let conversation: { id: string; file: string; codemode: boolean } | undefined;

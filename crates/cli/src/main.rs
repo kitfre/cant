@@ -205,7 +205,7 @@ enum Commands {
         /// Working directory for file/process capabilities (default: current dir)
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Guest language to run (janet, monty, or psychoscript on a mixed-guest daemon)
+        /// Guest language to run (janet, lua, monty, or psychoscript on a mixed-guest daemon)
         #[arg(long, value_name = guest::LANGUAGES.as_str(), value_parser = guest::parse)]
         language: Option<GuestId>,
         /// Evaluate one-shot code via EvalScript (no workspace/checkpoint; prints JSON)
@@ -666,17 +666,22 @@ async fn run(cli: Cli) -> Result<(), String> {
                 || !guest::monty_override();
             // A partial managed bridge must not fall through to a hook or a
             // standalone session. Only the daemon can authorize the launch.
-            let js_bridge = std::env::var_os("CANT_MCP_CWD").is_some()
+            let managed_bridge = std::env::var_os("CANT_MCP_CWD").is_some()
                 || std::env::var_os("CANT_REPL_GUEST").is_some();
             let target = match (configured, driver.as_deref(), session) {
-                (GuestId::Janet, Some(driver @ ("agy" | "codex")), None) if js_bridge => {
+                (GuestId::Janet | GuestId::Lua, Some(driver @ ("agy" | "codex")), None)
+                    if managed_bridge =>
+                {
                     let target = McpTarget::managed_guest(driver, &socket)?;
-                    if language.is_some_and(|id| Some(id) != target.managed_guest_id()) {
+                    if (configured == GuestId::Lua
+                        && target.managed_guest_id() != Some(GuestId::Lua))
+                        || language.is_some_and(|id| Some(id) != target.managed_guest_id())
+                    {
                         return Err("Managed MCP language differs from launch guest".into());
                     }
                     target
                 }
-                (GuestId::Monty, Some("agy"), None) if js_bridge => {
+                (GuestId::Monty, Some("agy"), None) if managed_bridge => {
                     let target = McpTarget::managed_guest("agy", &socket)?;
                     if target.managed_guest_id() != Some(GuestId::Monty)
                         || language.is_some_and(|id| id != GuestId::Monty)
@@ -685,7 +690,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     }
                     target
                 }
-                _ if js_bridge => return Err("Invalid managed MCP target".into()),
+                _ if managed_bridge => return Err("Invalid managed MCP target".into()),
                 (guest @ (GuestId::Janet | GuestId::Monty), Some("agy"), None) if use_agy => {
                     if guest == GuestId::Janet {
                         cfg.require_full_config(GuestId::Janet)?;

@@ -82,7 +82,9 @@ impl AgyInteractiveProcess {
         // Both MCP routes need the session key, not ACP's normalized path.
         if matches!(
             env.repl_guest,
-            crate::config::GuestId::PsychoScript | crate::config::GuestId::Monty
+            crate::config::GuestId::PsychoScript
+                | crate::config::GuestId::Monty
+                | crate::config::GuestId::Lua
         ) {
             env.apply_managed_mcp(&mut cmd, cwd);
         } else if env.launch.is_some() {
@@ -1165,7 +1167,7 @@ fn parse_permission_request(
 #[cfg(test)]
 #[tokio::test]
 async fn agy_exports_only_the_stamped_guests_mcp_route() {
-    use crate::config::GuestId::{Janet, Monty, PsychoScript};
+    use crate::config::GuestId::{Janet, Lua, Monty, PsychoScript};
     use cant_protocol::daemon::ReplLaunchId;
 
     let script = r#"printf '%s|%s|%s' "${CANT_REPL_GUEST-unset}" "${CANT_MCP_CWD-unset}" "${CANT_AGY_CWD-unset}" > route"#;
@@ -1174,6 +1176,8 @@ async fn agy_exports_only_the_stamped_guests_mcp_route() {
         prefix_args: vec!["-c".into(), script.into()],
     };
     for (repl_guest, stamped) in [
+        (Lua, true),
+        (Lua, false),
         (PsychoScript, true),
         (PsychoScript, false),
         (Janet, true),
@@ -1202,6 +1206,7 @@ async fn agy_exports_only_the_stamped_guests_mcp_route() {
         let expected = match (repl_guest, stamped) {
             (_, false) => "unset|unset|unset".to_owned(),
             (PsychoScript, true) => format!("psychoscript|{}|unset", cwd.display()),
+            (Lua, true) => format!("lua|{}|unset", cwd.display()),
             (Monty, true) => format!("monty|{}|unset", cwd.display()),
             (Janet, true) => format!("unset|unset|{}", cwd.display()),
         };

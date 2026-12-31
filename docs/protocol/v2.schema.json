@@ -19,7 +19,8 @@
       "enum": [
         "janet",
         "psychoscript",
-        "monty"
+        "monty",
+        "lua"
       ],
       "type": "string"
     },

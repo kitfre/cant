@@ -46,7 +46,7 @@ impl Registry {
             // Never publish a subset or let a failed load match an empty image.
             // Valid-hash pre-upgrade flat Monty rows stay inert until republished.
             let checked = rows.and_then(|mut rows| {
-                if names == MountNames::Qualified {
+                if names == MountNames::Qualified && language.id == "monty" {
                     rows.retain(|row| !is_historical_flat_monty_row(row, language));
                 }
                 validate_mounts(language, &rows).map(|()| rows)
@@ -201,6 +201,19 @@ fn validate(p: &MountedPrelude, language: Language) -> Result<String, String> {
             .exports
             .first()
             .and_then(|e| policy.globals(&e.name).next());
+        if language.id == "lua"
+            && (root.is_none()
+                || p.exports.iter().any(|e| {
+                    !policy.valid_export(&e.name)
+                        || e.name
+                            .split_once('.')
+                            .is_none_or(|(r, k)| Some(r) != root || k.contains('.'))
+                }))
+        {
+            return Err(
+                "Lua preludes require namespace.function exports under one namespace".into(),
+            );
+        }
         if root.is_none()
             || p.exports
                 .iter()

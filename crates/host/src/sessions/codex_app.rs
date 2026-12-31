@@ -81,13 +81,16 @@ impl CodexAppProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         env.apply_to(&mut cmd);
-        let managed_cant =
-            if env.launch.is_some() && env.repl_guest == crate::config::GuestId::PsychoScript {
-                env.apply_managed_mcp(&mut cmd, cwd);
-                Some(managed::configure(&mut cmd)?)
-            } else {
-                None
-            };
+        let managed_cant = if env.launch.is_some()
+            && matches!(
+                env.repl_guest,
+                crate::config::GuestId::PsychoScript | crate::config::GuestId::Lua
+            ) {
+            env.apply_managed_mcp(&mut cmd, cwd);
+            Some(managed::configure(&mut cmd)?)
+        } else {
+            None
+        };
         #[cfg(unix)]
         cmd.process_group(0);
 

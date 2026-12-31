@@ -44,6 +44,18 @@ fn every_guest_projects_the_whole_catalog() {
                 "Janet",
                 janet,
             ),
+            GuestId::Lua => check_catalog(
+                &cant_lang_lua::LuaLanguage::with_runner("cant-lua-runner".into()),
+                "Lua",
+                |snapshot, entries| {
+                    let rows = cant_lang_lua::validate_snapshot(&snapshot).unwrap();
+                    for (row, entry) in rows.iter().zip(entries) {
+                        assert_eq!(row.name, entry.name);
+                        assert_eq!(row.signature, entry.signature);
+                        assert_eq!(row.path, entry.meta.api_path);
+                    }
+                },
+            ),
             GuestId::Monty => check_catalog(&MontyLanguage::default(), "Python", monty),
             GuestId::PsychoScript => check_catalog(
                 &PsychoScriptLanguage::with_runner("cant-psychoscript-runner".into()),
@@ -103,6 +115,10 @@ fn check_catalog(
         match language {
             "Janet" => assert!(save.starts_with("(modules/save name source based-on)")),
             "Python" => assert!(save.starts_with("modules.save(name, source, based_on)")),
+            "Lua" => {
+                assert!(save.starts_with("modules.save({") && save.contains("basedOn"));
+                assert_eq!(signature("list"), "modules.list()");
+            }
             "JavaScript" => {
                 assert!(save.starts_with("cant().modules.save({") && save.contains("basedOn"));
                 assert_eq!(signature("list"), "cant().modules.list()");

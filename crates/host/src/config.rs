@@ -14,11 +14,12 @@ pub enum GuestId {
     Janet,
     Monty,
     PsychoScript,
+    Lua,
 }
 
 impl GuestId {
-    pub const ALL: [Self; 3] = [Self::Janet, Self::Monty, Self::PsychoScript];
-    const EXPECTED: &'static str = "expected 'janet', 'monty' or 'psychoscript'";
+    pub const ALL: [Self; 4] = [Self::Janet, Self::Monty, Self::PsychoScript, Self::Lua];
+    const EXPECTED: &'static str = "expected 'janet', 'monty', 'psychoscript' or 'lua'";
 
     pub const fn as_str(self) -> &'static str {
         self.language().id
@@ -30,7 +31,7 @@ impl GuestId {
 
     pub fn requires_checkpoints(self) -> bool {
         match self {
-            Self::Janet | Self::PsychoScript => true,
+            Self::Janet | Self::PsychoScript | Self::Lua => true,
             Self::Monty => false,
         }
     }

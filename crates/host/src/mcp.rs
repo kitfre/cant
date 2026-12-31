@@ -112,6 +112,7 @@ impl GuestPin {
         }
         let want = match expected {
             GuestId::Janet => cant_protocol::daemon::Backend::Janet,
+            GuestId::Lua => cant_protocol::daemon::Backend::Lua,
             GuestId::Monty => cant_protocol::daemon::Backend::Monty,
             GuestId::PsychoScript => cant_protocol::daemon::Backend::PsychoScript,
         };
@@ -225,7 +226,7 @@ fn reject_managed_hints() -> Result<(), String> {
 
 fn check_mcp_guest(guest: GuestId) -> Result<(), String> {
     match guest {
-        GuestId::Janet | GuestId::Monty => Ok(()),
+        GuestId::Lua | GuestId::Janet | GuestId::Monty => Ok(()),
         GuestId::PsychoScript => Err("PsychoScript MCP requires a managed launch.".into()),
     }
 }
@@ -276,6 +277,9 @@ impl McpTarget {
                 guest,
                 Direct::new(sid)?,
             )?))),
+            (GuestId::Lua, None, None) | (_, Some(GuestId::Lua), None) => {
+                Err("Lua MCP requires an explicit --session.".into())
+            }
             (_, Some(GuestId::Janet), None) => {
                 Err("Janet MCP requires an explicit --session.".into())
             }

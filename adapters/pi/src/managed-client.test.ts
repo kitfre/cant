@@ -216,23 +216,28 @@ test("bounded startup, private metadata, all operations stamped, split UTF-8 and
 	assert.deepEqual(seen, ["ping", "tool_info", "ping", "attach_managed_v1", ...requests.map(() => "repl_managed_v1")]);
 });
 
-test("PsychoScript uses primary ping, static guest metadata, and a pinned key after attach", async t => {
-	const { client, attach, next } = await fixture(t, "psychoscript");
-	const { socket, ack, done } = await attach();
-	socket.write(wsAck(ack));
-	await done;
-	const request = { op: "eval", code: "cant().files.read({path: 'README.md'}).text" } as const;
-	const pending = client.repl(request, signal);
-	const call = await next("repl_managed_v1");
-	assert.deepEqual(call.message, {
-		type: "repl_managed_v1", launch, key: { sessionId, cwd, language: "psychoscript", workerDriver: "pi" }, request,
+for (const [guest, code] of [
+	["psychoscript", "cant().files.read({path: 'README.md'}).text"],
+	["lua", "files.read{path='README.md'}.text"],
+] as const) {
+	test(`${guest} uses primary ping, static guest metadata, and a pinned key after attach`, async t => {
+		const { client, attach, next } = await fixture(t, guest);
+		const { socket, ack, done } = await attach();
+		socket.write(wsAck(ack));
+		await done;
+		const request = { op: "eval", code } as const;
+		const pending = client.repl(request, signal);
+		const call = await next("repl_managed_v1");
+		assert.deepEqual(call.message, {
+			type: "repl_managed_v1", launch, key: { sessionId, cwd, language: guest, workerDriver: "pi" }, request,
+		});
+		call.socket.write(httpReply(response));
+		await pending;
 	});
-	call.socket.write(httpReply(response));
-	await pending;
-});
+}
 
 test("a guest mismatch or ambiguous schema retires the launch before attachment", async t => {
-	for (const guest of ["janet", "psychoscript"] as const) {
+	for (const guest of ["janet", "psychoscript", "lua"] as const) {
 		const other = guest === "janet" ? "psychoscript" : "janet";
 		for (const advertised of [[other], [guest, other], [guest, guest]]) {
 			const { client, next, seen } = await fixture(t, guest);

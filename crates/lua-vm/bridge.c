@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 
 #include "lua.h"
 #include "lauxlib.h"
@@ -31,7 +32,7 @@ typedef struct {
     Span data, info, console;
     int status;
 } Report;
-enum { INIT, INSTALL, MOUNT, BIND, EVAL, EVAL_JSON, RESUME, DENY, COMPUTE, INSPECT, SAVE, RESTORE };
+enum { INIT, INSTALL, MOUNT, MODULES, BIND, EVAL, EVAL_JSON, RESUME, DENY, COMPUTE, INSPECT, SAVE, RESTORE };
 enum { OK, CALL, FAILED, BYTES, NODES, SLOTS, DEPTH, DEFS, UNSUPPORTED, INVALID, PREVIEW };
 extern Span cant_lua_json(void *scratch, Span input, int encode);
 extern int cant_lua_cancelled(const void *flag);
@@ -362,6 +363,7 @@ static int run(lua_State *L) {
             sort_permanents(L);
         }
         break;
+    case MODULES: candidates(L,q->a); break;
     case BIND:
         root(L, &USER);
         push(L, q->a);

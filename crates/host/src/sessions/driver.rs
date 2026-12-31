@@ -283,7 +283,9 @@ impl InteractiveSpawnEnv {
         if self.launch.is_some()
             && matches!(
                 self.repl_guest,
-                crate::config::GuestId::PsychoScript | crate::config::GuestId::Monty
+                crate::config::GuestId::PsychoScript
+                    | crate::config::GuestId::Monty
+                    | crate::config::GuestId::Lua
             )
         {
             cmd.env("CANT_MCP_CWD", cwd)

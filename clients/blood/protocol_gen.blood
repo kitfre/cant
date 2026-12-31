@@ -23,6 +23,7 @@ pub enum Backend {
     @std.Json(rename: "janet") Janet,
     @std.Json(rename: "psychoscript") Psychoscript,
     @std.Json(rename: "monty") Monty,
+    @std.Json(rename: "lua") Lua,
 }
 
 pub enum BackendChange {

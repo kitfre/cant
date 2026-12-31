@@ -56,13 +56,14 @@ impl GuestId {
     /// Spell a discovery name as a callable expression, without arguments.
     pub fn callable(self, binding: &str) -> String {
         match self {
-            Self::Janet | Self::Monty => binding.to_owned(),
+            Self::Janet | Self::Monty | Self::Lua => binding.to_owned(),
             Self::PsychoScript => format!("cant().{binding}"),
         }
     }
 
     pub const fn language(self) -> Language {
         let (id, name, program_format) = match self {
+            Self::Lua => ("lua", "Lua", "lua"),
             Self::Janet => ("janet", "Janet", "janet"),
             Self::Monty => ("monty", "Monty", "python"),
             Self::PsychoScript => ("psychoscript", "PsychoScript", "javascript"),
@@ -161,6 +162,14 @@ impl Language {
                 presentation: Presentation::AtomicView,
                 syntax: PromptSyntax::Janet,
             },
+            Some(GuestId::Lua) => Integration {
+                managed: Managed::Primary,
+                exposure: Exposure::LaunchOnly,
+                calls: HostCalls::PathOnly,
+                execution: Execution::Shared(MountNames::Qualified),
+                presentation: Presentation::Plain,
+                syntax: PromptSyntax::Lua,
+            },
             Some(GuestId::Monty) => Integration {
                 managed: Managed::Primary,
                 exposure: Exposure::SessionId,
@@ -189,6 +198,9 @@ impl Language {
     }
 
     pub(crate) fn check_managed_driver(self, driver: &str) -> Result<(), String> {
+        if self.guest() == Some(GuestId::Lua) && driver == "codex" {
+            return Ok(());
+        }
         let expected = match (self.integration().managed, driver) {
             (Managed::Primary | Managed::MixedOnly, "pi" | "agy")
             | (Managed::MixedOnly, "codex") => return Ok(()),
@@ -237,6 +249,7 @@ impl Language {
                 "channel",
                 r#"Use "pi" or "agy"; "codex" requires a PsychoScript destination room."#,
             )),
+            PromptSyntax::Lua => Some(("channel", r#"Use "pi", "agy" or "codex"."#)),
             PromptSyntax::Monty | PromptSyntax::Neutral => None,
         }
     }
@@ -251,6 +264,9 @@ impl Language {
                  - For scoped skills, use {list} and {read}. For explicitly enabled package skills, read the supplied SKILL.md and its references with `cant().files.read({{path}}).text`. \
                  If `cant-repl` is enabled, follow only its PsychoScript guide. Never bypass a disabled, conflicting or unavailable skill."
             );
+        }
+        if syntax == PromptSyntax::Lua {
+            return format!("- Active REPL: Lua 5.4. Use op=search and op=describe. Call files.read{{path=\"README.md\"}}; look up tools anew inside functions. For skills use {list} and {read}. Follow only the Lua guide when enabled.");
         }
         if syntax == PromptSyntax::Monty {
             return format!(
@@ -273,6 +289,7 @@ impl Language {
                 "- Shared Room Env: use `cant().room.list({{}})`, `cant().room.get`, `cant().room.set` and `cant().room.watch`. Recheck stale reads before acting.\n{}",
                 self.repl_guidance()
             ),
+            PromptSyntax::Lua => "room.set, room.get and room.watch with wire-key tables",
             PromptSyntax::Monty => "`room.set`, `room.set_fn`, `room.get` and `room.watch`",
             PromptSyntax::Janet => return format!(
                 "- Shared Room Env: see `(doc \"room/\")`. Use `(room/list)`, `room/get`, `room/watch`, `room/put` and `room/publish-fn` (`:based-on` for guarded writes). \
@@ -292,6 +309,7 @@ impl Language {
 
     pub(crate) fn recovery_guidance(self) -> String {
         let (frame, log) = match self.prompt_syntax() {
+            PromptSyntax::Lua => ("ctx.frame{id=...}", "ctx.log{}"),
             PromptSyntax::Monty => ("ctx.frame(frame_id)", "ctx.log()"),
             PromptSyntax::Janet => ("(ctx/frame \"<id>\")", "(ctx/log)"),
             PromptSyntax::PsychoScript => {
@@ -314,6 +332,7 @@ pub(crate) enum PromptSyntax {
     Monty,
     Janet,
     PsychoScript,
+    Lua,
     Neutral,
 }
 
@@ -321,7 +340,7 @@ impl PromptSyntax {
     pub(crate) fn room_list(self) -> &'static str {
         match self {
             Self::Janet => "`(room/list)`",
-            Self::Monty => "`room.list()`",
+            Self::Monty | Self::Lua => "`room.list()`",
             Self::PsychoScript => "`cant().room.list({})`",
             Self::Neutral => "the room binding list",
         }
@@ -330,7 +349,7 @@ impl PromptSyntax {
     pub(crate) fn channel_send(self) -> &'static str {
         match self {
             Self::Janet => "channels/send",
-            Self::Monty => "channels.send",
+            Self::Monty | Self::Lua => "channels.send",
             Self::PsychoScript => "cant().channels.send",
             Self::Neutral => "channel messaging",
         }
@@ -338,6 +357,7 @@ impl PromptSyntax {
 
     pub(crate) fn skill_calls(self) -> (&'static str, &'static str) {
         match self {
+            Self::Lua => ("skills.read{name=\"<name>\"}.markdown", "skills.list{}"),
             Self::Monty => ("`skills.read(\"<name>\")`", "`skills.list()`"),
             Self::Janet => (
                 "`(get (skills/read \"<name>\") :markdown)`",

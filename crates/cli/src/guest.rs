@@ -5,6 +5,7 @@ use cant_host::language::{BindingPlan, GuestLanguage};
 use cant_host::runner_process::RunnerExecutable;
 use cant_host::store::StateStore;
 use cant_lang_janet::JanetLanguage;
+use cant_lang_lua::LuaLanguage;
 use cant_lang_monty::MontyLanguage;
 use cant_lang_psychoscript::PsychoScriptLanguage;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,7 @@ pub(super) fn monty_override() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LaunchPlan {
     Janet,
+    Lua,
     PsychoScript,
     DurableMonty,
     EphemeralMonty,
@@ -60,6 +62,7 @@ pub(super) enum LaunchPlan {
 impl LaunchPlan {
     pub(super) fn resolve(id: GuestId, cfg: &CantConfig, socket: &Path) -> Self {
         match id {
+            GuestId::Lua => Self::Lua,
             GuestId::Janet => Self::Janet,
             GuestId::PsychoScript => Self::PsychoScript,
             GuestId::Monty => {
@@ -78,7 +81,10 @@ impl LaunchPlan {
     }
 
     pub(super) fn checkpoints(self) -> bool {
-        matches!(self, Self::Janet | Self::DurableMonty | Self::PsychoScript)
+        matches!(
+            self,
+            Self::Janet | Self::Lua | Self::DurableMonty | Self::PsychoScript
+        )
     }
 
     pub(super) fn supports_workers(self) -> bool {
@@ -92,6 +98,7 @@ impl LaunchPlan {
 
 fn provider(id: GuestId, runner: RunnerExecutable) -> Arc<dyn GuestLanguage> {
     match id {
+        GuestId::Lua => Arc::new(LuaLanguage::with_runner(runner)),
         GuestId::Janet => Arc::new(JanetLanguage::with_runner(runner)),
         GuestId::Monty => Arc::new(MontyLanguage::with_runner(runner)),
         GuestId::PsychoScript => Arc::new(PsychoScriptLanguage::with_runner(runner)),
@@ -137,6 +144,7 @@ impl Package<'_> {
 
     pub(super) fn pinned(&self, id: GuestId) -> Result<Arc<dyn GuestLanguage>, String> {
         let runner = match id {
+            GuestId::Lua => RunnerExecutable::pin_sibling_lua(&self.exe)?,
             GuestId::Janet => RunnerExecutable::pin_sibling_janet(&self.exe, self.janet_pin)?,
             GuestId::Monty => RunnerExecutable::pin_sibling_monty(
                 &self.exe,
@@ -159,6 +167,11 @@ impl Package<'_> {
                 .is_some_and(|p| p.exists());
             if has_sibling_monty || option_env!("CANT_BUILD_MONTY_SHA256").is_some() {
                 additional.push(self.pinned(GuestId::Monty)?);
+            }
+            if self.exe.with_file_name("cant-lua-runner").exists()
+                || option_env!("CANT_BUILD_LUA_SHA256").is_some()
+            {
+                additional.push(self.pinned(GuestId::Lua)?);
             }
             Ok(Prepared::Mixed {
                 primary,
@@ -196,6 +209,7 @@ impl Destination {
         {
             let guest = match plan {
                 LaunchPlan::Janet => "Janet",
+                LaunchPlan::Lua => "Lua",
                 LaunchPlan::PsychoScript => "PsychoScript",
                 _ => "durable Monty",
             };
@@ -213,11 +227,14 @@ impl Destination {
             if id.as_ref().is_some_and(|id| id.trim().is_empty()) {
                 return Err("Expected a nonblank --workspace-id".into());
             }
-            if matches!(plan, LaunchPlan::Janet | LaunchPlan::DurableMonty) {
+            if matches!(
+                plan,
+                LaunchPlan::Janet | LaunchPlan::Lua | LaunchPlan::DurableMonty
+            ) {
                 cant_host::mcp::Direct::check_environment()?;
-                if plan == LaunchPlan::Janet && id.is_none() {
+                if matches!(plan, LaunchPlan::Janet | LaunchPlan::Lua) && id.is_none() {
                     return Err(
-                        "Janet --attach requires --workspace-id from `cant workspaces`".into(),
+                        "Durable --attach requires --workspace-id from `cant workspaces`".into(),
                     );
                 }
             }
@@ -228,7 +245,10 @@ impl Destination {
         }
         let session = session.unwrap_or_else(|| "cli".into());
         let cwd = cwd.or_else(|| std::env::current_dir().ok());
-        if matches!(plan, LaunchPlan::Janet | LaunchPlan::PsychoScript) {
+        if matches!(
+            plan,
+            LaunchPlan::Janet | LaunchPlan::Lua | LaunchPlan::PsychoScript
+        ) {
             let session = cant_host::mcp::Direct::new(session)?.into_session_id();
             let cwd = cwd
                 .filter(|dir| dir.is_absolute() && dir.is_dir())

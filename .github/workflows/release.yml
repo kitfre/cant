@@ -34,16 +34,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --locked -p cant --bin cant-janet-runner --bin cant-monty-runner
+          cargo build --release --locked -p cant --bin cant-janet-runner --bin cant-monty-runner --bin cant-lua-runner
           if command -v sha256sum >/dev/null 2>&1; then
             JANET_SHA=$(sha256sum target/release/cant-janet-runner | awk '{print $1}')
             MONTY_SHA=$(sha256sum target/release/cant-monty-runner | awk '{print $1}')
+            LUA_SHA=$(sha256sum target/release/cant-lua-runner | awk '{print $1}')
           else
             JANET_SHA=$(shasum -a 256 target/release/cant-janet-runner | awk '{print $1}')
             MONTY_SHA=$(shasum -a 256 target/release/cant-monty-runner | awk '{print $1}')
+            LUA_SHA=$(shasum -a 256 target/release/cant-lua-runner | awk '{print $1}')
           fi
           CANT_BUILD_JANET_SHA256="$JANET_SHA" \
           CANT_BUILD_MONTY_SHA256="$MONTY_SHA" \
+          CANT_BUILD_LUA_SHA256="$LUA_SHA" \
             cargo build --release --locked -p cant --bin cant
           ./target/release/cant --version
       - name: Package release tarball
@@ -55,9 +58,10 @@ jobs:
           set -euo pipefail
           NAME="cant-${TAG}-${TARGET}"
           STAGE="${RUNNER_TEMP}/${NAME}"
-          mkdir -p "$STAGE/third-party/janet" "$STAGE/third-party/monty/stdlib"
-          cp target/release/cant target/release/cant-janet-runner target/release/cant-monty-runner "$STAGE/"
+          mkdir -p "$STAGE/third-party/lua" "$STAGE/third-party/janet" "$STAGE/third-party/monty/stdlib"
+          cp target/release/cant target/release/cant-janet-runner target/release/cant-monty-runner target/release/cant-lua-runner "$STAGE/"
           cp LICENSE "$STAGE/"
+          cp third-party/lua/LICENSE "$STAGE/third-party/lua/"
           cp third-party/janet/LICENSE "$STAGE/third-party/janet/"
           cp third-party/monty/LICENSE "$STAGE/third-party/monty/"
           cp third-party/monty/stdlib/LICENSE third-party/monty/stdlib/NOTICE "$STAGE/third-party/monty/stdlib/"

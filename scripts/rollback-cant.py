@@ -26,7 +26,7 @@ LEGACY_PREVIOUS = (
     "cant-janet-runner-previous-3",
     "cant-janet-runner-previous-4",
 )
-MANAGED = REQUIRED | {"cant-psychoscript-runner", *LEGACY_PREVIOUS}
+MANAGED = REQUIRED | {"cant-lua-runner", "cant-psychoscript-runner", *LEGACY_PREVIOUS}
 
 
 def require(ok: bool, msg: str):

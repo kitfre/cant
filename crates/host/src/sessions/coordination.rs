@@ -272,7 +272,9 @@ impl SessionsInner {
         };
         let (sessions, workspaces, prompt) = match language.prompt_syntax() {
             PromptSyntax::Janet => ("sessions/list", "workspaces/list", "sessions/prompt"),
-            PromptSyntax::Monty => ("sessions.list", "workspaces.list", "sessions.prompt"),
+            PromptSyntax::Monty | PromptSyntax::Lua => {
+                ("sessions.list", "workspaces.list", "sessions.prompt")
+            }
             PromptSyntax::PsychoScript => (
                 "cant().sessions.list()",
                 "cant().workspaces.list({})",

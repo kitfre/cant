@@ -8,6 +8,7 @@ Read **only** the guide matching the language named by the active Cant `repl` to
 - `janet` (Janet) → [Janet guide](references/janet/index.md)
 - `monty` (Monty) → [Monty guide](references/monty/index.md)
 - `psychoscript` (PsychoScript) → [PsychoScript guide](references/psychoscript/index.md)
+- `lua` (Lua) → [Lua guide](references/lua/index.md)
 
 For sibling links in that guide, use the same `references/<language>/` directory
 under this skill. Use only enabled operations.
