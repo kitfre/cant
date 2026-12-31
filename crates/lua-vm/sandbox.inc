@@ -100,13 +100,174 @@ static void log_bytes(Vm *v, const char *p, size_t n) {
     if (n) memcpy(v->console + v->printed, p, n);
     v->printed += n;
 }
+static void log_str(Vm *v, const char *p, size_t n) {
+    log_bytes(v, "\"", 1);
+    size_t cap = n > 256 ? 256 : n;
+    for (size_t i = 0; i < cap && v->printed < sizeof v->console; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == '"' || c == '\\') {
+            char esc[2] = {'\\', (char)c};
+            log_bytes(v, esc, 2);
+        } else if (c == '\n') {
+            log_bytes(v, "\\n", 2);
+        } else if (c == '\r') {
+            log_bytes(v, "\\r", 2);
+        } else if (c == '\t') {
+            log_bytes(v, "\\t", 2);
+        } else if (c < 0x20 || c == 0x7f) {
+            char hex[5];
+            int k = snprintf(hex, sizeof hex, "\\x%02x", c);
+            if (k > 0) log_bytes(v, hex, (size_t)k);
+        } else {
+            log_bytes(v, (const char *)&c, 1);
+        }
+    }
+    if (n > cap) log_bytes(v, "...", 3);
+    log_bytes(v, "\"", 1);
+}
+static int is_ident(const char *p, size_t n) {
+    if (!n || n > 64) return 0;
+    unsigned char c0 = (unsigned char)p[0];
+    if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_')) return 0;
+    for (size_t i = 1; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+            return 0;
+    }
+    return 1;
+}
+static void log_val(lua_State *L, Vm *v, int i, int seen, int depth, int *left);
+static void log_table(lua_State *L, Vm *v, int i, int seen, int depth, int *left) {
+    i = lua_absindex(L, i);
+    if (v->printed >= sizeof v->console) return;
+    if (depth >= 4 || *left <= 0) {
+        log_bytes(v, "{...}", 5);
+        return;
+    }
+    luaL_checkstack(L, 8, NULL);
+    lua_pushvalue(L, i);
+    lua_rawget(L, seen);
+    int cyclic = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+    if (cyclic) {
+        log_bytes(v, "<cycle>", 7);
+        return;
+    }
+    lua_pushvalue(L, i);
+    lua_pushboolean(L, 1);
+    lua_rawset(L, seen);
+    log_bytes(v, "{", 1);
+    int entries = 0;
+    lua_pushnil(L);
+    while (lua_next(L, i)) {
+        if (entries > 0) log_bytes(v, ", ", 2);
+        if (entries >= 32 || *left <= 0 || v->printed >= sizeof v->console) {
+            log_bytes(v, "...", 3);
+            lua_pop(L, 2);
+            break;
+        }
+        entries++;
+        (*left)--;
+        int k = lua_gettop(L) - 1;
+        if (lua_type(L, k) == LUA_TSTRING) {
+            size_t kn;
+            const char *kp = lua_tolstring(L, k, &kn);
+            if (is_ident(kp, kn)) {
+                log_bytes(v, kp, kn);
+            } else {
+                log_bytes(v, "[", 1);
+                log_str(v, kp, kn);
+                log_bytes(v, "]", 1);
+            }
+        } else {
+            log_bytes(v, "[", 1);
+            log_val(L, v, k, seen, depth + 1, left);
+            log_bytes(v, "]", 1);
+        }
+        log_bytes(v, " = ", 3);
+        log_val(L, v, lua_gettop(L), seen, depth + 1, left);
+        lua_pop(L, 1);
+    }
+    log_bytes(v, "}", 1);
+    lua_pushvalue(L, i);
+    lua_pushnil(L);
+    lua_rawset(L, seen);
+}
+static void log_val(lua_State *L, Vm *v, int i, int seen, int depth, int *left) {
+    i = lua_absindex(L, i);
+    if (v->printed >= sizeof v->console) return;
+    if (is_null(L, i)) {
+        log_bytes(v, "null", 4);
+        return;
+    }
+    switch (lua_type(L, i)) {
+    case LUA_TNIL:
+        log_bytes(v, "nil", 3);
+        break;
+    case LUA_TBOOLEAN: {
+        const char *b = lua_toboolean(L, i) ? "true" : "false";
+        log_bytes(v, b, strlen(b));
+        break;
+    }
+    case LUA_TNUMBER: {
+        char buf[64];
+        int k = lua_isinteger(L, i)
+            ? snprintf(buf, sizeof buf, "%lld", (long long)lua_tointeger(L, i))
+            : snprintf(buf, sizeof buf, "%.14g", (double)lua_tonumber(L, i));
+        if (k > 0) log_bytes(v, buf, (size_t)k);
+        break;
+    }
+    case LUA_TSTRING: {
+        size_t n;
+        const char *p = lua_tolstring(L, i, &n);
+        log_str(v, p, n);
+        break;
+    }
+    case LUA_TTABLE:
+        log_table(L, v, i, seen, depth, left);
+        break;
+    default: {
+        const char *tn = luaL_typename(L, i);
+        log_bytes(v, "<", 1);
+        log_bytes(v, tn, strlen(tn));
+        log_bytes(v, ">", 1);
+        break;
+    }
+    }
+}
 static int capture(lua_State *L) {
     Vm *v = vm(L);
     if (v->pure || v->validating)
         return luaL_error(L, "print unavailable");
-    for (int i = 1; i <= lua_gettop(L) && v->printed < sizeof v->console; i++) {
+    int argc = lua_gettop(L);
+    for (int i = 1; i <= argc && v->printed < sizeof v->console; i++) {
         if (i > 1)
             log_bytes(v, "\t", 1);
+        if (is_null(L, i)) {
+            log_bytes(v, "null", 4);
+            continue;
+        }
+        if (lua_type(L, i) == LUA_TTABLE) {
+            if (luaL_getmetafield(L, i, "__tostring") != LUA_TNIL) {
+                lua_pop(L, 1);
+            } else {
+                lua_pushcfunction(L, json_encode);
+                lua_pushvalue(L, i);
+                if (lua_pcall(L, 1, 1, 0) == LUA_OK) {
+                    Span s = span(L, -1);
+                    log_bytes(v, s.p, s.n);
+                    lua_pop(L, 1);
+                } else {
+                    lua_pop(L, 1);
+                    lua_newtable(L);
+                    int seen = lua_gettop(L);
+                    int left = 128;
+                    log_table(L, v, i, seen, 0, &left);
+                    lua_pop(L, 1);
+                }
+                continue;
+            }
+        }
         size_t n;
         const char *p = luaL_tolstring(L, i, &n);
         log_bytes(v, p, n);

@@ -283,6 +283,48 @@ fn strict_json_literals_and_log_capture() {
     assert!(
         matches!(v.eval("print(string.rep('x',100000)); return function() end").unwrap(),Step::Complete{console,result,..} if console.len()==65536 && result.value.is_none())
     );
+    // print() pretty-prints JSON tables, cant.null, non-JSON/cyclic tables,
+    // while still respecting explicit __tostring metamethods.
+    let Step::Complete { console, .. } = v
+        .eval(
+            r#"
+            print({a = 1, b = json.array({}), c = cant.null}, cant.null)
+            local cyc = {name = "loop", fn = function() end}
+            cyc.self = cyc
+            print(cyc)
+            local custom = setmetatable({}, {__tostring = function() return "custom-repr" end})
+            print(custom)
+            "#,
+        )
+        .unwrap()
+    else {
+        panic!("expected complete");
+    };
+    let lines: Vec<&str> = console.lines().collect();
+    assert_eq!(lines.len(), 3, "console: {console:?}");
+    let first: Vec<&str> = lines[0].split('\t').collect();
+    assert_eq!(first.len(), 2);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(first[0]).unwrap(),
+        json!({"a": 1, "b": [], "c": null})
+    );
+    assert_eq!(first[1], "null");
+    assert!(
+        lines[1].contains("<cycle>"),
+        "expected cycle marker: {}",
+        lines[1]
+    );
+    assert!(
+        lines[1].contains("<function>"),
+        "expected function marker: {}",
+        lines[1]
+    );
+    assert!(
+        !lines[1].contains("table: 0x"),
+        "unexpected raw pointer: {}",
+        lines[1]
+    );
+    assert_eq!(lines[2], "custom-repr");
 }
 const MOUNTS: &[Mount<'_>] = &[Mount {
     name: "util",
