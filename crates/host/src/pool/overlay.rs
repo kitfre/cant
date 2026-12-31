@@ -734,7 +734,10 @@ pub(super) async fn incoming_for(
     }
     Ok(())
 }
-fn find_warm_cache_dirs(
+// Only jj revision switches need to fence ignored installs. Confirmed
+// reset purges them; never classify node_modules as a preserved warm cache.
+fn find_cache_dirs(
+    snapshot_root: Option<&File>,
     dir: &File,
     path: &Path,
     tracked_in_rev: Option<&Paths>,
@@ -754,6 +757,16 @@ fn find_warm_cache_dirs(
             continue;
         }
         if ftype == at::FileType::Directory {
+            if let Some(root) = snapshot_root {
+                if p.ends_with("node_modules") && ignored_directory(root, &p)? {
+                    // Ignore rules do not protect files tracked in the next tree.
+                    ensure(
+                        tracked_in_rev.is_none_or(|tr| !tr.iter().any(|t| overlaps_path(t, &p))),
+                    )?;
+                    out.push(p);
+                    continue;
+                }
+            }
             let child = open(dir, &name, OFlags::RDONLY | OFlags::DIRECTORY)?;
             if is_nested_cargo_cache_dir(&child, &p)
                 && tracked_in_rev.is_none_or(|tr| !tr.iter().any(|t| t.starts_with(&p)))
@@ -761,21 +774,20 @@ fn find_warm_cache_dirs(
                 out.push(p);
                 continue;
             }
-            find_warm_cache_dirs(&child, &p, tracked_in_rev, out)?;
+            find_cache_dirs(snapshot_root, &child, &p, tracked_in_rev, out)?;
         }
     }
     Ok(())
 }
 
-// jj snapshots before switching commits. Any warm build directory (root or
-// nested Cargo `target/`, or `.blood/`) must be ignored both on disk and by
-// the tree we're about to materialize.
+// jj snapshots both before and after switching commits. The incoming tree
+// must still ignore any warm caches and currently ignored dependency trees.
 pub(super) async fn protect_cache(repo: &Repository, p: &Path, rev: &Revision) -> Result<()> {
     let slot = p.to_owned();
     let initial = blocking(move || {
         let dest = root(&slot)?;
         let mut found = Vec::new();
-        find_warm_cache_dirs(&dest, Path::new(""), None, &mut found)?;
+        find_cache_dirs(Some(&dest), &dest, Path::new(""), None, &mut found)?;
         Ok(found)
     })
     .await?;
@@ -783,10 +795,10 @@ pub(super) async fn protect_cache(repo: &Repository, p: &Path, rev: &Revision) -
         return Ok(());
     }
     let dir = format!("--git-dir={}", string(&repo.git_dir()?)?);
-    let has_nested_target = initial
-        .iter()
-        .any(|c| c != Path::new("target") && c.file_name() == Some(std::ffi::OsStr::new("target")));
-    let caches = if has_nested_target {
+    let needs_tracked = initial.iter().any(|c| {
+        c.ends_with("node_modules") || (c != Path::new("target") && c.ends_with("target"))
+    });
+    let caches = if needs_tracked {
         let listing = git::git(
             &repo.source,
             &[&dir, "ls-tree", "-rz", "--name-only", &rev.0],
@@ -797,7 +809,13 @@ pub(super) async fn protect_cache(repo: &Repository, p: &Path, rev: &Revision) -
         blocking(move || {
             let dest = root(&slot)?;
             let mut found = Vec::new();
-            find_warm_cache_dirs(&dest, Path::new(""), Some(&rev_tracked), &mut found)?;
+            find_cache_dirs(
+                Some(&dest),
+                &dest,
+                Path::new(""),
+                Some(&rev_tracked),
+                &mut found,
+            )?;
             Ok(found)
         })
         .await?
@@ -829,20 +847,16 @@ pub(super) async fn protect_cache(repo: &Repository, p: &Path, rev: &Revision) -
     }
     let slot = p.to_owned();
     blocking(move || {
+        let dest = root(&slot)?;
         for cache in &caches {
-            let mut disk_rules = Vec::new();
             let mut rev_rules = Vec::new();
             let ancestors: Vec<&Path> = cache.ancestors().skip(1).collect();
             for base in ancestors.into_iter().rev() {
-                let disk_ig = slot.join(base).join(".gitignore");
-                if !absent(&disk_ig) {
-                    disk_rules.push((base.to_owned(), matcher(&metadata_bytes(&disk_ig)?)?));
-                }
                 if let Some(Some(bytes)) = rev_ignores.get(base) {
                     rev_rules.push((base.to_owned(), matcher(bytes)?));
                 }
             }
-            ensure(ignored(&disk_rules, cache, true) && ignored(&rev_rules, cache, true))?;
+            ensure(ignored_directory(&dest, cache)? && ignored(&rev_rules, cache, true))?;
         }
         Ok(())
     })
@@ -1340,26 +1354,55 @@ impl Worktree<'_> {
     }
 }
 
+fn directory_ignore(dir: &File, uid: u32) -> Result<Option<Search>> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match at::openat(dir, ".gitignore", flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(_) => return Err(PoolError::Unsafe),
+    };
+    let m = safe(file.metadata())?;
+    ensure(m.is_file() && m.nlink() == 1 && m.uid() == uid)?;
+    let mut bytes = Vec::new();
+    safe(file.take(4 << 20).read_to_end(&mut bytes))?;
+    ensure(bytes.len() < 4 << 20)?;
+    Ok(Some(matcher(&bytes)?))
+}
+
+#[test]
+fn node_modules_ignore_checks_open_file_type_links_and_owner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = File::open(tmp.path()).unwrap();
+    let file = tmp.path().join(".gitignore");
+    let uid = unsafe { libc::geteuid() };
+    assert!(directory_ignore(&dir, uid).unwrap().is_none());
+    std::fs::write(&file, "node_modules/\n").unwrap();
+    assert!(directory_ignore(&dir, uid).unwrap().is_some());
+    assert!(directory_ignore(&dir, uid ^ 1).is_err());
+    let second = tmp.path().join("second");
+    std::fs::hard_link(&file, &second).unwrap();
+    assert!(directory_ignore(&dir, uid).is_err());
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&second, &file).unwrap();
+    assert!(directory_ignore(&dir, uid).is_err());
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(directory_ignore(&dir, uid).is_err());
+}
+
 // Require a repository ignore rule for the directory itself, not just
 // individual ignored files or absence from the index. Use held dirs even
 // during reset, when the rest of the tree has not yet been validated.
 fn ignored_directory(root: &File, path: &Path) -> Result<bool> {
     let mut rules = Vec::new();
+    let uid = unsafe { libc::geteuid() };
     for base in path.ancestors().skip(1) {
-        let ignore = base.join(".gitignore");
-        let Some(st) = stat_entry_nofollow(root, &ignore)? else {
+        let Some(dir) = descend_if_exists(root, base)? else {
             continue;
         };
-        ensure(
-            at::FileType::from_raw_mode(st.st_mode) == at::FileType::RegularFile
-                && st.st_nlink == 1,
-        )?;
-        let (dir, name) = parent(root, &ignore, false)?;
-        let file = open(&dir, name, OFlags::RDONLY)?;
-        let mut bytes = Vec::new();
-        safe(file.take(4 << 20).read_to_end(&mut bytes))?;
-        ensure(bytes.len() < 4 << 20)?;
-        rules.push((base.to_owned(), matcher(&bytes)?));
+        if let Some(rule) = directory_ignore(&dir, uid)? {
+            rules.push((base.to_owned(), rule));
+        }
     }
     rules.reverse();
     Ok(ignored(&rules, path, true))
@@ -1405,15 +1448,18 @@ fn collect_dependencies(
 // real directory. This rejects chains, dangling links and escape/re-entry.
 fn check_dependency_link(base: &Path, link: &Path, target: &Path, plan: &Removals) -> Result<()> {
     let mut path = link.parent().ok_or(PoolError::Unsafe)?.to_owned();
-    for part in target.components() {
+    ensure(target.is_relative())?;
+    // Unlike Path::components, preserve a final slash or '/.': both
+    // require the preceding component to be a directory.
+    for part in string(target)?.split('/') {
         ensure(matches!(plan.get(&path), Some(StrayRemoval::Directory)))?;
         match part {
-            Component::Normal(n) => path.push(n),
-            Component::CurDir => (),
-            Component::ParentDir => ensure(path != base && path.pop())?,
-            _ => return Err(PoolError::Unsafe),
+            "" | "." => (),
+            ".." => ensure(path != base && path.pop())?,
+            name => path.push(name),
         }
     }
+    ensure(!link.starts_with(&path))?;
     ensure(matches!(
         plan.get(&path),
         Some(StrayRemoval::Directory | StrayRemoval::CacheFile)
@@ -2022,7 +2068,13 @@ async fn plan_reset_warm_caches(
     let cache_dirs: Vec<PathBuf> = blocking(move || {
         let dest = root(&slot)?;
         let mut found = Vec::new();
-        find_warm_cache_dirs(&dest, Path::new(""), Some(&tracked_for_scan), &mut found)?;
+        find_cache_dirs(
+            None,
+            &dest,
+            Path::new(""),
+            Some(&tracked_for_scan),
+            &mut found,
+        )?;
         found.retain(|p| p != Path::new("target"));
         Ok(found)
     })

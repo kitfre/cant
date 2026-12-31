@@ -217,6 +217,7 @@ pub(super) async fn provision(
         )
         .await?;
     } else if previous(s)?.head != base.rev || !scratch_author_matches(&s.path, &op).await? {
+        overlay::protect_cache(repo, &s.path, &base.rev).await?;
         snapshotting(repo, s, reservation, &["new", &id(&base.rev)]).await?;
     }
     reservation.verify(&s.path)?;
@@ -1062,6 +1063,10 @@ pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed>
                 .is_empty(),
     )?;
     overlay::incoming(repo, &c, false).await?;
+    if !ff {
+        // update-stale will materialize the rebased tree after publication.
+        overlay::protect_cache(repo, p, &c).await?;
+    }
     let q = stage(
         p,
         &staged,
@@ -1171,6 +1176,8 @@ async fn land_to_branch(
     }
     overlay::incoming(repo, &c, false).await?;
     overlay::incoming(repo, t, false).await?;
+    // Refuse an unsafe return to base before publishing the bookmark.
+    overlay::protect_cache(repo, p, t).await?;
     let q = match &existing_dest {
         None => stage(p, &o, &["bookmark", "create", dest, "-r", &id(&c)]).await?,
         Some(dest_rev) if dest_rev != &c => {
@@ -1427,6 +1434,7 @@ pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observe
     exclusive(p, &op, t, &workspace(repo, s)).await?;
     // Leave the old stack recoverable. Do not abandon shared history.
     let held = overlay::Reservation::existing(s)?;
+    overlay::protect_cache(repo, p, t).await?;
     snapshotting(repo, s, &held, &["new", &id(t)]).await?;
     repo.observe(s, &anchor(s)?.base_ref, Some(&held)).await
 }

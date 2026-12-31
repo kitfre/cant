@@ -143,6 +143,8 @@ For native pools, reset returns the slot to `idle` on the repository's **current
 
 Native Git and jj slots accept package installs in an untracked `node_modules/` directory excluded by `.gitignore` and disjoint from overlays. Cant checks every entry, allowing hardlinked package files and relative links to existing files or directories within that same install. Absolute, dangling, chained and escaping links remain unsafe. Confirmed reset unlinks the install without following links or modifying shared package files. This exception is specific to `node_modules/`: ignoring a directory alone does not make arbitrary local files disposable build dependencies.
 
+Before switching revisions, jj slots refuse to carry an ignored install into a tree that would track it or no longer ignore it. This prevents a snapshot from copying package contents into the shared store. If only the slot branch ignores the install, remove the disposable install before landing to another bookmark or discarding. Confirmed operator reset also removes it, **along with the slot's work**.
+
 ## Local socket
 
 Use `session_start_pooled` with the usual session fields, source `cwd` and `workspace: {"task":"demo","baseRef":"trunk"}`. The reply is an ordinary session summary, without a credential. For a bound slot, the local operator or an authorized steward of the bound room can land/discard with the exact last `sessionId` and `expectedVersion`, even after the session is gone. This never applies to standalone acquisitions. A managed standalone handle is valid only for that live session: finish cleanup before exiting. If a handle is lost, preserve the checkout and recover manually; an operator cannot bypass its token with a session ID.

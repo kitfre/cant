@@ -5018,6 +5018,9 @@ async fn node_modules_exception_rejects_escapes_and_unmanaged_links() {
         (link.clone(), outside.as_path()),
         (link.clone(), escape.as_path()),
         (link.clone(), Path::new("../missing")),
+        (link.clone(), Path::new("../file/")),
+        (link.clone(), Path::new(".")),
+        (link.clone(), Path::new("..")),
         (link.clone(), Path::new("../alias")),
         (link.clone(), Path::new("../alias/../file")),
         (deps.join(".git"), Path::new("file")),
@@ -5045,6 +5048,61 @@ async fn node_modules_exception_rejects_escapes_and_unmanaged_links() {
     );
     assert!(deps.join("alias").is_symlink());
     pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn jj_never_snapshots_node_modules_when_only_the_branch_ignores_them() {
+    if !jj_available() {
+        return;
+    }
+    for land in [false, true] {
+        let (f, r) = init("colocate");
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let runner = g.path.join("crates/demo/runner");
+        let deps = runner.join("node_modules");
+        fs::create_dir_all(deps.join(".bin")).unwrap();
+        put(&runner, ".gitignore", "node_modules/\n");
+        cmd(&g.path, "jj commit -m runner");
+        put(
+            f.dir.path(),
+            "package",
+            "package bytes outside the shared store",
+        );
+        fs::hard_link(f.dir.path().join("package"), deps.join("tool")).unwrap();
+        symlink("../tool", deps.join(".bin/tool")).unwrap();
+        let blob = cmd(&r, "git hash-object --no-filters ../package");
+        let slot = release(&pool, &g).await.unwrap();
+        let head = ready(&slot);
+        let op = jj::live(&g.path).await.unwrap();
+        let result = if land {
+            pool.land_to(fence(&g, slot.version), head, Some("feat/runner".into()))
+                .await
+        } else {
+            pool.discard(fence(&g, slot.version), true).await
+        };
+        // Checking @ alone would miss a transient snapshot left in the store.
+        assert_eq!(
+            vcs::run(&r, Vcs::Git, &["cat-file", "-e", &blob])
+                .await
+                .unwrap()
+                .code,
+            1
+        );
+        assert_eq!(result, Err(PoolError::Unsafe));
+        assert_eq!(jj::live(&g.path).await.unwrap(), op);
+        assert!(deps.join(".bin/tool").is_symlink());
+        let version = pool.snapshot().repos[0].slots[0].version;
+        assert_eq!(
+            pool.reset(g.slot_id.clone(), version, true)
+                .await
+                .unwrap()
+                .state,
+            SlotState::Idle
+        );
+        assert!(!deps.exists());
+        pool.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
