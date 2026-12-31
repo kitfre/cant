@@ -20,13 +20,16 @@ class Template:
     def __init__(self, template):
         self.template = template
 
-    def substitute(self, mapping=None, /, **kws):
-        return self._render(mapping, kws, False)
+    def substitute(self, *args, **kws):
+        return self._render(args, kws, False)
 
-    def safe_substitute(self, mapping=None, /, **kws):
-        return self._render(mapping, kws, True)
+    def safe_substitute(self, *args, **kws):
+        return self._render(args, kws, True)
 
-    def _render(self, mapping, kws, safe):
+    def _render(self, args, kws, safe):
+        if len(args) > 1:
+            raise TypeError("Expected at most one positional mapping")
+        mapping = args[0] if args else None
         text = self.template
         parts = []
         start = 0

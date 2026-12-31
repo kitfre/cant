@@ -1072,6 +1072,8 @@ fn mounted_declarations_reject_effects_forged_roles_and_alias_collisions() {
         "art.if.x",
         "art.panel.__call__",
         "math.panel.x",
+        "urllib.panel.x",
+        "string.panel.x",
         "cant.panel.x",
         "art.print.x",
         "art.panel.x.y",

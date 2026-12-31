@@ -102,10 +102,13 @@ def urlparse(url, scheme="", allow_fragments=True):
 def urlunsplit(components):
     scheme, netloc, path, query, fragment = components
     result = scheme + ":" if scheme else ""
-    if netloc or (scheme in _hierarchical and not path.startswith("//")):
+    # Keep an empty authority explicit when the path itself begins with //.
+    if netloc or (scheme in _hierarchical and (not path or path.startswith("/"))):
         result += "//" + netloc
         if path and not path.startswith("/"):
             result += "/"
+    elif not scheme and path.startswith("//"):
+        result += "//"
     result += path
     if query:
         result += "?" + query
@@ -175,7 +178,20 @@ def quote_plus(string, safe="", encoding=None, errors=None):
 
 
 def unquote(string, encoding="utf-8", errors="replace"):
-    data = string if isinstance(string, bytes) else string.encode(encoding, errors)
+    if not isinstance(string, bytes):
+        # Literal text is already decoded. Only consecutive escapes form bytes.
+        parts = []
+        start = 0
+        for match in re.finditer(r"(?:%[0-9a-fA-F]{2})+", string):
+            parts.append(string[start : match.start()])
+            run = bytes.fromhex(match.group(0).replace("%", ""))
+            parts.append(run.decode(encoding, errors))
+            start = match.end()
+        parts.append(string[start:])
+        return "".join(parts)
+
+    # Binary input can mix literal and escaped bytes in one encoded character.
+    data = string
     out = []
     i = 0
     while i < len(data):

@@ -40,6 +40,11 @@ pub fn install(
     }
     taken.extend(reserved());
     taken.extend(monty::builtin_module_names().into_iter().map(String::from));
+    taken.extend(
+        crate::stdlib::MODULES
+            .iter()
+            .map(|(name, _)| name.split('.').next().unwrap().to_owned()),
+    );
     let mut modules = BTreeMap::<&str, Module>::new();
     for mount in mounts {
         if mount.language != "monty"

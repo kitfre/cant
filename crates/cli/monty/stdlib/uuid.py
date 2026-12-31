@@ -63,6 +63,8 @@ class UUID:
         return isinstance(other, UUID) and self.int == other.int
 
     def __lt__(self, other):
+        if not isinstance(other, UUID):
+            return NotImplemented
         return self.int < other.int
 
     def __hash__(self):
