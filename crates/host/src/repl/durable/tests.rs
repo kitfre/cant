@@ -1097,3 +1097,25 @@ async fn workspace_pins_survive_rotate_dead_and_clear_on_reset() {
     drop(ws);
     f.mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn upgrade_notice_renders_directly_without_eviction_wrapper() {
+    let f = Idle::new(false).await;
+    let mut ws = f.slot.lock().await;
+    let spec = ws.checkpoint_spec();
+    let d = ws.durable.as_mut().unwrap();
+    d.pending_notice = Some(DurabilityNotice::Evicted(
+        crate::store::checkpoints::UPGRADE_REASON.to_owned(),
+    ));
+    assert_eq!(
+        d.take_notice("Janet", spec),
+        format!("\n\n{}", crate::store::checkpoints::UPGRADE_REASON)
+    );
+    d.pending_notice = Some(DurabilityNotice::Evicted("checkpoint pruned".to_owned()));
+    assert_eq!(
+        d.take_notice("Janet", spec),
+        "\n\nWorkspace started fresh (checkpoint pruned)."
+    );
+    drop(ws);
+    f.mgr.shutdown().await;
+}

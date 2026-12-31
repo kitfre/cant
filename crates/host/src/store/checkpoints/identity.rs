@@ -19,34 +19,6 @@ use tokio_util::sync::CancellationToken;
 
 pub(in crate::store) struct Seal {
     key: hmac::Key,
-    host: [u8; 32],
-    previous: Vec<[u8; 32]>,
-}
-
-// Only the package build can opt in. Missing means self-only; never accept a
-// partial list or infer ancestry from a checkpoint or a runtime setting.
-fn previous_hosts(host: [u8; 32], stamp: Option<&str>) -> Result<Vec<[u8; 32]>> {
-    let mut previous = Vec::new();
-    let Some(stamp) = stamp else {
-        return Ok(previous);
-    };
-    for pin in stamp.split(',') {
-        if previous.len() == 64
-            || pin.len() != 64
-            || !pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(Fault::Invalid);
-        }
-        let mut digest = [0; 32];
-        for (i, byte) in digest.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&pin[2 * i..2 * i + 2], 16).map_err(|_| Fault::Invalid)?;
-        }
-        if digest == host || previous.contains(&digest) {
-            return Err(Fault::Invalid);
-        }
-        previous.push(digest);
-    }
-    Ok(previous)
 }
 
 fn owned_file(meta: &fs::Metadata) -> bool {
@@ -157,31 +129,11 @@ pub(super) fn validate_env_seal_key() -> std::result::Result<(), String> {
 }
 
 impl Seal {
-    fn host_identity() -> Result<([u8; 32], Vec<[u8; 32]>)> {
-        static HOST: OnceLock<Option<[u8; 32]>> = OnceLock::new();
-        let host = HOST
-            .get_or_init(|| {
-                let mut digest = Sha256::new();
-                #[cfg(target_os = "linux")]
-                let mut exe = File::open("/proc/self/exe").ok()?;
-                #[cfg(not(target_os = "linux"))]
-                let mut exe = File::open(std::env::current_exe().ok()?).ok()?;
-                io::copy(&mut exe, &mut digest).ok()?;
-                Some(digest.finalize().into())
-            })
-            .ok_or(Fault::Private)?;
-        let previous = previous_hosts(host, option_env!("CANT_BUILD_JANET_PRODUCERS"))?;
-        Ok((host, previous))
-    }
-
     /// Construct a `Seal` directly from injected 32-byte key material (for env/secret-manager
     /// deployments or tests without a host-local `janet.key` file).
     pub(in crate::store) fn from_key_bytes(bytes: &[u8; 32]) -> Result<Self> {
-        let (host, previous) = Self::host_identity()?;
         Ok(Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, bytes),
-            host,
-            previous,
         })
     }
 
@@ -198,7 +150,6 @@ impl Seal {
             Err(_) => return None,
             Ok(None) => {}
         }
-        let (host, previous) = Self::host_identity().ok()?;
         let path = dir.join("janet.key");
         let mut file = OpenOptions::new()
             .read(true)
@@ -213,8 +164,6 @@ impl Seal {
         file.read_exact(&mut bytes).ok()?;
         Some(Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, &bytes),
-            host,
-            previous,
         })
     }
 
@@ -231,7 +180,6 @@ impl Seal {
         if let Some(bytes) = parse_env_seal_key(env_val)? {
             return Self::from_key_bytes(&bytes);
         }
-        let (host, previous) = Self::host_identity()?;
         let path = dir.join("janet.key");
         let mut bytes = [0; 32];
         match OpenOptions::new()
@@ -268,21 +216,12 @@ impl Seal {
         }
         Ok(Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, &bytes),
-            host,
-            previous,
         })
     }
 
-    fn sign_stream(
-        &self,
-        domain: &[u8],
-        host: &[u8; 32],
-        encoded: &[u8],
-        parts: &[&[u8]],
-    ) -> hmac::Tag {
+    fn sign_stream(&self, domain: &[u8], encoded: &[u8], parts: &[&[u8]]) -> hmac::Tag {
         let mut ctx = hmac::Context::with_key(&self.key);
         ctx.update(domain);
-        ctx.update(host);
         ctx.update(&(encoded.len() as u64).to_be_bytes());
         ctx.update(encoded);
         for part in parts {
@@ -302,56 +241,42 @@ impl Seal {
         stored: Option<&[u8]>,
     ) -> Result<[u8; 32]> {
         let encoded = serde_json::to_vec(&fields).map_err(|_| Fault::Invalid)?;
+        let computed = self.sign_stream(domain, &encoded, parts);
         if let Some(tag) = stored {
             if tag.len() != 32 {
                 return Err(Fault::Invalid);
             }
-            for host in std::iter::once(&self.host).chain(&self.previous) {
-                let computed = self.sign_stream(domain, host, &encoded, parts);
-                let mut diff = 0u8;
-                for (&a, &b) in computed.as_ref().iter().zip(tag.iter()) {
-                    diff |= a ^ b;
-                }
-                if std::hint::black_box(diff) == 0 {
-                    return tag.try_into().map_err(|_| Fault::Invalid);
-                }
+            let mut diff = 0u8;
+            for (&a, &b) in computed.as_ref().iter().zip(tag.iter()) {
+                diff |= a ^ b;
+            }
+            if std::hint::black_box(diff) == 0 {
+                return tag.try_into().map_err(|_| Fault::Invalid);
             }
             return Err(Fault::Invalid);
         }
-        let tag = self.sign_stream(domain, &self.host, &encoded, parts);
-        Ok(tag.as_ref().try_into().expect("HMAC-SHA256 tag"))
+        Ok(computed.as_ref().try_into().expect("HMAC-SHA256 tag"))
     }
 
-    /// Streaming v3 MAC covering metadata fields and payload slices without
-    /// allocating a full-body contiguous copy.
+    /// Streaming v4 MAC covering metadata fields and payload slices without
+    /// coupling authenticity to the host executable hash.
     pub(super) fn authenticate(
         &self,
         fields: impl Serialize,
         parts: [&[u8]; 3],
         stored: Option<&[u8]>,
     ) -> Result<[u8; 32]> {
-        self.verify_or_sign(b"cant/repl/checkpoint/v3\0", fields, &parts, stored)
+        self.verify_or_sign(b"cant/repl/checkpoint/v4\0", fields, &parts, stored)
     }
 
-    /// Read-only streaming verifier for v24 `janet_checkpoints` rows migrated
-    /// to sidecar storage during schema v25 upgrade.
-    pub(super) fn verify_v2(
-        &self,
-        fields: impl Serialize,
-        parts: [&[u8]; 3],
-        stored: &[u8],
-    ) -> Result<[u8; 32]> {
-        self.verify_or_sign(b"cant/janet/checkpoint/v2\0", fields, &parts, Some(stored))
-    }
-
-    /// Streaming MAC authenticating a Tier-1 `phase='evicted'` tombstone so an
+    /// Streaming MAC authenticating a `phase='evicted'` tombstone so an
     /// unauthenticated DB edit cannot forge `'evicted'` to bypass a `'flight'` fence.
     pub(in crate::store) fn authenticate_evicted(
         &self,
         fields: impl Serialize,
         stored: Option<&[u8]>,
     ) -> Result<[u8; 32]> {
-        self.verify_or_sign(b"cant/repl/evicted/v1\0", fields, &[], stored)
+        self.verify_or_sign(b"cant/repl/evicted/v2\0", fields, &[], stored)
     }
 }
 
@@ -674,75 +599,30 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cant_protocol::runner::checkpoint::Offer;
 
     #[test]
-    fn producer_stamp_is_canonical_unique_and_bounded() {
-        let parse = |stamp: &str| previous_hosts([0; 32], Some(stamp));
-        let pin = "ab".repeat(32);
-        for bad in [
-            String::new(),
-            pin.to_uppercase(),
-            "gg".repeat(32),
-            "a".repeat(63),
-            "0".repeat(64),
-            format!("{pin},"),
-            format!("{pin},{pin}"),
-            format!(" {pin}"),
-        ] {
-            assert!(parse(&bad).is_err());
-        }
-        let pins = (1..=64)
-            .map(|i| format!("{i:064x}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        assert_eq!(parse(&pins).unwrap().len(), 64);
-        assert!(parse(&format!("{pins},{pin}")).is_err());
-    }
-
-    #[test]
-    fn only_explicit_producers_verify_and_writes_stay_local() {
-        let package = |host, stamp| Seal {
-            key: hmac::Key::new(hmac::HMAC_SHA256, &[7; 32]),
-            host,
-            previous: previous_hosts(host, stamp).unwrap(),
-        };
-        let a = "ab".repeat(32);
-        let b = "cd".repeat(32);
-        let original = package([0xab; 32], None);
-        let next = package([0xcd; 32], Some(&a));
-        let isolated = package([3; 32], None);
-        let direct_only = package([3; 32], Some(&b));
-        let chain = format!("{b},{a}");
-        let upgrade = package([3; 32], Some(&chain));
-        let offer = Offer {
-            version: 1,
-            executable: [1; 32],
-            stamp: [2; 32],
-        };
-        let fields = ("/workspace/demo", offer, [0u8; 16], 2, "clean", 1);
+    fn seal_authenticates_key_fields_and_parts_without_host_executable() {
+        let primary = Seal::from_key_bytes(&[7; 32]).unwrap();
+        let other_key = Seal::from_key_bytes(&[8; 32]).unwrap();
+        let fields = ("/workspace/demo", [0u8; 16], 2u64, "clean", 1u64);
         let parts: [&[u8]; 3] = [b"header", b"names", b"body"];
-        let tag = original.authenticate(fields, parts, None).unwrap();
-        for reader in [&next, &upgrade] {
-            assert_eq!(reader.authenticate(fields, parts, Some(&tag)).unwrap(), tag);
-        }
-        for reader in [&isolated, &direct_only] {
-            assert!(reader.authenticate(fields, parts, Some(&tag)).is_err());
-        }
+        let tag = primary.authenticate(fields, parts, None).unwrap();
+        assert_eq!(
+            primary.authenticate(fields, parts, Some(&tag)).unwrap(),
+            tag
+        );
+        assert!(other_key.authenticate(fields, parts, Some(&tag)).is_err());
         let mut forged = tag;
         forged[0] ^= 1;
-        assert!(upgrade.authenticate(fields, parts, Some(&forged)).is_err());
+        assert!(primary.authenticate(fields, parts, Some(&forged)).is_err());
         let mut changed = fields;
-        changed.1.executable[0] ^= 1;
-        assert!(upgrade.authenticate(changed, parts, Some(&tag)).is_err());
+        changed.2 += 1;
+        assert!(primary.authenticate(changed, parts, Some(&tag)).is_err());
         for i in 0..3 {
             let mut damaged = parts;
             damaged[i] = b"changed";
-            assert!(upgrade.authenticate(fields, damaged, Some(&tag)).is_err());
+            assert!(primary.authenticate(fields, damaged, Some(&tag)).is_err());
         }
-        let current = upgrade.authenticate(fields, parts, None).unwrap();
-        assert_eq!(current, isolated.authenticate(fields, parts, None).unwrap());
-        assert!(next.authenticate(fields, parts, Some(&current)).is_err());
     }
 
     #[test]

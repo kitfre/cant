@@ -127,8 +127,11 @@ fn verify_rows(
                     .iter()
                     .find(|(g, _)| *g == guest)
                     .ok_or(Fault::Invalid)?;
-                let Verified(_, meta, _, _) =
-                    clean.verify(&objects, seal, guest.as_str(), &scope, offers)?;
+                let Verified(_, meta, _, _, _) =
+                    match clean.verify(&objects, seal, guest.as_str(), &scope, offers)? {
+                        VerifyResult::Compatible(verified) => verified,
+                        VerifyResult::Incompatible { .. } => return Err(Fault::Invalid),
+                    };
                 if meta.generation == u64::MAX
                     || (guest == GuestId::Janet && meta.usage.is_some())
                     || !catalog.accepts_checkpoint_reservations(&meta.reservations)

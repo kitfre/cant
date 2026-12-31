@@ -400,9 +400,25 @@ async fn private_opt_in_and_authenticated_reopen_reject_swaps_tamper_and_lost_ke
     let Load::Clean(_, verified) = store.load(&a, OFFER).await.unwrap() else {
         panic!("not restored")
     };
-    let (f, m, b) = verified.into_parts();
+    let (f, m, b, _blob_id) = verified.into_parts();
     assert_eq!((f.attempt, f.serial, m.generation), (1, 33, 2));
     assert!(b == [4; 8] && m.reservations == [3]);
+    // Different runner executable with identical ABI still restores cleanly.
+    assert!(matches!(
+        store
+            .load(
+                &a,
+                Offer {
+                    executable: [9; 32],
+                    ..OFFER
+                }
+            )
+            .await
+            .unwrap(),
+        Load::Clean(_, _)
+    ));
+    // Clean, HMAC-authenticated checkpoint with a different ABI stamp reports
+    // Upgraded rather than Lost(Invalid).
     assert!(matches!(
         store
             .load(
@@ -414,7 +430,7 @@ async fn private_opt_in_and_authenticated_reopen_reject_swaps_tamper_and_lost_ke
             )
             .await
             .unwrap(),
-        Load::Lost(Reason::Invalid)
+        Load::Upgraded { .. }
     ));
     let db = disk.db();
     db.execute("UPDATE repl_checkpoints SET sid='b'", [])
@@ -1566,6 +1582,144 @@ async fn language_keyed_checkpoints_isolate_janet_and_monty_scopes_on_same_key()
     assert!(matches!(
         store.load(&janet, OFFER).await.unwrap(),
         Load::Clean(_, _)
+    ));
+    store.shutdown();
+}
+
+#[tokio::test]
+async fn abi_upgrade_transitions_cleanly_while_preserving_security_fences() {
+    let disk = Disk::new();
+    let store = disk.open();
+    store.enable_janet().unwrap();
+
+    // 1) Clean checkpoint saved under OFFER restores under a different runner
+    // executable digest with identical ABI (version + stamp).
+    let g_clean = scope(&store, "clean-upgrade");
+    let flight = first(&store, &g_clean).await;
+    assert!(matches!(
+        store.finish(&g_clean, flight, image(1, 33)).await.unwrap(),
+        Outcome::Clean(_)
+    ));
+    let rebuilt_same_abi = Offer {
+        executable: [0xaa; 32],
+        ..OFFER
+    };
+    assert!(matches!(
+        store.load(&g_clean, rebuilt_same_abi).await.unwrap(),
+        Load::Clean(_, _)
+    ));
+
+    // 2) Clean, HMAC-valid checkpoint with a bumped ABI stamp reports Upgraded,
+    // transitions atomically to an authenticated evicted tombstone (attempt=0),
+    // deletes the obsolete sidecar, survives restart as Evicted, and accepts
+    // begin(attempt=1) -> finish under the new ABI.
+    let upgraded_offer = Offer {
+        executable: [0xbb; 32],
+        stamp: [0x77; 32],
+        ..OFFER
+    };
+    let Load::Upgraded {
+        cursor,
+        meta,
+        blob_id,
+    } = store.load(&g_clean, upgraded_offer).await.unwrap()
+    else {
+        panic!("expected Load::Upgraded on clean ABI bump");
+    };
+    assert_eq!(meta.generation, 2);
+    let sidecar_path = disk
+        .path()
+        .join("checkpoints")
+        .join(&blob_id[..2])
+        .join(format!("{blob_id}.ckpt.zst"));
+    assert!(sidecar_path.exists());
+
+    let evicted_cursor = store
+        .transition_upgraded(&g_clean, cursor, blob_id, UPGRADE_REASON)
+        .await
+        .unwrap();
+    assert!(!sidecar_path.exists(), "obsolete sidecar must be removed");
+    assert_eq!(evicted_cursor.attempt, 0);
+
+    // Restart before first eval: tombstone persists cleanly as Load::Evicted.
+    store.shutdown();
+    let store = disk.open();
+    store.enable_janet().unwrap();
+    let g_clean = scope(&store, "clean-upgrade");
+    let Load::Evicted {
+        cursor: persisted_cursor,
+        reason,
+    } = store.load(&g_clean, upgraded_offer).await.unwrap()
+    else {
+        panic!("expected persisted Load::Evicted after upgrade transition");
+    };
+    assert_eq!(reason, UPGRADE_REASON);
+
+    let next_flight = store.begin(&g_clean, &persisted_cursor, 1).await.unwrap();
+    let upgraded_img = Save::Image {
+        offer: upgraded_offer,
+        frontier: Frontier {
+            attempt: 1,
+            submission: 2,
+            serial: 5,
+        },
+        meta: ResumeMeta {
+            generation: 1,
+            usage: None,
+            reservations: vec![3],
+        },
+        body: vec![9; 8],
+    };
+    assert!(matches!(
+        store
+            .finish(&g_clean, next_flight, upgraded_img)
+            .await
+            .unwrap(),
+        Outcome::Clean(_)
+    ));
+    assert!(matches!(
+        store.load(&g_clean, upgraded_offer).await.unwrap(),
+        Load::Clean(_, _)
+    ));
+
+    // 3) Security fences: InFlight, Unavailable, and tampered HMAC NEVER report
+    // Upgraded — even when loading with a newer ABI offer.
+    let g_flight = scope(&store, "in-flight");
+    let _in_flight = first(&store, &g_flight).await;
+    assert!(matches!(
+        store.load(&g_flight, upgraded_offer).await.unwrap(),
+        Load::Lost(Reason::InFlight)
+    ));
+
+    let g_unavail = scope(&store, "unavail");
+    let f_u = first(&store, &g_unavail).await;
+    assert!(matches!(
+        store
+            .finish(&g_unavail, f_u, Save::Unavailable)
+            .await
+            .unwrap(),
+        Outcome::LiveOnly { .. }
+    ));
+    assert!(matches!(
+        store.load(&g_unavail, upgraded_offer).await.unwrap(),
+        Load::Lost(Reason::Unavailable)
+    ));
+
+    let g_tamper = scope(&store, "tampered");
+    let f_t = first(&store, &g_tamper).await;
+    assert!(matches!(
+        store.finish(&g_tamper, f_t, image(1, 11)).await.unwrap(),
+        Outcome::Clean(_)
+    ));
+    disk.db()
+        .execute(
+            "UPDATE repl_checkpoints SET tag = zeroblob(32) WHERE sid = 'tampered'",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.load(&g_tamper, upgraded_offer).await.unwrap(),
+        Load::Lost(Reason::Invalid)
     ));
     store.shutdown();
 }

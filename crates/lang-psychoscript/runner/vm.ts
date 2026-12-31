@@ -1,6 +1,6 @@
 import { Host, Runtime, type Json, type Snapshot, fromBytes, toBytes } from "psychoscript";
 import { Modules, type ModuleSource } from "./modules.ts";
-import { UnsupportedCheckpoint } from "./checkpoint.ts";
+import { IDLE_IMAGE_POLICY_VERSION, UnsupportedCheckpoint, WORKSPACE_LIMITS } from "./checkpoint.ts";
 
 type Tool = {
   path: string[];
@@ -104,6 +104,9 @@ function inspect(session: Runtime.Session, tools: Tool[], op: Query, modules?: M
 // reaction could then run as a new submission. Reject these images both at
 // save and before acknowledging restore. See format 6's snapshot/codec.js:
 // PromiseObj.state is field 0, AbortSignalObj.timeoutAt is field 8.
+// Keep synchronized with IDLE_IMAGE_POLICY_VERSION in checkpoint.ts.
+const _idlePolicyCheck: string = IDLE_IMAGE_POLICY_VERSION;
+void _idlePolicyCheck;
 function idleImage(image: Snapshot): Snapshot {
   if (image.format !== 6) throw new Error("Unsupported PsychoScript snapshot format");
   for (const { t, f } of image.records) {
@@ -128,7 +131,7 @@ export class Workspace {
         this.#run = run;
         return { cant: Host.fn((_, call) => this.#catalog(call)) };
       },
-      limits: { maxOutputBytes: 128 << 10, maxValueDepth: 96 },
+      limits: WORKSPACE_LIMITS,
     });
     this.#session = bytes === undefined
       ? runtime.experimental.session()

@@ -5,7 +5,7 @@ use crate::config::ReplBudgets;
 use crate::language::Language;
 use crate::runner_process::RunnerExecutable;
 use crate::store::{
-    checkpoints::{Cursor, Load, Reason, ResumeMeta, ScopeGuard, Verified},
+    checkpoints::{Abi, Cursor, Load, Reason, ResumeMeta, ScopeGuard, Verified, UPGRADE_REASON},
     StateStore,
 };
 use cant_protocol::runner::{checkpoint::*, MountedPrelude};
@@ -41,6 +41,7 @@ impl EncodedMounts {
 pub(crate) enum RestoreError {
     Invalid,
     Mismatch,
+    Upgraded,
 }
 
 #[derive(Debug)]
@@ -54,7 +55,7 @@ const INVALID: OpenError = OpenError::Lost(Reason::Invalid);
 impl From<RestoreError> for OpenError {
     fn from(error: RestoreError) -> Self {
         match error {
-            RestoreError::Invalid => INVALID,
+            RestoreError::Invalid | RestoreError::Upgraded => INVALID,
             RestoreError::Mismatch => Self::Mismatch,
         }
     }
@@ -362,20 +363,20 @@ pub async fn checkpoint_offers(
 fn checked_parts(
     verified: Verified,
     expected: Offer,
-) -> Result<(Frontier, ResumeMeta, Vec<u8>), OpenError> {
-    // Both the checkpoint's authenticated offer and the direct child's offer
-    // must match. A matching executable digest alone is not an ABI check.
-    if verified.offer() != expected {
+) -> Result<(Frontier, ResumeMeta, Vec<u8>, String), OpenError> {
+    // Both the checkpoint's authenticated ABI and the direct child's ABI
+    // must match.
+    if Abi::from(verified.offer()) != Abi::from(expected) {
         return Err(INVALID);
     }
-    let (frontier, meta, body) = verified.into_parts();
+    let (frontier, meta, body, blob_id) = verified.into_parts();
     if frontier.attempt == 0
         || frontier.serial > i32::MAX as u32
         || !(1..=MAX_BODY_HARD).contains(&body.len())
     {
         return Err(INVALID);
     }
-    Ok((frontier, meta, body))
+    Ok((frontier, meta, body, blob_id))
 }
 
 fn max_body(budgets: ReplBudgets) -> Option<u32> {
@@ -383,6 +384,7 @@ fn max_body(budgets: ReplBudgets) -> Option<u32> {
 }
 
 impl RunnerExecutor {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_checkpoint<T>(
         command: RunnerCommand,
         expected_language: Language,
@@ -391,6 +393,7 @@ impl RunnerExecutor {
         scope: &ScopeGuard,
         mounts: EncodedMounts,
         validate: impl FnOnce(ResumeMeta) -> Result<T, RestoreError>,
+        validate_upgrade: impl FnOnce(&ResumeMeta) -> Result<(), RestoreError>,
     ) -> Result<Opened<T>, OpenError> {
         let deadline = Instant::now() + OPEN_TIMEOUT;
         timeout_at(deadline, async {
@@ -412,19 +415,73 @@ impl RunnerExecutor {
                     None,
                     vec![],
                 ),
+                Load::Upgraded {
+                    cursor,
+                    meta,
+                    blob_id,
+                } => {
+                    if let Err(err) = validate_upgrade(&meta) {
+                        child.process.terminate().await;
+                        return Err(err.into());
+                    }
+                    let cursor = match store
+                        .transition_upgraded(scope, cursor, blob_id, UPGRADE_REASON)
+                        .await
+                    {
+                        Ok(cursor) => cursor,
+                        Err(_) => {
+                            child.process.terminate().await;
+                            return Err(INVALID);
+                        }
+                    };
+                    (
+                        cursor,
+                        Frontier::default(),
+                        None,
+                        Some(UPGRADE_REASON.to_owned()),
+                        None,
+                        vec![],
+                    )
+                }
                 Load::Clean(cursor, verified) => {
-                    let (frontier, meta, body) = checked_parts(verified, link.offer)?;
+                    let (frontier, meta, body, blob_id) = match checked_parts(verified, link.offer)
+                    {
+                        Ok(parts) => parts,
+                        Err(err) => {
+                            child.process.terminate().await;
+                            return Err(err);
+                        }
+                    };
                     let raw = body.len() as u64;
                     // Check the authenticated reservations (including mount identity)
                     // before handing the link or the original body to the writer.
-                    (
-                        cursor,
-                        frontier,
-                        Some(validate(meta)?),
-                        None,
-                        Some(raw),
-                        body,
-                    )
+                    match validate(meta) {
+                        Ok(restored) => (cursor, frontier, Some(restored), None, Some(raw), body),
+                        Err(RestoreError::Upgraded) => {
+                            let cursor = match store
+                                .transition_upgraded(scope, cursor, blob_id, UPGRADE_REASON)
+                                .await
+                            {
+                                Ok(cursor) => cursor,
+                                Err(_) => {
+                                    child.process.terminate().await;
+                                    return Err(INVALID);
+                                }
+                            };
+                            (
+                                cursor,
+                                Frontier::default(),
+                                None,
+                                Some(UPGRADE_REASON.to_owned()),
+                                None,
+                                vec![],
+                            )
+                        }
+                        Err(err) => {
+                            child.process.terminate().await;
+                            return Err(err.into());
+                        }
+                    }
                 }
                 Load::Lost(reason) => {
                     child.process.terminate().await;

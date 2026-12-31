@@ -44,14 +44,23 @@ pub fn inherited() -> io::Result<Option<Inherited>> {
 
 fn offer() -> io::Result<Offer> {
     let executable = executable_sha256()?;
-    let stamp = Sha256::new()
-        .chain_update(b"cant-monty-image-v1\0")
-        .chain_update(executable)
-        .chain_update(BODY_MAGIC)
-        .chain_update(monty::DUMP_VERSION.to_le_bytes())
-        .chain_update(monty::MIN_SUPPORTED_DUMP_VERSION.to_le_bytes())
-        .finalize()
-        .into();
+    let bank = cant_lang_monty::sdk::bank().map_err(io::Error::other)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"cant-monty-image-v2\0");
+    hasher.update(BODY_MAGIC);
+    hasher.update(monty::DUMP_VERSION.to_le_bytes());
+    hasher.update(monty::MIN_SUPPORTED_DUMP_VERSION.to_le_bytes());
+    for part in [
+        bank.module.as_bytes(),
+        bank.public.as_bytes(),
+        bank.samples.as_bytes(),
+        crate::sdk::HELPERS.as_bytes(),
+        crate::values::RESTORE.as_bytes(),
+    ] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    let stamp = hasher.finalize().into();
     Ok(Offer {
         version: VERSION,
         executable,

@@ -3,6 +3,13 @@
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync, writeSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import { Host, Runtime } from "psychoscript";
+import psychoscriptPkg from "psychoscript/package.json" with { type: "json" };
+import { MODULES_SNAPSHOT_SCHEMA } from "./modules.ts";
+
+// Shared runner-side compatibility constants hashed into Offer.stamp.
+export const IDLE_IMAGE_POLICY_VERSION = "cant-psychoscript-idle-v1";
+export const WORKSPACE_LIMITS = { maxOutputBytes: 128 << 10, maxValueDepth: 96 } as const;
 
 // Only runner-authored diagnostics may enter the private checkpoint report.
 export class UnsupportedCheckpoint extends Error {}
@@ -42,6 +49,30 @@ function send(fd: number, header: object) {
   write(fd, bytes);
 }
 
+export function offerStamp(): Buffer {
+  // Probe a fresh empty session from the exact Workspace host-global shape so
+  // psychoscript's own format, opcode/builtin build ID, and host-global hash
+  // are folded into Offer.stamp alongside our runner metadata/policy schemas.
+  const probe = Runtime.make({
+    globals: () => ({ cant: Host.fn(() => null) }),
+    limits: WORKSPACE_LIMITS,
+  }).experimental.session().save();
+  const hasher = createHash("sha256");
+  hasher.update("cant-psychoscript-image-v2\0");
+  for (const part of [
+    psychoscriptPkg.version,
+    String(probe.format),
+    probe.header.build,
+    probe.header.hosts,
+    MODULES_SNAPSHOT_SCHEMA,
+    IDLE_IMAGE_POLICY_VERSION,
+  ]) {
+    hasher.update(part);
+    hasher.update("\0");
+  }
+  return hasher.digest();
+}
+
 function offer() {
   // On Linux the launcher executes a sealed memfd, not the installed path.
   const fd = openSync(process.platform === "linux" ? "/proc/self/exe" : process.execPath, "r");
@@ -57,7 +88,7 @@ function offer() {
     closeSync(fd);
   }
   const executable = hash.digest();
-  const stamp = createHash("sha256").update("cant-psychoscript-image-v1\0").update(executable).digest();
+  const stamp = offerStamp();
   return { version: 2, executable: [...executable], stamp: [...stamp] };
 }
 

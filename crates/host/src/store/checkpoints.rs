@@ -25,9 +25,11 @@ use std::path::Path;
 use tokio::sync::oneshot;
 
 pub(crate) const MAX_RESERVATIONS: usize = 512 * 1024;
-const MAX_HEADER: usize = 512;
+const MAX_HEADER: usize = 1024;
 const MAX_BLOB_ID: usize = 64;
 const MAX_EVICTED_REASON: usize = 512;
+pub(crate) const UPGRADE_REASON: &str =
+    "Cant upgraded; started a fresh REPL workspace — earlier bindings cleared";
 #[cfg(test)]
 pub(super) const JANET_LANGUAGE: &str = "janet";
 
@@ -74,27 +76,62 @@ pub(crate) struct ResumeMeta {
     pub(crate) reservations: Vec<u8>,
 }
 
+/// Format/ABI compatibility key persisted inside authenticated checkpoint
+/// headers. Intentionally excludes raw host/runner executable digests so
+/// forward-compatible rebuilds preserve live checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Abi {
+    pub(crate) version: u32,
+    pub(crate) stamp: [u8; 32],
+}
+
+impl From<Offer> for Abi {
+    fn from(offer: Offer) -> Self {
+        Self {
+            version: offer.version,
+            stamp: offer.stamp,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
+    abi: Abi,
     frontier: Frontier,
     generation: u64,
     usage: Option<RunnerUsage>,
 }
 
-pub(crate) struct Verified(Frontier, ResumeMeta, Vec<u8>, Offer);
+pub(crate) struct Verified(Frontier, ResumeMeta, Vec<u8>, Offer, String);
 impl Verified {
     pub(crate) fn offer(&self) -> Offer {
         self.3
     }
-    pub(crate) fn into_parts(self) -> (Frontier, ResumeMeta, Vec<u8>) {
-        (self.0, self.1, self.2)
+    pub(crate) fn into_parts(self) -> (Frontier, ResumeMeta, Vec<u8>, String) {
+        (self.0, self.1, self.2, self.4)
     }
+}
+
+pub(super) enum VerifyResult {
+    Compatible(Verified),
+    Incompatible { meta: ResumeMeta, blob_id: String },
 }
 
 pub(crate) enum Load {
     Empty(Cursor),
-    Evicted { cursor: Cursor, reason: String },
+    Evicted {
+        cursor: Cursor,
+        reason: String,
+    },
+    /// Clean, HMAC-authenticated checkpoint whose runner ABI differs from the
+    /// live runner. Callers must still verify `MountId` before auto-resetting.
+    Upgraded {
+        cursor: Cursor,
+        meta: ResumeMeta,
+        blob_id: String,
+    },
     Clean(Cursor, Verified),
     Lost(Reason),
 }
@@ -118,7 +155,7 @@ pub(crate) enum Outcome {
 #[derive(Clone)]
 pub(crate) struct Cursor {
     guard: ScopeGuard,
-    offer: Offer,
+    abi: Abi,
     epoch: [u8; 16],
     revision: u64,
     phase: &'static str,
@@ -182,10 +219,9 @@ fn shape(tx: &Transaction<'_>, language: &str, s: &Scope) -> Result<Option<bool>
 }
 
 #[derive(Serialize)]
-struct AuthV3Fields<'a> {
+struct AuthV4Fields<'a> {
     language: &'a str,
     scope: &'a Scope,
-    offer: Offer,
     epoch: [u8; 16],
     revision: u64,
     phase: &'a str,
@@ -416,7 +452,7 @@ fn collect_evictable_candidates(
 }
 
 impl Cursor {
-    fn auth_v3(
+    fn auth_v4(
         &self,
         seal: &Seal,
         blob_id: Option<&str>,
@@ -426,10 +462,9 @@ impl Cursor {
         tag: Option<&[u8]>,
     ) -> Result<[u8; 32]> {
         seal.authenticate(
-            AuthV3Fields {
+            AuthV4Fields {
                 language: self.guard.language(),
                 scope: self.guard.scope(),
-                offer: self.offer,
                 epoch: self.epoch,
                 revision: self.revision,
                 phase: self.phase,
@@ -458,7 +493,7 @@ impl Cursor {
         }
         self.revision = self.revision.checked_add(1).ok_or(Fault::Invalid)?;
         self.phase = phase;
-        self.tag = self.auth_v3(seal, None, 0, 0, [&[]; 3], None)?;
+        self.tag = self.auth_v4(seal, None, 0, 0, [&[]; 3], None)?;
         let s = self.guard.scope();
         let lang = self.guard.language();
         let ts = now_ms() as i64;
@@ -730,14 +765,14 @@ fn decode_meta(row: &rusqlite::Row<'_>, seal: &Seal, lang: &str, s: &Scope) -> R
 }
 
 impl CleanMeta {
-    fn verify(
+    pub(super) fn verify(
         self,
         objects: &dyn super::object_store::ObjectStore,
         seal: &Seal,
         lang: &str,
         scope: &Scope,
         offers: &[Offer],
-    ) -> Result<Verified> {
+    ) -> Result<VerifyResult> {
         let Self {
             stored,
             header,
@@ -747,12 +782,14 @@ impl CleanMeta {
             compressed_bytes,
             ..
         } = self;
-        let legacy = sidecar::is_legacy_v2_blob_id(&blob_id);
+        if sidecar::is_legacy_v2_blob_id(&blob_id) {
+            return Err(Fault::Invalid);
+        }
         let body = sidecar::read_sidecar_bounded_from(
             objects,
             &blob_id,
             raw_bytes,
-            (!legacy).then_some(compressed_bytes),
+            Some(compressed_bytes),
             MAX_BODY_HARD,
         )?;
         let StoredCursor {
@@ -762,38 +799,25 @@ impl CleanMeta {
             tag,
         } = stored;
         let parts: [&[u8]; 3] = [&header, &reservations, &body];
-        let offer = offers
-            .iter()
-            .copied()
-            .find(|&offer| {
-                if legacy {
-                    seal.verify_v2(
-                        (scope, offer, epoch, revision, "clean", attempt),
-                        parts,
-                        &tag,
-                    )
-                } else {
-                    seal.authenticate(
-                        AuthV3Fields {
-                            language: lang,
-                            scope,
-                            offer,
-                            epoch,
-                            revision,
-                            phase: "clean",
-                            attempt,
-                            blob_id: Some(&blob_id),
-                            raw_bytes,
-                            compressed_bytes,
-                        },
-                        parts,
-                        Some(&tag),
-                    )
-                }
-                .is_ok()
-            })
-            .ok_or(Fault::Invalid)?;
+        // Step 1 (Authenticity): verify host HMAC over metadata, header (including
+        // stored ABI), reservations, and body before checking ABI compatibility.
+        seal.authenticate(
+            AuthV4Fields {
+                language: lang,
+                scope,
+                epoch,
+                revision,
+                phase: "clean",
+                attempt,
+                blob_id: Some(&blob_id),
+                raw_bytes,
+                compressed_bytes,
+            },
+            parts,
+            Some(&tag),
+        )?;
         let Header {
+            abi,
             frontier,
             generation,
             usage,
@@ -801,16 +825,19 @@ impl CleanMeta {
         if !valid(frontier, attempt) || generation == 0 {
             return Err(Fault::Invalid);
         }
-        Ok(Verified(
-            frontier,
-            ResumeMeta {
-                generation,
-                usage,
-                reservations,
-            },
-            body,
-            offer,
-        ))
+        let meta = ResumeMeta {
+            generation,
+            usage,
+            reservations,
+        };
+        // Step 2 (Compatibility): compare authenticated ABI against candidate offers.
+        if let Some(offer) = offers.iter().copied().find(|&o| Abi::from(o) == abi) {
+            Ok(VerifyResult::Compatible(Verified(
+                frontier, meta, body, offer, blob_id,
+            )))
+        } else {
+            Ok(VerifyResult::Incompatible { meta, blob_id })
+        }
     }
 }
 
@@ -962,7 +989,7 @@ impl StateStore {
 
         let cursor = |phase, stored: &StoredCursor| Cursor {
             guard: guard.clone(),
-            offer,
+            abi: Abi::from(offer),
             epoch: stored.epoch,
             revision: stored.revision,
             phase,
@@ -1002,22 +1029,117 @@ impl StateStore {
                 return Err(Fault::Stale);
             }
             let seal = registry.seal().ok_or(Fault::Private)?;
-            let Ok(verified) = clean.verify(
+            let outcome = match clean.verify(
                 objects.as_ref(),
                 seal,
                 guard.language(),
                 guard.scope(),
                 &[offer],
-            ) else {
-                return Ok(Load::Lost(Reason::Invalid));
+            ) {
+                Ok(outcome) => outcome,
+                Err(_) => return Ok(Load::Lost(Reason::Invalid)),
             };
             if guard.is_revoked() {
                 return Err(Fault::Stale);
             }
-            Ok(Load::Clean(cursor, verified))
+            match outcome {
+                VerifyResult::Compatible(verified) => Ok(Load::Clean(cursor, verified)),
+                VerifyResult::Incompatible { meta, blob_id } => Ok(Load::Upgraded {
+                    cursor,
+                    meta,
+                    blob_id,
+                }),
+            }
         })
         .await
         .map_err(|_| Fault::Store)?
+    }
+
+    /// Atomically transition a clean, HMAC-authenticated checkpoint that failed
+    /// forward-compatibility (ABI or builtin catalog upgrade, with matching
+    /// `MountId`) into an authenticated `phase = 'evicted'` tombstone (`attempt = 0`),
+    /// deleting the obsolete sidecar blob so the workspace starts fresh cleanly.
+    pub(crate) async fn transition_upgraded(
+        &self,
+        guard: &ScopeGuard,
+        mut cursor: Cursor,
+        blob_id: String,
+        reason: &str,
+    ) -> Result<Cursor> {
+        if !guard.same_epoch(&cursor.guard)
+            || cursor.phase != "clean"
+            || reason.len() > MAX_EVICTED_REASON
+        {
+            return Err(Fault::Stale);
+        }
+        let reason_owned = reason.to_owned();
+        let expected_rev = cursor.revision;
+        let expected_attempt = cursor.attempt;
+        let expected_tag = cursor.tag;
+        let next_revision = expected_rev.checked_add(1).ok_or(Fault::Invalid)?;
+        let next = self
+            .checkpoint(guard, move |tx, _, seal, _| {
+                let s = cursor.guard.scope();
+                let lang = cursor.guard.language();
+                if !matches!(shape(tx, lang, s)?, Some(true)) {
+                    return Err(Fault::Stale);
+                }
+                let tag = seal.authenticate_evicted(
+                    EvictedAuthFields {
+                        language: lang,
+                        sid: &s.sid,
+                        cwd: &s.cwd,
+                        owner: s.owner.as_deref(),
+                        home: s.partition.channel(),
+                        slot: s.slot(),
+                        lease: s.version(),
+                        epoch: &cursor.epoch,
+                        revision: next_revision,
+                        phase: "evicted",
+                        reason: &reason_owned,
+                    },
+                    None,
+                )?;
+                let count = tx.execute(
+                    "UPDATE repl_checkpoints
+                     SET revision=?1, phase='evicted', attempt=0, header=x'', reservations=x'',
+                         tag=?2, blob_id=NULL, raw_bytes=0, compressed_bytes=0,
+                         last_used_at_ms=?3, evicted_reason=?4
+                     WHERE language=?5 AND sid=?6 AND cwd=?7 AND epoch=?8 AND revision=?9
+                       AND phase='clean' AND tag=?10 AND owner IS ?11 AND home IS ?12
+                       AND slot IS ?13 AND lease IS ?14 AND attempt=?15",
+                    params![
+                        next_revision,
+                        tag,
+                        now_ms() as i64,
+                        reason_owned,
+                        lang,
+                        s.sid,
+                        s.cwd,
+                        cursor.epoch,
+                        expected_rev,
+                        expected_tag,
+                        s.owner,
+                        s.partition.channel(),
+                        s.slot(),
+                        s.version(),
+                        expected_attempt
+                    ],
+                )?;
+                if count != 1 {
+                    return Err(Fault::Stale);
+                }
+                cursor.revision = next_revision;
+                cursor.phase = "evicted";
+                cursor.attempt = 0;
+                cursor.tag = tag;
+                Ok(cursor)
+            })
+            .await?;
+        if let Some(objects) = self.objects() {
+            let _ = sidecar::delete_sidecar_from(objects.as_ref(), &blob_id);
+        }
+        Ok(next)
     }
 
     pub(crate) async fn begin(
@@ -1071,7 +1193,7 @@ impl StateStore {
             });
         };
 
-        if offer != cursor.offer
+        if Abi::from(offer) != cursor.abi
             || !valid(frontier, cursor.attempt)
             || meta.generation == 0
             || !(1..=MAX_BODY_HARD).contains(&body.len())
@@ -1099,6 +1221,7 @@ impl StateStore {
         }
 
         let header = serde_json::to_vec(&Header {
+            abi: cursor.abi,
             frontier,
             generation: meta.generation,
             usage: meta.usage,
@@ -1121,7 +1244,7 @@ impl StateStore {
         let objects_bg = std::sync::Arc::clone(&objects);
 
         // Off-actor: zstd compression + fsync + atomic rename FIRST so exact compressed_bytes
-        // is authenticated into the streaming v3 HMAC.
+        // is authenticated into the streaming v4 HMAC.
         let (new_tag, compressed_bytes) = tokio::task::spawn_blocking(move || {
             if guard_bg.is_revoked() {
                 return Err(Fault::Stale);
@@ -1129,10 +1252,9 @@ impl StateStore {
             let seal = registry.seal().ok_or(Fault::Private)?;
             let compressed = sidecar::write_sidecar_to(objects_bg.as_ref(), &blob_id_bg, &body)?;
             let tag_res = seal.authenticate(
-                AuthV3Fields {
+                AuthV4Fields {
                     language: cursor_bg.guard.language(),
                     scope: cursor_bg.guard.scope(),
-                    offer: cursor_bg.offer,
                     epoch: cursor_bg.epoch,
                     revision: next_revision,
                     phase: "clean",

@@ -34,8 +34,7 @@ fn offer() -> io::Result<Offer> {
     let executable = executable_sha256()?;
     let (abi, config) = Vm::image_abi();
     let stamp = Sha256::new()
-        .chain_update(b"cant-janet-image-v1\0")
-        .chain_update(executable)
+        .chain_update(b"cant-janet-image-v2\0")
         .chain_update(abi)
         .chain_update(config.to_be_bytes())
         .finalize()

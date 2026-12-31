@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
 import type { Duplex } from "node:stream";
+import { offerStamp } from "./checkpoint.ts";
 
 const hash = createHash("sha256");
 for await (const chunk of createReadStream(process.execPath)) hash.update(chunk);
@@ -11,7 +12,7 @@ const executable = hash.digest();
 const offer = {
   version: 2,
   executable: [...executable],
-  stamp: [...createHash("sha256").update("cant-psychoscript-image-v1\0").update(executable).digest()],
+  stamp: [...offerStamp()],
 };
 const mounts = [...createHash("sha256").update("cant/janet/mounts/v1\0[]").digest()];
 const fresh = { launch: 7, offer, mounts_len: 2, mounts, start: "Fresh" };

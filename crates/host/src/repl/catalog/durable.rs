@@ -40,13 +40,43 @@ fn fingerprint(catalog: &CapabilityCatalog, set: Builtins) -> Option<([u8; 32], 
 }
 
 impl Reservations {
-    fn decode(bytes: &[u8], catalog: &CapabilityCatalog) -> Result<(Self, Builtins), RestoreError> {
+    fn parse(bytes: &[u8]) -> Result<Self, RestoreError> {
         if bytes.len() > MAX_RESERVATIONS || bytes.first() != Some(&b'{') {
             return Err(Invalid);
         }
         let r: Reservations = serde_json::from_slice(bytes).map_err(|_| Invalid)?;
         if r.version != VERSION || r.entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
             return Err(Invalid);
+        }
+        let mut total_bytes = 0usize;
+        let mut replies = 0usize;
+        for Entry(_, _, owner, _, shape, _, cost) in &r.entries {
+            total_bytes = total_bytes.checked_add(*cost).ok_or(Invalid)?;
+            replies += usize::from(*owner == Owner::Reply);
+            if *cost == 0
+                || total_bytes > MAX_CONTRACT_BYTES
+                || replies > MAX_REPLY_NAMES
+                || blake3::Hash::from_hex(shape).is_err()
+            {
+                return Err(Invalid);
+            }
+        }
+        Ok(r)
+    }
+
+    fn decode(
+        bytes: &[u8],
+        catalog: &CapabilityCatalog,
+        expected_mounts: Option<MountId>,
+    ) -> Result<(Self, Builtins), RestoreError> {
+        let r = Self::parse(bytes)?;
+        // Enforce MountId after structural checks and before builtin-catalog
+        // compatibility so a prelude mismatch never silently degrades into an
+        // upgrade reset, while malformed blobs still fail as Invalid.
+        if let Some(id) = expected_mounts {
+            if r.mounts != id {
+                return Err(Mismatch);
+            }
         }
         // Match an entire known catalog, never a client-supplied subset. Replay
         // neither old declarations nor new capabilities into a retained worker.
@@ -58,7 +88,10 @@ impl Reservations {
             Builtins::BeforeDataTools,
         ] {
             let (digest, count) = fingerprint(catalog, set).ok_or(Invalid)?;
-            if digest == r.builtins && count + r.entries.len() <= MAX_BINDINGS {
+            if digest == r.builtins {
+                if count + r.entries.len() > MAX_BINDINGS {
+                    return Err(Invalid);
+                }
                 // Retired adapters still own their spellings. Reject conflicts
                 // in offline preflight, not only during a live restore.
                 if set != Builtins::Current {
@@ -88,14 +121,14 @@ impl Reservations {
                 return Ok((r, set));
             }
         }
-        Err(Invalid)
+        Err(RestoreError::Upgraded)
     }
 }
 
 impl CapabilityCatalog {
     /// Offline preflight covers the builtin contract, not a live mount projection.
     pub(crate) fn accepts_checkpoint_reservations(&self, bytes: &[u8]) -> bool {
-        Reservations::decode(bytes, self).is_ok()
+        Reservations::decode(bytes, self, None).is_ok()
     }
 
     #[cfg(test)]
@@ -181,6 +214,20 @@ impl GenerationContracts {
         Some(bytes)
     }
 
+    /// Validate structural integrity and `MountId` on a clean, HMAC-verified
+    /// checkpoint whose runner ABI changed, without requiring the old builtin
+    /// catalog fingerprint to still match.
+    pub(in crate::repl) fn check_mounts_only(
+        bytes: &[u8],
+        id: MountId,
+    ) -> Result<(), RestoreError> {
+        let r = Reservations::parse(bytes)?;
+        if r.mounts != id {
+            return Err(Mismatch);
+        }
+        Ok(())
+    }
+
     pub(in crate::repl) fn unpack(
         bytes: &[u8],
         catalog: &CapabilityCatalog,
@@ -188,7 +235,7 @@ impl GenerationContracts {
         id: MountId,
         rows: &[MountedPrelude],
     ) -> Result<Self, RestoreError> {
-        let (r, builtins) = Reservations::decode(bytes, catalog)?;
+        let (r, builtins) = Reservations::decode(bytes, catalog, Some(id))?;
         let mut locks = Self {
             builtins,
             ..Self::default()
@@ -717,7 +764,22 @@ mod tests {
             assert!(invalid(&serde_json::to_vec(&record).unwrap()), "{field}");
         }
         catalog.register(cap("room/set", "room/set"));
-        assert!(invalid(&bytes));
+        // Mount mismatch still takes precedence over a builtin catalog upgrade so
+        // prelude mismatches never auto-reset.
+        assert!(matches!(
+            GenerationContracts::unpack(&bytes, &catalog, &Janet, id(&current), &current),
+            Err(Mismatch)
+        ));
+        // When mounts match and only the builtin catalog changed, report Upgraded.
+        assert!(matches!(
+            GenerationContracts::unpack(&bytes, &catalog, &Janet, id(&[]), &[]),
+            Err(RestoreError::Upgraded)
+        ));
+        assert!(GenerationContracts::check_mounts_only(&bytes, id(&[])).is_ok());
+        assert!(matches!(
+            GenerationContracts::check_mounts_only(&bytes, id(&current)),
+            Err(Mismatch)
+        ));
         let disabled = CallCatalog::plan(
             &catalog,
             &Janet,

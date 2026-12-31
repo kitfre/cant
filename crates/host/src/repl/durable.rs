@@ -471,6 +471,12 @@ impl Durable {
                 self.announced_live_only = None;
                 text.push_str("\n\nWorkspace durability restored.");
             }
+            Some(DurabilityNotice::Evicted(reason))
+                if reason == crate::store::checkpoints::UPGRADE_REASON =>
+            {
+                text.push_str("\n\n");
+                text.push_str(&reason);
+            }
             Some(DurabilityNotice::Evicted(reason)) => {
                 text.push_str(&format!("\n\nWorkspace started fresh ({reason})."));
             }

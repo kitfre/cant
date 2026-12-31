@@ -10,7 +10,7 @@ use std::io;
 
 // Subscription runs synchronously in Monty. Inputs are a fresh map on each
 // feed; result recall uses explicit methods so snapshots can stay host-side.
-const HELPERS: &str = r#"
+pub(crate) const HELPERS: &str = r#"
 def _cant_helpers(calls, restore):
     from dataclasses import dataclass
     @dataclass(frozen=True)

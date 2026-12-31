@@ -9,6 +9,7 @@ type Module = {
   exports: { name: string; params: string[]; doc: string }[];
 };
 type Candidate = { info: Module; declaration: () => string };
+export const MODULES_SNAPSHOT_SCHEMA = "cant-psychoscript-modules-v1";
 type Loaded = Module & { cellId: string };
 
 const reserved = new Set([...globalNames, "cant", "inputs", "tools", "modules", "arguments", "eval", "await", "yield"]);

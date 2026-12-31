@@ -205,6 +205,7 @@ impl ReplWorkspace {
             let Ok(command) = self.language.runner_command() else {
                 return Ok(Stage::Lost(None));
             };
+            let allow_upgrade = matches!(d.phase, Phase::Cold(None));
             let open = RunnerExecutor::open_checkpoint(
                 command,
                 self.language.identity(),
@@ -216,7 +217,23 @@ impl ReplWorkspace {
                     if self.catalog.version() != d.version {
                         return Err(RestoreError::Invalid);
                     }
-                    restore_generation(meta, &self.catalog, self.language.as_ref(), id, &rows)
+                    match restore_generation(meta, &self.catalog, self.language.as_ref(), id, &rows)
+                    {
+                        Err(RestoreError::Upgraded) if !allow_upgrade => Err(RestoreError::Invalid),
+                        other => other,
+                    }
+                },
+                |meta| {
+                    if !allow_upgrade
+                        || self.catalog.version() != d.version
+                        || meta.generation == 0
+                        || meta.generation == u64::MAX
+                        || (self.language.identity().guest() == Some(GuestId::Janet)
+                            && meta.usage.is_some())
+                    {
+                        return Err(RestoreError::Invalid);
+                    }
+                    GenerationContracts::check_mounts_only(&meta.reservations, id)
                 },
             );
             let result = tokio::select! {

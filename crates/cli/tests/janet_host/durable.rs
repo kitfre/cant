@@ -682,7 +682,7 @@ async fn readonly_metadata_op_respects_drain_ticket_gate() {
 }
 
 #[tokio::test]
-async fn incompatible_runner_checkpoint_guides_agent_to_op_reset_and_recovers() {
+async fn rebuilt_runner_restores_same_abi_and_tamper_requires_op_reset() {
     use cant_host::runner_process::RunnerExecutable;
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -700,8 +700,8 @@ async fn incompatible_runner_checkpoint_guides_agent_to_op_reset_and_recovers() 
             .unwrap();
         f.write_all(&raw).unwrap();
         if extra {
-            // Append a trailing NUL byte so the ELF still executes cleanly but
-            // produces a distinct SHA-256 runner offer digest (upgraded runner).
+            // Append a trailing NUL byte so the ELF still executes cleanly with
+            // the same Janet ABI while producing a distinct SHA-256 executable digest.
             f.write_all(&[0]).unwrap();
         }
     }
@@ -714,10 +714,48 @@ async fn incompatible_runner_checkpoint_guides_agent_to_op_reset_and_recovers() 
     );
     a.close().await;
 
+    // 1) Rebuilt runner with identical ABI restores live Janet definitions cleanly.
     let lang_b = JanetLanguage::with_runner(RunnerExecutable::pin_janet(&worker_b, None).unwrap());
     let mut b = Disk::with_spec_for(dir.path(), spec(), SID, lang_b);
+    let restored = b.run(eval("(+ old-answer 1)")).await;
+    assert!(!restored.is_error, "{}", restored.text);
+    assert_eq!(restored.status, "ok", "{}", restored.text);
+    assert_eq!(envelope(&restored)["preview"], "43");
+    b.close().await;
+
+    // 2) Clean HMAC-valid checkpoint under an upgraded builtin catalog starts
+    // fresh automatically without requiring op="reset".
+    let lang_c = JanetLanguage::with_runner(RunnerExecutable::pin_janet(&worker_b, None).unwrap());
+    let mut c = Disk::with_spec_for(dir.path(), spec(), SID, lang_c);
+    cant_host::capabilities::files::register(c.mgr.catalog());
+    let upgraded = c.run(eval("(+ 20 22)")).await;
+    assert!(!upgraded.is_error, "{}", upgraded.text);
+    assert_eq!(upgraded.status, "ok", "{}", upgraded.text);
+    assert_eq!(envelope(&upgraded)["preview"], "42");
+    assert!(
+        upgraded
+            .text
+            .contains("Cant upgraded; started a fresh REPL workspace — earlier bindings cleared"),
+        "{}",
+        upgraded.text
+    );
+    assert_eq!(c.run(eval("old-answer")).await.status, "error");
+    c.close().await;
+
+    // 3) Tampered HMAC tag still fails closed with status="lost", guides to
+    // op="reset", and recovers only after an explicit reset.
+    let db_path = dir.path().join("state/cant.db");
+    let db = cant_host::store::schema::open_in_memory().unwrap();
+    db.execute("ATTACH DATABASE ?1 AS fixture", [db_path.to_str().unwrap()])
+        .unwrap();
+    db.execute("UPDATE fixture.repl_checkpoints SET tag = zeroblob(32)", [])
+        .unwrap();
+    drop(db);
+
+    let lang_d = JanetLanguage::with_runner(RunnerExecutable::pin_janet(&worker_b, None).unwrap());
+    let mut d = Disk::with_spec_for(dir.path(), spec(), SID, lang_d);
     for code in ["(tools/demo/read {})", "(+ 1 2)"] {
-        let lost = b.run(eval(code)).await;
+        let lost = d.run(eval(code)).await;
         assert!(lost.is_error, "{}", lost.text);
         assert_eq!(lost.status, "lost", "{}", lost.text);
         assert!(
@@ -727,18 +765,17 @@ async fn incompatible_runner_checkpoint_guides_agent_to_op_reset_and_recovers() 
         );
         assert!(lost.text.contains("op=\"reset\""), "{}", lost.text);
     }
-    assert!(b.calls.is_empty());
+    assert!(d.calls.is_empty());
 
-    let reset = b.run(ReplRequest::Reset).await;
+    let reset = d.run(ReplRequest::Reset).await;
     assert!(!reset.is_error, "{}", reset.text);
     assert_eq!(reset.status, "ok", "{}", reset.text);
 
-    let fresh = b.run(eval("(+ 20 22)")).await;
+    let fresh = d.run(eval("(+ 20 22)")).await;
     assert!(!fresh.is_error, "{}", fresh.text);
     assert_eq!(fresh.status, "ok", "{}", fresh.text);
     assert_eq!(envelope(&fresh)["preview"], "42");
     assert_eq!((fresh.generation, fresh.submission_id), (1, Some(1)));
     assert_ne!(fresh.workspace_id, reset.workspace_id);
-    assert_eq!(b.run(eval("old-answer")).await.status, "error");
-    b.close().await;
+    d.close().await;
 }
