@@ -264,6 +264,7 @@ impl SessionManager {
                 }
             }
             let live = entry.runtime.take_live().unwrap();
+            mgr.unregister_pins(session_id);
             entry.summary.cwd = new_cwd.clone();
             entry.summary.status = SessionStatus::Hibernated;
             entry.set_driver_handle(None);
@@ -505,6 +506,7 @@ impl SessionManager {
                         updated_at: now_ms(),
                     })?;
                 }
+                self.unregister_pins(session_id);
                 let was_error = entry.summary.status == SessionStatus::Error;
                 entry.summary.cwd = new_cwd.clone();
                 entry.summary.status = SessionStatus::Hibernated;

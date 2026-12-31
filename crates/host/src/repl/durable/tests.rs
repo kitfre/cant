@@ -1,4 +1,4 @@
-//! Admission only: the missing child stands in for an idle exit. No worker is launched.
+//! The admission fixture uses a missing child to stand in for an idle exit.
 use super::*;
 use crate::comms::{
     env::{CasExpectation, RoomSetOpts},
@@ -1078,6 +1078,38 @@ async fn reservation_overflow_does_not_downgrade_or_publish_a_turn() {
         matches!(ws.stage(f.intent(), true, &Default::default(), &[]).await, Err(e) if e == admission::OVERFLOW)
     );
     f.unchanged(&ws);
+    drop(ws);
+    f.mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn rotation_probe_preserves_live_runner_and_pending_notice() {
+    let f = Idle::new(true).await;
+    let mut ws = f.slot.lock().await;
+    let mut runner = crate::repl::tests::runner(
+        r#"
+        echo '{"type":"complete","runId":"r1","ok":false,"error":{"name":"GuestError","message":"no metadata"}}'
+        read -r frame
+        echo '{"type":"complete","runId":"r2","ok":true,"value":{"items":[{"name":"apple"}]}}'
+        read -r frame"#,
+    );
+    let _peer = runner.mock_checkpoint_link(OFFER).await;
+    ws.executor = Some(runner);
+    let d = ws.durable.as_mut().unwrap();
+    d.pending_notice = Some(DurabilityNotice::Restored);
+    d.version += 1;
+    assert_eq!(ws.rotation_bindings().await, None); // stale catalog: no frame sent
+    f.unchanged(&ws);
+    ws.durable.as_mut().unwrap().version -= 1;
+    assert_eq!(ws.rotation_bindings().await, None); // guest error
+    f.unchanged(&ws);
+    assert_eq!(ws.rotation_bindings().await, Some(vec!["apple".into()]));
+    f.unchanged(&ws);
+    assert!(ws.executor.as_mut().unwrap().checkpoint_idle());
+    assert!(matches!(
+        ws.durable.as_ref().unwrap().pending_notice,
+        Some(DurabilityNotice::Restored)
+    ));
     drop(ws);
     f.mgr.shutdown().await;
 }

@@ -49,13 +49,16 @@ exec sleep 30
     let (store, _) = StateStore::open(&cfg).unwrap();
     let store = Arc::new(store);
     let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
-    let mgr = Arc::new(SessionManager::with_store(
+    let mgr = Arc::new(SessionManager::build_with_languages(
         Arc::clone(&comms),
         InteractiveLaunchConfig {
             agy: fixture.launch_config(),
             ..Default::default()
         },
-        Arc::clone(&store),
+        Some(Arc::clone(&store)),
+        Arc::new(JobManager::new(Default::default())),
+        crate::language::TEST_JANET,
+        vec![crate::language::TEST_MONTY],
     ));
     mgr.daemon_socket
         .set(root.path().join("cant.sock"))
@@ -99,6 +102,37 @@ exec sleep 30
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
 
+    // Make a different guest available and arm the policy after startup. A
+    // deferred cwd checkpoint is not a request to reconsider the guest.
+    let (tx, policy) = tokio::sync::mpsc::channel(1);
+    let (adapter, _) = mgr.adapters.attach(
+        "policy".into(),
+        "host".into(),
+        cant_protocol::daemon::AdapterScope::Global,
+        false,
+        None,
+        vec![],
+        tx,
+    );
+    assert!(mgr.adapters.claim_guest_policy(&adapter));
+    assert!(!mgr.inner.lock().unwrap().sessions[&started.id].guest_pinned);
+    assert_eq!(
+        mgr.available_backends_for_driver(InteractiveDriver::Agy)
+            .len(),
+        2
+    );
+    store.enable_janet().unwrap();
+    let scope = mgr
+        .checkpoint_scope(
+            "janet",
+            &started.id,
+            &dir_a_canon,
+            None,
+            &Default::default(),
+            &JanetObservation::Managed(launch_v1.clone()),
+        )
+        .unwrap();
+
     // Self-migrate while the turn is Running.
     let (mid, mode) = mgr.set_cwd(&started.id, &dir_b_canon).await.unwrap();
     assert_eq!(mode, CwdSwitchMode::DeferredAfterTurn);
@@ -127,10 +161,17 @@ exec sleep 30
         "active launch must not accept new cwd before rotation"
     );
 
+    assert!(!scope.is_revoked());
     // Release the running turn; it finishes cleanly and rotates to Hibernated.
     fs::write(&gate_file, "go").unwrap();
     wait_for_status(&mut events, &started.id, SessionStatus::Hibernated).await;
 
+    assert!(policy.is_empty(), "cwd-only restart called guest policy");
+    assert_eq!(
+        mgr.inner.lock().unwrap().sessions[&started.id].repl_guest,
+        Some(GuestId::Janet)
+    );
+    assert!(scope.authority_revoked().is_cancelled());
     // Old launch is now revoked; SQLite holds new cwd, cleared driver handle, and pending seed.
     assert!(mgr
         .managed_launch_language(&started.id, &dir_a_canon, "agy", &launch_v1)

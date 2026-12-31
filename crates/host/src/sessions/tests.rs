@@ -10978,6 +10978,41 @@ exec sleep 10"#;
     }
 
     #[tokio::test]
+    async fn hibernated_set_cwd_revokes_parked_runner_and_carried_pins() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new(false, false);
+        fs::set_permissions(&w.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mgr = w.boot();
+        mgr.daemon_socket.set(w.dir.join("fixture.sock")).unwrap();
+        mgr.store.as_ref().unwrap().enable_janet().unwrap();
+        let (_inbox, launch) = publish_pi(&mgr, CHIEF);
+        let scope = w.managed(&mgr, CHIEF, &launch).unwrap();
+        let pins = Arc::new(crate::capabilities::workspace::Pins::default());
+        pins.set_for_test("fruit", json!("pear"));
+        scope.set_parked(true);
+        mgr.carry_pins(&scope, pins.clone());
+        {
+            let mut inner = mgr.inner.lock().unwrap();
+            let entry = inner.sessions.get_mut(CHIEF).unwrap();
+            entry.runtime.take_live();
+            entry.summary.status = SessionStatus::Hibernated;
+        }
+        assert!(scope.is_revoked() && scope.parked());
+        assert_eq!(mgr.snapshot_pins(CHIEF), pins.snapshot());
+        let other = tempfile::tempdir().unwrap();
+        mgr.set_cwd(CHIEF, other.path().to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(scope.authority_revoked().is_cancelled());
+        assert!(!scope.parked());
+        assert!(mgr.snapshot_pins(CHIEF).is_empty());
+        mgr.set_cwd(CHIEF, w.dir.to_str().unwrap()).await.unwrap();
+        assert!(!scope.parked());
+        assert!(mgr.snapshot_pins(CHIEF).is_empty());
+        w.close(mgr);
+    }
+
+    #[tokio::test]
     async fn janet_pi_detach_rejects_queued_forget_even_if_same_handle_reattaches() {
         use crate::store::checkpoints::{Load, Outcome, ResumeMeta, Save};
         use cant_protocol::runner::checkpoint::{Frontier, Offer};

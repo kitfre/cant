@@ -312,6 +312,7 @@ pub enum StoreOp {
     },
     AppendContextFrame(Box<context::NewContextFrame>),
     RotateSession {
+        cwd: String,
         switch_guest: Option<GuestId>,
         session_id: String,
         active_checkpoint_id: String,
@@ -2333,6 +2334,7 @@ fn apply_op_collecting(
             let _ = context::append_frame(conn, blobs, req, max_context_frames)?;
         }
         StoreOp::RotateSession {
+            cwd,
             switch_guest,
             session_id,
             active_checkpoint_id,
@@ -2363,12 +2365,13 @@ fn apply_op_collecting(
                          pending_rotation_cp_id = NULL,
                          updated_at = ?3,
                          repl_guest = COALESCE(?4, repl_guest)
-                     WHERE id = ?1 AND status != 'stopped' AND (?4 IS NULL OR guest_pinned = 0)",
+                     WHERE id = ?1 AND status != 'stopped' AND (?4 IS NULL OR guest_pinned = 0) AND cwd = ?5",
                     params![
                         session_id,
                         active_checkpoint_id,
                         *updated_at as i64,
-                        switch_guest.map(GuestId::as_str)
+                        switch_guest.map(GuestId::as_str),
+                        cwd
                     ],
                 )
                 .map_err(|e| format!("rotate session {session_id}: {e}"))?;

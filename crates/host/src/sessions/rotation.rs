@@ -663,6 +663,7 @@ impl SessionManager {
         // `inner` so no concurrent `UpsertSession` (e.g. rename) can overwrite the rotated state!
         if let Some(ref store) = self.store {
             store.commit(StoreOp::RotateSession {
+                cwd: entry.summary.cwd.clone(),
                 switch_guest: None,
                 session_id: session_id.to_owned(),
                 active_checkpoint_id: checkpoint_id.clone(),
@@ -742,7 +743,7 @@ impl SessionManager {
         mgr: &Arc<Self>,
         session_id: &str,
         runtime_gen: u64,
-        cp_id: Option<String>,
+        rotation: PendingRotation,
         is_manual: bool,
         proc: InteractiveBackend,
         push_guard: Option<PushGuard>,
@@ -752,6 +753,10 @@ impl SessionManager {
     ) -> Result<(), Box<(InteractiveBackend, Option<PushGuard>, String)>> {
         // Only live context boundaries roll a guest, not cwd-only restarts, bounces
         // or snapshots. The generation fence below still owns the final decision.
+        let PendingRotation {
+            checkpoint_id: cp_id,
+            cwd_change,
+        } = rotation;
         let mut switch_guest = None;
         let mut workspace = None;
         if cp_id.is_some() && mgr.store.is_some() {
@@ -763,9 +768,20 @@ impl SessionManager {
                 if entry.runtime.generation != runtime_gen || stop.is_cancelled() {
                     return Ok(());
                 }
-                (entry.summary.clone(), entry.guest_pinned, entry.repl_guest)
+                let mut summary = entry.summary.clone();
+                // The deferred destination is already in the summary. Only the
+                // retiring launch's original directory may need a final flush.
+                let old = if cwd_change {
+                    entry.runtime.janet_launch.as_ref().and_then(|launch| {
+                        summary.cwd = launch.cwd().to_owned();
+                        entry.repl_guest
+                    })
+                } else {
+                    entry.repl_guest
+                };
+                (summary, entry.guest_pinned, old)
             };
-            if let Some(old) = old.filter(|_| !pinned) {
+            if let Some(old) = old.filter(|_| !cwd_change && !pinned) {
                 switch_guest = mgr.rotation_guest(&summary, old, stop).await;
             }
             if let (Some(workspaces), Some(old)) = (mgr.janet_launches.get(), old) {
@@ -837,6 +853,7 @@ impl SessionManager {
             }
             if let (Some(store), Some(cp_id)) = (mgr.store.as_ref(), target_cp_id.as_ref()) {
                 if let Err(err) = store.commit(StoreOp::RotateSession {
+                    cwd: entry.summary.cwd.clone(),
                     switch_guest,
                     session_id: session_id.to_owned(),
                     active_checkpoint_id: cp_id.clone(),
@@ -854,7 +871,15 @@ impl SessionManager {
                 }
             }
             // Park before cancelling the launch, and revoke before releasing either lock.
-            let names = workspace.as_mut().map(|ws| ws.commit()).unwrap_or_default();
+            let names = if cwd_change {
+                mgr.unregister_pins(session_id);
+                vec![]
+            } else {
+                workspace
+                    .as_mut()
+                    .map(|ws| ws.commit(mgr))
+                    .unwrap_or_default()
+            };
             let live = entry.runtime.take_live().unwrap();
             drop(workspace);
             if let Some(new) = switch_guest {

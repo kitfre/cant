@@ -597,6 +597,18 @@ impl Registry {
                 }
             }
             StoreOp::DeleteSession(id) | StoreOp::StopSession(id) => self.revoke_owner(id),
+            // Deferred cwd changes keep the old launch valid until its turn ends.
+            // RotateSession is the commit boundary for that case, including a
+            // parked runner not yet reclaimed by the current launch.
+            StoreOp::SetSessionCwd {
+                session_id,
+                cwd,
+                deferred: false,
+                ..
+            }
+            | StoreOp::RotateSession {
+                session_id, cwd, ..
+            } => self.revoke(|s| s.owner.as_ref() == Some(session_id) && s.cwd != *cwd),
             StoreOp::RevokePeer { session_id, .. } => self.revoke(|s| {
                 s.owner.as_ref() == Some(session_id) && !s.current(db).unwrap_or(false)
             }),

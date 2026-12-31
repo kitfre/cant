@@ -289,6 +289,15 @@ pub(crate) struct PendingRotation {
     pub cwd_change: bool,
 }
 
+impl PendingRotation {
+    fn context(checkpoint_id: String) -> Self {
+        Self {
+            checkpoint_id: Some(checkpoint_id),
+            cwd_change: false,
+        }
+    }
+}
+
 struct PendingPermission {
     request: PermissionRequest,
     rpc_id: Value,

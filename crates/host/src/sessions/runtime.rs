@@ -950,7 +950,7 @@ impl SessionManager {
                                                                 mgr,
                                                                 &session_id,
                                                                 runtime_gen,
-                                                                pending.checkpoint_id,
+                                                                pending,
                                                                 true,
                                                                 proc,
                                                                 push_guard,
@@ -1106,7 +1106,7 @@ impl SessionManager {
                                         mgr,
                                         &session_id,
                                         runtime_gen,
-                                        pending.checkpoint_id,
+                                        pending,
                                         true,
                                         proc,
                                         push_guard,
@@ -1132,8 +1132,8 @@ impl SessionManager {
                             }
                             let manual_cp = mgr.take_pending_rotation(&session_id);
                             let is_manual_rotation = manual_cp.is_some();
-                            let rotate_cp_id = if let Some(pending) = manual_cp {
-                                Some(pending.checkpoint_id)
+                            let rotation = if manual_cp.is_some() {
+                                manual_cp
                             } else if !renew && !mgr.is_strict_import(&session_id) {
                                 let min_turns =
                                     if started_from_checkpoint || seed_delivered_this_handle {
@@ -1178,7 +1178,9 @@ impl SessionManager {
                                                 )
                                                 .await
                                             {
-                                                Ok(Some(cp)) => Some(Some(cp.id)),
+                                                Ok(Some(cp)) => {
+                                                    Some(PendingRotation::context(cp.id))
+                                                }
                                                 Ok(None) => None,
                                                 Err(e) => {
                                                     eprintln!(
@@ -1200,12 +1202,12 @@ impl SessionManager {
                                 None
                             };
                             let mut ticket = ticket;
-                            if let Some(cp_id) = rotate_cp_id {
+                            if let Some(rotation) = rotation {
                                 match Self::perform_deferred_rotation(
                                     mgr,
                                     &session_id,
                                     runtime_gen,
-                                    cp_id,
+                                    rotation,
                                     is_manual_rotation,
                                     proc,
                                     push_guard,
@@ -1299,7 +1301,7 @@ impl SessionManager {
                         mgr,
                         &session_id,
                         runtime_gen,
-                        Some(checkpoint_id),
+                        PendingRotation::context(checkpoint_id),
                         true,
                         proc,
                         push_guard,

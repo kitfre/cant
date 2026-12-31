@@ -1378,7 +1378,7 @@ struct WorkspaceSlot {
 impl WorkspaceSlot {
     fn visible(&self) -> bool {
         if let Some(watch) = &self.watch {
-            return watch.published;
+            return watch.published && !watch.scope.is_revoked();
         }
         true
     }
@@ -3066,7 +3066,7 @@ mod tests {
         )
     }
 
-    fn runner(script: &str) -> RunnerExecutor {
+    pub(super) fn runner(script: &str) -> RunnerExecutor {
         let setup = r#"echo '{"type":"ready","protocolVersion":1,"runner":{"id":"demo","programFormat":"janet","submissionIds":true}}'
             IFS= read -r frame || exit 1"#;
         RunnerExecutor::new(RunnerCommand {

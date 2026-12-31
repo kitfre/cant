@@ -412,8 +412,30 @@ async fn guest_policy_rotates_live_workspaces_only_on_a_different_vote() {
         .unwrap()
         .id;
     wait(&pinned, SessionStatus::Idle).await;
+    let parked = eval(&pinned, "monty", "workspace.pin('fruit', 'pear')").await;
     eval(&pinned, "monty", "ctx.checkpoint(rotate=True)").await;
     wait(&pinned, SessionStatus::Hibernated).await;
+    assert!(mgr
+        .list_workspaces()
+        .await
+        .iter()
+        .all(|slot| slot.workspace_id != parked.workspace_id));
+    // A parked runner must not reappear even if the next launch returns
+    // to its original directory without ever starting in the other one.
+    let other = root.join("other");
+    fs::create_dir(&other).unwrap();
+    sessions
+        .set_cwd(&pinned, other.to_str().unwrap())
+        .await
+        .unwrap();
+    sessions
+        .set_cwd(&pinned, root.to_str().unwrap())
+        .await
+        .unwrap();
+    sessions.wake_session(&pinned, false).await.unwrap();
+    wait(&pinned, SessionStatus::Idle).await;
+    let fresh = eval(&pinned, "monty", "assert 'fruit' not in workspace.pins()").await;
+    assert_ne!(fresh.workspace_id, parked.workspace_id);
     assert!(saved(&pinned).guest_pinned);
     assert_eq!(saved(&pinned).repl_guest, Some(GuestId::Monty));
     assert!(timeout(Duration::from_millis(100), ws.recv_frame())

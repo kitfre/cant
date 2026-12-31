@@ -477,8 +477,13 @@ impl RunnerExecutor {
         self.next_run_id += 1;
         let (guest, wall) = (self.guest_timeout, self.wall_timeout);
         let child = self.child.as_mut().expect("prepared runner");
-        let result =
-            Self::run_frame(child, run, Arc::new(dispatch), RunBudget::new(guest, wall)).await;
+        let result = Self::run_frame(
+            child,
+            run,
+            Some(Arc::new(dispatch)),
+            RunBudget::new(guest, wall),
+        )
+        .await;
         if matches!(
             result,
             Err(ExecutorError::Runtime { .. } | ExecutorError::Budget { .. })
@@ -500,7 +505,7 @@ impl RunnerExecutor {
             monty_eval,
             ..
         }: PreparedRun,
-        dispatch: Arc<Dispatch>,
+        dispatch: Option<Arc<Dispatch>>,
         mut budget: RunBudget,
     ) -> Result<ExecutionOutput, ExecutorError> {
         let mut console = Vec::new();
@@ -609,8 +614,14 @@ impl RunnerExecutor {
                             console_clipped = true;
                         }
                         ChildMessage::ToolCall { run_id: rid, call_id, request } if rid == run_id => {
+                            let Some(dispatch) = dispatch.clone() else {
+                                return Err(ExecutorError::Runtime {
+                                    name: "ProtocolError".into(),
+                                    message: "Unexpected tool call during metadata probe.".into(),
+                                    console,
+                                });
+                            };
                             budget.pause(Instant::now());
-                            let dispatch = Arc::clone(&dispatch);
                             // JoinSet tasks do not inherit the originating REPL's task locals.
                             let response = crate::sessions::REPL_RESPONSE.try_with(Clone::clone).unwrap_or_default();
                             calls.spawn(crate::sessions::REPL_RESPONSE.scope(response, async move {
