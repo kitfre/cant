@@ -291,7 +291,7 @@ export function takeControl(env: NodeJS.ProcessEnv, cwd: string, disabled: strin
 			});
 		},
 		async call(tool: string, args: unknown, signal?: AbortSignal) {
-			const reply = await request({ type: "control_call", tool, arguments: structuredClone(args) }, signal);
+			const reply = await request({ type: "control_call", tool, arguments: structuredClone(args ?? {}) }, signal);
 			check(typeof reply.ok === "boolean");
 			return { isError: !reply.ok, text: reply.ok ? JSON.stringify(reply.value ?? null) : String(reply.error ?? "Cant control call failed") };
 		},

@@ -273,8 +273,8 @@ impl SessionManager {
         id: &ReplLaunchId,
         f: impl FnOnce(&CancellationToken) -> T,
     ) -> Result<T, String> {
-        self.with_launch(sid, id, |session, _, launch| {
-            (session.driver == "pi").then(|| f(&launch.stop))
+        self.with_launch(sid, id, |session, language, launch| {
+            (session.driver == "pi" && language.guest().is_some()).then(|| f(&launch.stop))
         })
     }
 

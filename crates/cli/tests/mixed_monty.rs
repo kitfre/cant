@@ -662,8 +662,13 @@ async fn check_native_mcp(socket: &Path, sid: &str, launch: &str, cwd: &Path) {
     use serde_json::{json, Value};
     use std::{process::Stdio, time::Duration};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let plugin: Value = serde_json::from_str(include_str!(
+        "../../../adapters/antigravity/mcp_config.json"
+    ))
+    .unwrap();
+    let args = plugin["mcpServers"]["cant"]["args"].as_array().unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cant"))
-        .args(["mcp", "--driver", "agy"])
+        .args(args.iter().map(|arg| arg.as_str().unwrap()))
         .env("CANT_SOCKET", socket)
         .env("CANT_MCP_CWD", cwd)
         .env("CANT_WORKER", "1")
@@ -699,7 +704,12 @@ async fn check_native_mcp(socket: &Path, sid: &str, launch: &str, cwd: &Path) {
     for name in ["cant_room", "cant_skills", "demo_state"] {
         assert!(tools.iter().any(|t| t["name"] == name));
     }
-    assert!(!tools.iter().any(|t| t["name"] == "repl"));
+    for name in ["repl", "background", "jobs", "cant_background", "cant_jobs"] {
+        assert!(
+            !tools.iter().any(|t| t["name"] == name),
+            "unexpected tool: {name}"
+        );
+    }
     let result = rpc(
         3,
         "tools/call",

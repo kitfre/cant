@@ -1326,15 +1326,7 @@ impl CatalogBuilder {
         // Group explicitly trusted local Pi package skills and detect both package-vs-catalog
         // and package-only conflicts (never allowing a repo entry to silently shadow an adapter).
         let mut pkg_by_name: BTreeMap<String, Vec<PiPackageSkill>> = BTreeMap::new();
-        let skip = |doc: &str| {
-            language.prompt_syntax() == PromptSyntax::Native
-                && render::is_template(doc)
-                && matches!(render::project(doc, language.id), Ok(None))
-        };
         for pkg in pi_packages {
-            if skip(&pkg.markdown) {
-                continue;
-            }
             pkg_by_name.entry(pkg.name.clone()).or_default().push(pkg);
         }
         // Native readers bypass Cant. Never replay a raw template directory
@@ -1441,9 +1433,6 @@ impl CatalogBuilder {
             let workspace_override = workspace_overrides.get(&name).copied();
             let explicit_override = room_override.or(workspace_override);
             for (raw_markdown, mut acc) in variants {
-                if skip(&raw_markdown) {
-                    continue;
-                }
                 acc.origins.sort_by_key(|o| (origin_rank(o), o.label()));
                 let origin = acc.origins[0].clone();
                 let default_enabled = origin.default_enabled();
@@ -1455,7 +1444,12 @@ impl CatalogBuilder {
                 } else if acc.display_path.is_some() || pkg_by_name.contains_key(&name) {
                     None // templates belong outside native discovery
                 } else {
-                    render(&raw_markdown, language.id).ok()
+                    // Only Cant-managed templates can safely opt out of native delivery.
+                    match render::project(&raw_markdown, language.id) {
+                        Ok(None) if language.prompt_syntax() == PromptSyntax::Native => continue,
+                        Ok(projected) => projected,
+                        Err(_) => None,
+                    }
                 };
                 if markdown.is_none() {
                     unavailable.insert(name.clone());
@@ -2865,6 +2859,54 @@ mod tests {
         assert!(enabled.iter().any(
             |r| r.markdown.contains("Mock example.") && !r.markdown.contains("Janet example.")
         ));
+    }
+
+    #[test]
+    fn native_withholds_raw_disk_and_package_templates_but_skips_room_templates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = write_skill(&tmp.path().join("skills"), "demo-guide", &projectable());
+        for package in [false, true] {
+            let mut b = CatalogBuilder::default();
+            b.include_stored(
+                SkillOrigin::Room,
+                "room".into(),
+                vec![projectable().replace("demo-guide", "room-guide")],
+            )
+            .unwrap();
+            let packages = if package {
+                vec![PiPackageSkill {
+                    name: "demo-guide".into(),
+                    markdown: projectable(),
+                    description: None,
+                    disable_model_invocation: false,
+                    dir: dir.clone(),
+                    display_path: "demo-guide".into(),
+                }]
+            } else {
+                b.scan_anchored_dir(
+                    &SkillDiscoveryRoots::empty(),
+                    tmp.path(),
+                    &["skills"],
+                    SkillOrigin::SharedRepo,
+                );
+                vec![]
+            };
+            let catalog = b.resolve(
+                crate::language::NATIVE,
+                Default::default(),
+                Default::default(),
+                packages,
+            );
+            let pi = &catalog.pi_launch;
+            assert!(pi.suppress_pi_discovery);
+            assert!(pi.pi_skills.is_empty() && pi.pi_package_dirs.is_empty());
+            let notice = pi.notice.as_deref().unwrap();
+            assert!(
+                notice.contains("withheld: demo-guide") && !notice.contains("room-guide"),
+                "{notice}"
+            );
+            assert!(catalog.enabled_records().is_empty());
+        }
     }
 
     fn check_withholding(language: Language) {

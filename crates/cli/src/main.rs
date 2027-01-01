@@ -670,7 +670,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                 return Err("Native MCP requires a live launch and cannot be combined with --mode repl or --language".into());
             }
             if stamped_native || mode.as_deref() == Some("native") {
-                if language.is_some() || background_tool {
+                // Agy's static plugin also requests the REPL-only background tool.
+                // Ignore that flag on managed native launches, never enable it.
+                if language.is_some() || (!stamped_native && background_tool) {
                     return Err(
                         "--mode native cannot be combined with --language or --background-tool"
                             .into(),

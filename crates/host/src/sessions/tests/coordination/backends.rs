@@ -706,6 +706,29 @@ async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
 
     w.close(mgr);
 }
+#[test]
+fn native_pi_launch_authorizes_control_but_not_managed_adapter_attachment() {
+    let w = World::new(false, false);
+    w.db()
+        .execute(
+            "UPDATE sessions SET repl_guest='native' WHERE id=?1",
+            [CHIEF],
+        )
+        .unwrap();
+    let mgr = mixed(&w);
+    let (_writer, launch) = publish_pi(&mgr, CHIEF);
+    mgr.control_context(
+        &Default::default(),
+        Some(CHIEF.into()),
+        Some(launch.clone()),
+        None,
+        vec![],
+    )
+    .unwrap();
+    assert!(mgr.with_pi(CHIEF, &launch, |_| unreachable!()).is_err());
+    w.close(mgr);
+}
+
 #[tokio::test]
 async fn native_defaults_and_overrides_persist_and_launch_without_a_code_guest() {
     assert!(

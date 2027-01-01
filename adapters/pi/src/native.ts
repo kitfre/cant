@@ -64,7 +64,12 @@ export function installNative(pi: ExtensionAPI, options: CantPiOptions) {
 		if (event.reason !== "startup" || conversation || !id || !file || !isAbsolute(file)) { retire(); return; }
 		conversation = { id, file };
 		if (!live(ctx)) { retire(); return; }
-		await refresh();
+		try {
+			await refresh();
+		} catch (error) {
+			retire();
+			throw error;
+		}
 		pi.registerCommand("cant-native-v1", { description: "Cant managed Native v1", handler: async () => {} });
 	});
 	pi.on("input", async (event, ctx) => {
