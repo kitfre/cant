@@ -4,7 +4,7 @@
 
 A cross-harness, code-first runtime for coding agents, powered by serializable REPL state.
 
-Code mode works because writing a short program beats chaining stateless tool calls. Cant pushes code mode all the way: agents run small programs against your files, processes, databases, terminals, MCP servers, and other agents inside a persistent REPL, keeping live bindings across turns in Janet, Monty (an embedded Python subset), or PsychoScript (JavaScript). Compatible definitions serialize into checkpoints and survive daemon restarts without replaying side effects.
+Code mode works because writing a short program beats chaining stateless tool calls. Cant pushes code mode all the way: agents run small programs against your files, processes, databases, terminals, MCP servers, and other agents inside a persistent REPL, keeping live bindings across turns in Janet, Lua 5.4, Monty (an embedded Python subset), or PsychoScript (JavaScript). Compatible definitions serialize into checkpoints and survive daemon restarts without replaying side effects.
 
 Cant runs as a single local daemon over HTTP/1.1 and WebSocket (a Unix socket by default, with an opt-in loopback TCP listener). It is built to be the shared runtime foundation underneath your agent harnesses, terminal UIs, scheduled automations, and custom clients.
 
@@ -12,18 +12,21 @@ Cant runs as a single local daemon over HTTP/1.1 and WebSocket (a Unix socket by
 Clients (CLI, MCP, TUIs, automations, custom frontends)
         │  HTTP/1.1 + WebSocket (UDS or 127.0.0.1)
         ▼
-┌─────────────────── Cant ───────────────────┐
-│  REPLs       Janet, Monty, PsychoScript    │
-│  Tools/MCP   auto-projected into guest     │
-│  Modules     drafts -> .agents/modules     │
-│  Rooms       channels, Room Env, watches   │
-│  Context     frames, pin, fold, branch     │
-│  Workspaces  Git / jj slot leases          │
-└────────────────────────────────────────────┘
+┌─────────────────── Cant ────────────────────┐
+│  REPLs       Janet, Lua, Monty, PsychoScript│
+│              (on by default; optional)      │
+│  Tools/MCP   auto-projected or native MCP   │
+│  Modules     drafts -> .agents/modules      │
+│  Rooms       channels, Room Env, watches    │
+│  Context     frames, pin, fold, branch      │
+│  Workspaces  Git / jj slot leases           │
+└─────────────────────────────────────────────┘
         │
         ▼
 Harnesses (Pi, Claude Code, Antigravity, Codex)
 ```
+
+The REPL is **on by default**, and **optional**: pass `--mode native` (or pick the `"native"` session backend on a mixed host) to keep Cant's rooms, Room Env, live skills, checkpoints, workspace pools, and adapter tools over standard MCP tools while using your harness's own native coding tools or local code mode. See [Native mode (no REPL)](docs/native-mode.md).
 
 ## Install
 
@@ -55,8 +58,9 @@ A daemon serves one default guest (`"language"` in `config.json`, defaulting to 
 - **Lua 5.4.9**: Sandboxed Lua with dotted host calls, shared mutable closures and graph checkpoints. Set "language" to "lua" and restart, then try `cant repl --language lua 'files.read{path="README.md", limit=5}.text'`. See the [Lua guide](skills/repl/references/lua/index.md).
 - **Monty 1.7.0**: Embedded Python subset with `from cant import ...` and frozen result records (`cant.to_wire(x)` converts records to plain JSON). File and process I/O go through Cant host calls rather than CPython. See the [Monty guide](skills/repl/references/monty/index.md).
 - **PsychoScript** (optional): JavaScript guest built with `just build-psychoscript` (bundles Bun). Runs standalone or in mixed mode alongside Janet, Lua and Monty. See [docs/psychoscript.md](docs/psychoscript.md) and the [PsychoScript guide](skills/repl/references/psychoscript/index.md).
+- **Native** (no REPL, optional): Keeps the harness's built-in file/shell tools (or a local code mode like Pi's `codemode`) and exposes Cant's control plane—`cant_room`, `cant_channels`, `cant_skills`, `cant_ctx`, plus `cant_sessions`/`cant_workspaces` for stewards and live adapter tools—as grouped MCP tools with no guest VM or checkpoints. See [docs/native-mode.md](docs/native-mode.md).
 
-Between turns, bindings and definitions stay live while large tool output stays bounded (`output/*` searches saved logs). Across daemon restarts, all four runners checkpoint definitions and restore them without replaying side effects, history, permissions, or result IDs. If a runner upgrade invalidates an old checkpoint, Cant fails closed and instructs the agent to run `op="reset"`. Reset and close clear live REPL bindings, history, and workspace pins; private module drafts, room state, published documents, and `ctx/*` frames live separately and survive resets.
+Between turns, bindings and definitions stay live while large tool output stays bounded (`output/*` searches saved logs). Across daemon restarts, all four runners checkpoint definitions with ABI-versioned compatibility stamps and restore them without replaying side effects, history, permissions, or result IDs; on clean incompatible upgrades, Cant starts a fresh workspace automatically with a one-line notice (reserving `lost` + explicit `op="reset"` for ambiguous mid-eval crashes or integrity failures). Reset and close clear live REPL bindings, history, and workspace pins; private module drafts, room state, published documents, and `ctx/*` frames live separately and survive resets.
 
 On Linux with Rust and Bun 1.4+, `just guest-check` verifies all four guests in isolated workspaces without a running daemon or model login.
 
@@ -66,15 +70,16 @@ Cant exposes the same REPL, capabilities, and projected MCP tools across harness
 
 | Harness | Integration | Notes |
 | --- | --- | --- |
-| **Pi** | `pi install "$PWD/adapters/pi"` | Strict mode replaces built-in file, bash, and MCP tools with `repl`. Commands: `/repl`, `/jobs`, `/cant [status\|strict\|hybrid\|off\|driver pi\|agy]`. Extensions can add REPL providers via `cant:repl:collect:v1` ([`repl-providers.ts`](adapters/pi/src/repl-providers.ts)). |
-| **Claude Code** | `claude mcp add cant -- cant mcp --session demo` | Connects over stdio MCP (pass `--language monty` against a Monty daemon). |
-| **Antigravity** | `mkdir -p ~/.gemini/config/plugins && ln -s "$PWD/adapters/antigravity" ~/.gemini/config/plugins/cant` | Start the Janet daemon first. Delegated `agy` workers run `agy acp --stdio` (`CANT_AGY_BIN` overrides `agy`) with permissions denied by default. |
-| **Codex** | See [`adapters/codex/`](adapters/codex/) | Supports managed JavaScript and standalone Monty setups. Delegated workers run a private `codex app-server` (`CANT_CODEX_BIN` overrides `codex`). |
-| **Any MCP client / CLI** | `cant mcp --session <name>` or `cant repl` | Works over stdio MCP (pass `"language": "janet"` on `repl` calls for Janet) or directly from the shell and Protocol v2 HTTP/WS. |
+| **Pi** | `pi install "$PWD/adapters/pi"` | Strict mode replaces built-in file, bash, and MCP tools with `repl`; managed `native` sessions keep Pi's built-in tools (and Pi's `codemode` if enabled) plus Cant's control tools, while managed REPL sessions pass `--exclude-tools codemode`. Commands: `/repl`, `/jobs`, `/cant [status\|strict\|hybrid\|off\|driver pi\|agy]`. Extensions can add REPL providers via `cant:repl:collect:v1` ([`repl-providers.ts`](adapters/pi/src/repl-providers.ts)). |
+| **Claude Code** | `claude mcp add cant -- cant mcp --session demo` | Connects over stdio MCP (pass `--language monty` against a Monty daemon, or `--mode native` to use Cant's control plane without the REPL). |
+| **Antigravity** | `mkdir -p ~/.gemini/config/plugins && ln -s "$PWD/adapters/antigravity" ~/.gemini/config/plugins/cant` | Start the Janet daemon first. Delegated `agy` workers run `agy acp --stdio` (`CANT_AGY_BIN` overrides `agy`) with permissions denied by default; managed `native` sessions auto-route to control tools and allow native file/shell tools. |
+| **Codex** | See [`adapters/codex/`](adapters/codex/) | Supports managed REPL, managed `native`, and standalone setups. Delegated workers run a private `codex app-server` (`CANT_CODEX_BIN` overrides `codex`). |
+| **Any MCP client / CLI** | `cant mcp --session <name>` or `cant repl` | Works over stdio MCP (`--mode native` for REPL-free control-plane tools; pass `"language": "janet"` on `repl` calls for Janet) or directly from the shell and Protocol v2 HTTP/WS. |
 
 ## Documentation
 
 - [Walkthrough](docs/walkthrough.md): stateful REPL cells, drafting and promoting a module, HTTP/WS examples, and quick reference
+- [Native mode (no REPL)](docs/native-mode.md): toggling the REPL off for native harness tools, local code modes, custom harnesses, and A/B telemetry
 - [Reusable modules](docs/modules.md): private drafts, `.agents/modules/<lang>/`, global `~/.agents/modules/<lang>/`, precedence, and reload rules
 - [Rooms and collaboration](docs/rooms.md): multi-agent channels, hubs/subchannels, Room Env + watches, `ctx/*` frames, workspace pools, and Linux `systemd` supervision
 - [Protocol v2](docs/protocol-v2.md): HTTP/1.1 and WebSocket control plane, sync cursors, idempotency, loopback TCP, and [`v2.schema.json`](docs/protocol/v2.schema.json)
@@ -84,7 +89,7 @@ Cant exposes the same REPL, capabilities, and projected MCP tools across harness
 - [Workspace pools](docs/workspace-pool.md): isolated Git and `jj` slot leases
 - [Operations](docs/operations.md): switching languages, `systemd` supervision and rollback, parallel daemons, packaging
 - [Skill projection](docs/skill-projection.md): language-aware `SKILL.md` generation
-- Guest guides: [Janet](skills/repl/references/janet/index.md), [Monty](skills/repl/references/monty/index.md), [PsychoScript](skills/repl/references/psychoscript/index.md)
+- Guest guides: [Janet](skills/repl/references/janet/index.md), [Lua](skills/repl/references/lua/index.md), [Monty](skills/repl/references/monty/index.md), [PsychoScript](skills/repl/references/psychoscript/index.md)
 
 ## Config
 
@@ -121,4 +126,5 @@ Per-client scoped capability tokens (`admin`, `ui`, `worker`, `adapter`) are pla
 MIT ([LICENSE](LICENSE)). Redistributed binaries containing embedded runtimes must also include:
 
 - [Janet 1.43.1 MIT license](third-party/janet/LICENSE) (`cant-janet-runner`)
+- [Lua 5.4.9 MIT license](third-party/lua/LICENSE) (`cant-lua-runner`)
 - [Monty 1.7.0 MIT license](third-party/monty/LICENSE), [CPython 3.14.10 license](third-party/monty/stdlib/LICENSE), and [modification notice](third-party/monty/stdlib/NOTICE) (`cant-monty-runner`)
