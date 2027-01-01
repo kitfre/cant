@@ -157,7 +157,7 @@ impl ControlTools {
             .chain(self.adapters.iter().map(|(name, cap)| ControlToolSpec {
                 name: name.clone(),
                 description: cap.meta().description.clone(),
-                input_schema: cap.meta().params_schema.clone(),
+                input_schema: adapter_input_schema(&cap.meta().params_schema),
             }))
             .collect()
     }
@@ -168,7 +168,7 @@ impl ControlTools {
         mut args: Value,
     ) -> Result<(Value, Option<DeliveryRollback>), String> {
         let fields = args.as_object_mut().ok_or("Expected an arguments object")?;
-        let cap = if let Some(actions) = self.groups.get(tool) {
+        let (cap, call_args) = if let Some(actions) = self.groups.get(tool) {
             let action = fields.remove("action").ok_or("Missing action")?;
             let cap = action
                 .as_str()
@@ -181,15 +181,53 @@ impl ControlTools {
             {
                 return Err(format!("Unexpected field '{key}' for {action}"));
             }
-            cap
+            (cap, args)
         } else {
-            self.adapters
+            let cap = self
+                .adapters
                 .get(tool)
-                .ok_or("Unknown or disabled control tool")?
+                .ok_or("Unknown or disabled control tool")?;
+            if adapter_uses_object_schema(&cap.meta().params_schema) {
+                (cap, args)
+            } else {
+                let value = fields.remove("value").ok_or("Missing 'value' argument")?;
+                if let Some(key) = fields.keys().next() {
+                    return Err(format!("Unexpected field '{key}' for {tool}"));
+                }
+                (cap, value)
+            }
         };
-        let value = cap.call(&self.ctx, args).await.map_err(|e| e.to_string())?;
+        let value = cap
+            .call(&self.ctx, call_args)
+            .await
+            .map_err(|e| e.to_string())?;
         let rollback = cap.delivery_rollback(&self.ctx, &value);
         Ok((value, rollback))
+    }
+}
+
+fn adapter_uses_object_schema(schema: &Value) -> bool {
+    schema.get("type").and_then(Value::as_str) == Some("object")
+        && schema.get("oneOf").is_none()
+        && schema.get("anyOf").is_none()
+        && schema.get("allOf").is_none()
+        && schema.get("not").is_none()
+}
+
+fn adapter_input_schema(schema: &Value) -> Value {
+    if adapter_uses_object_schema(schema) {
+        let mut obj = schema.clone();
+        if let Some(map) = obj.as_object_mut() {
+            map.entry("properties").or_insert_with(|| json!({}));
+        }
+        obj
+    } else {
+        json!({
+            "type": "object",
+            "properties": { "value": schema },
+            "required": ["value"],
+            "additionalProperties": false,
+        })
     }
 }
 

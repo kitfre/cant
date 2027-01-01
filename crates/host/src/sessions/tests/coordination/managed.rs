@@ -658,3 +658,99 @@ async fn control_tools_bind_authority_and_filter_both_discovery_and_dispatch() {
     wire.eof().await;
     w.close(mgr.clone());
 }
+
+#[tokio::test]
+async fn control_tools_wrap_non_object_adapter_schemas_and_unwrap_value_on_call() {
+    let w = World::new(false, false);
+    let repl = manager(&w);
+    crate::capabilities::register_builtin_capabilities(repl.catalog());
+    let mgr = repl.sessions();
+    let (_writer, chief) = publish_pi(mgr, CHIEF);
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut scalar = spec("project/actions");
+    scalar.params_schema = json!({"type": "string"});
+    let mut bare_object = spec("project/status");
+    bare_object.params_schema = json!({"type": "object"});
+    let (adapter, _) = mgr.adapters.attach(
+        "kea".into(),
+        "desktop".into(),
+        AdapterScope::Global,
+        true,
+        None,
+        vec![scalar, bare_object],
+        tx,
+    );
+
+    let mut wire = Wire::new(&repl).await;
+    wire.send(Request::ControlTools {
+        session_id: None,
+        launch: Some(chief.clone()),
+        cwd: None,
+        disabled_namespaces: vec![],
+    })
+    .await;
+    let Response::ControlTools { tools } = wire.recv().await else {
+        panic!("expected control tools");
+    };
+    let actions = tools.iter().find(|t| t.name == "project_actions").unwrap();
+    assert_eq!(
+        actions.input_schema,
+        json!({
+            "type": "object",
+            "properties": { "value": { "type": "string" } },
+            "required": ["value"],
+            "additionalProperties": false,
+        })
+    );
+    let status = tools.iter().find(|t| t.name == "project_status").unwrap();
+    assert_eq!(status.input_schema["type"], "object");
+    assert!(status.input_schema["properties"].is_object());
+
+    // Missing `value` or extra keys must be rejected cleanly before invoking the adapter.
+    for bad_args in [json!({}), json!({"value": "cant", "extra": 1})] {
+        wire.send(Request::ControlCall {
+            session_id: None,
+            launch: Some(chief.clone()),
+            cwd: None,
+            disabled_namespaces: vec![],
+            tool: "project_actions".into(),
+            arguments: bad_args,
+        })
+        .await;
+        assert!(matches!(
+            wire.recv().await,
+            Response::ControlCall { ok: false, .. }
+        ));
+    }
+
+    // Valid wrapped call unwraps `value` back to the raw string the adapter expects.
+    wire.send(Request::ControlCall {
+        session_id: None,
+        launch: Some(chief.clone()),
+        cwd: None,
+        disabled_namespaces: vec![],
+        tool: "project_actions".into(),
+        arguments: json!({"value": "cant"}),
+    })
+    .await;
+    let (reply, ()) = tokio::join!(wire.recv(), async {
+        let WsServerFrame::InvokeCapability { call_id, args, .. } =
+            timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("missing invocation");
+        };
+        assert_eq!(args, json!("cant"));
+        adapter.resolve_result(&call_id, true, Some(json!({"project": "cant"})), None);
+    });
+    assert!(matches!(
+        reply,
+        Response::ControlCall { ok: true, value: Some(v), .. } if v["project"] == "cant"
+    ));
+
+    mgr.adapters.detach(&adapter);
+    wire.eof().await;
+    w.close(mgr.clone());
+}
