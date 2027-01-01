@@ -20,7 +20,8 @@
         "janet",
         "psychoscript",
         "monty",
-        "lua"
+        "lua",
+        "native"
       ],
       "type": "string"
     },
@@ -670,6 +671,16 @@
         "digestInlined"
       ],
       "type": "object"
+    },
+    "CodeBackend": {
+      "description": "A language accepted by stateless execution. Native sessions never evaluate code.",
+      "enum": [
+        "janet",
+        "psychoscript",
+        "monty",
+        "lua"
+      ],
+      "type": "string"
     },
     "CompactionCeilingSource": {
       "oneOf": [
@@ -2759,7 +2770,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional explicit REPL guest backend override for this session."
+              "description": "Optional explicit backend override for this session."
             },
             "handle": {
               "type": [
@@ -2834,7 +2845,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional explicit REPL guest backend override for this session."
+              "description": "Optional explicit backend override for this session."
             },
             "handle": {
               "type": [
@@ -3324,7 +3335,7 @@
               "type": "object"
             },
             "language": {
-              "type": "string"
+              "$ref": "#/$defs/CodeBackend"
             },
             "timeout_ms": {
               "format": "uint64",

@@ -761,6 +761,27 @@ fn context_usage_effective_window_percents_and_serde_compat() {
 }
 
 #[test]
+fn native_is_a_session_backend_not_a_script_language() {
+    use super::{Backend, DaemonRequest};
+    assert_eq!(
+        serde_json::from_str::<Backend>(r#""native""#).unwrap(),
+        Backend::Native
+    );
+    let mut request = serde_json::json!({"type":"eval_script", "language":"janet", "cwd":"/workspace/demo", "code":"42"});
+    assert!(serde_json::from_value::<DaemonRequest>(request.clone()).is_ok());
+    for kind in ["session_start", "session_start_pooled"] {
+        let mut wire = serde_json::json!({"type":kind, "driver":"pi", "cwd":"/workspace/demo", "guest":"native"});
+        if kind == "session_start_pooled" {
+            wire["workspace"] = serde_json::json!({});
+        }
+        let parsed = serde_json::from_value::<DaemonRequest>(wire).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap()["guest"], "native");
+    }
+    request["language"] = "native".into();
+    assert!(serde_json::from_value::<DaemonRequest>(request).is_err());
+}
+
+#[test]
 fn backend_inheritance_requires_an_explicit_choice() {
     use super::{Backend, BackendChange};
     let parse = serde_json::from_str::<BackendChange>;

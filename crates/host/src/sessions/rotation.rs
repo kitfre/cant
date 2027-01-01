@@ -702,9 +702,9 @@ impl SessionManager {
     pub(super) async fn rotation_guest(
         &self,
         summary: &SessionSummary,
-        old: GuestId,
+        old: SessionGuest,
         stop: &CancellationToken,
-    ) -> Option<GuestId> {
+    ) -> Option<SessionGuest> {
         let driver = InteractiveDriver::parse(&summary.driver).ok()?;
         let available = self.available_backends_for_driver(driver);
         let request = |private| {
@@ -725,7 +725,7 @@ impl SessionManager {
         let guest = tokio::select! {
             biased;
             _ = stop.cancelled() => return None,
-            choice = vote => Self::backend_to_guest_id(choice?),
+            choice = vote => SessionGuest::from(choice?),
         };
         if guest == old {
             return None;
@@ -786,7 +786,9 @@ impl SessionManager {
             if let Some(old) = old.filter(|_| !cwd_change && !pinned) {
                 switch_guest = mgr.rotation_guest(&summary, old, stop).await;
             }
-            if let (Some(workspaces), Some(old)) = (mgr.janet_launches.get(), old) {
+            if let (Some(workspaces), Some(SessionGuest::Repl(old))) =
+                (mgr.janet_launches.get(), old)
+            {
                 let prepare = workspaces.prepare_rotation(&summary, old, switch_guest.is_some());
                 workspace = tokio::select! {
                     biased;

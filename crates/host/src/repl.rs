@@ -1647,7 +1647,7 @@ impl ReplManager {
     pub async fn eval_script(
         &self,
         cwd: String,
-        language: String,
+        language: cant_protocol::daemon::CodeBackend,
         code: String,
         inputs: BTreeMap<String, String>,
         bindings: BTreeMap<String, cant_protocol::daemon::EvalBinding>,
@@ -1897,7 +1897,7 @@ impl ReplManager {
                 vec![],
             );
         }
-        let provider = match self.provider(&language) {
+        let provider = match self.provider(language.as_str()) {
             Ok(p) => Arc::clone(p),
             Err(msg) => return err_outcome(format!("UnsupportedLanguage: {msg}"), vec![]),
         };

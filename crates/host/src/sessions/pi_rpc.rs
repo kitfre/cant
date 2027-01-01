@@ -5,7 +5,7 @@ use super::driver::{
     InitOutcome, InteractiveSpawnEnv, SessionEvent, ThoughtBurstTracker,
 };
 use super::skills::SessionSkillLaunch;
-use crate::config::GuestId;
+use crate::config::{GuestId, SessionGuest};
 use crate::driver_io;
 use cant_protocol::daemon::{
     CompactionCeilingSource, ContextUsage, ContextUsageSource, PermissionOption, PermissionRequest,
@@ -86,16 +86,18 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Pi suffixes colliding invocation names with :N. This is a readiness marker,
 // not authentication; only the separate live launch can authorize attachment.
-fn has_managed_marker(commands: &Value, guest: GuestId) -> bool {
+fn has_managed_marker(commands: &Value, guest: SessionGuest) -> bool {
     const JANET: &str = "cant-janet-v1";
     const PSYCHOSCRIPT: &str = "cant-psychoscript-v1";
     const LUA: &str = "cant-lua-v1";
     const MONTY: &str = "cant-monty-v1";
+    const NATIVE: &str = "cant-native-v1";
     let (marker, description) = match guest {
-        GuestId::Janet => (JANET, "Cant managed Janet v1"),
-        GuestId::PsychoScript => (PSYCHOSCRIPT, "Cant managed PsychoScript v1"),
-        GuestId::Lua => (LUA, "Cant managed Lua v1"),
-        GuestId::Monty => (MONTY, "Cant managed Monty v1"),
+        SessionGuest::Native => (NATIVE, "Cant managed Native v1"),
+        SessionGuest::Repl(GuestId::Janet) => (JANET, "Cant managed Janet v1"),
+        SessionGuest::Repl(GuestId::PsychoScript) => (PSYCHOSCRIPT, "Cant managed PsychoScript v1"),
+        SessionGuest::Repl(GuestId::Lua) => (LUA, "Cant managed Lua v1"),
+        SessionGuest::Repl(GuestId::Monty) => (MONTY, "Cant managed Monty v1"),
     };
     let Some(commands) = commands.as_array() else {
         return false;
@@ -107,7 +109,7 @@ fn has_managed_marker(commands: &Value, guest: GuestId) -> bool {
         };
         if !matches!(
             name.split(':').next(),
-            Some(JANET | PSYCHOSCRIPT | MONTY | LUA)
+            Some(JANET | PSYCHOSCRIPT | MONTY | LUA | NATIVE)
         ) {
             continue;
         }
@@ -137,7 +139,7 @@ fn has_managed_marker(commands: &Value, guest: GuestId) -> bool {
 }
 
 pub struct PiRpcProcess {
-    managed_guest: Option<GuestId>,
+    managed_guest: Option<SessionGuest>,
     // Aborting a tool may retire the managed extension even if Pi settles normally.
     pub(super) retired: bool,
     pub(super) child: crate::pool::runtime::GroupChild,
@@ -213,7 +215,9 @@ impl PiRpcProcess {
         }
         let mut cmd = Command::new(&launch.program);
         env.apply_to(&mut cmd);
-        if let Some(guest) = managed_guest {
+        if managed_guest == Some(SessionGuest::Native) {
+            env.apply_managed_mcp(&mut cmd, cwd);
+        } else if let Some(guest) = managed_guest {
             cmd.env("CANT_REPL_GUEST", guest.as_str());
         }
         cmd.args(&launch.prefix_args).args(["--mode", "rpc"]);
@@ -365,7 +369,11 @@ impl PiRpcProcess {
         }
     }
 
-    async fn stamped_startup(&mut self, request: Value, guest: GuestId) -> Result<Value, String> {
+    async fn stamped_startup(
+        &mut self,
+        request: Value,
+        guest: SessionGuest,
+    ) -> Result<Value, String> {
         let state = self.stamped_request(request).await?;
         let file = self.session_file.as_deref().and_then(Path::to_str);
         if file.is_none()
@@ -384,7 +392,7 @@ impl PiRpcProcess {
         if !has_managed_marker(&data["commands"], guest) {
             return Err(format!(
                 "Missing or ambiguous managed {} extension",
-                guest.name()
+                guest.language().name
             ));
         }
         Ok(state)
@@ -1537,7 +1545,7 @@ mod tests {
         let guide_md = "---\nname: demo-guide\ndescription: Read the guide.\n---\n# Guide\n";
         let table_md = "---\nname: demo-table\ndescription: Read the table.\n---\n# Table\n";
         let env = InteractiveSpawnEnv {
-            repl_guest: GuestId::Janet,
+            repl_guest: GuestId::Janet.into(),
             launch: None,
             daemon_socket: None,
             slot_env: Default::default(),

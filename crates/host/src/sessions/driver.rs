@@ -240,7 +240,7 @@ pub enum SetModelError {
 
 #[derive(Debug, Clone)]
 pub struct InteractiveSpawnEnv {
-    pub repl_guest: crate::config::GuestId,
+    pub repl_guest: crate::config::SessionGuest,
     pub launch: Option<cant_protocol::daemon::ReplLaunchId>,
     pub daemon_socket: Option<PathBuf>,
     pub slot_env: std::collections::BTreeMap<String, String>,
@@ -258,6 +258,7 @@ pub struct InteractiveSpawnEnv {
 impl InteractiveSpawnEnv {
     pub(super) fn apply_to(&self, cmd: &mut tokio::process::Command) {
         cmd.envs(&self.slot_env)
+            .env_remove("CANT_STRICT")
             .env_remove("CANT_REPL_LAUNCH")
             .env_remove("CANT_REPL_GUEST")
             .env_remove("CANT_AGY_CWD")
@@ -281,16 +282,12 @@ impl InteractiveSpawnEnv {
     }
 
     pub(super) fn apply_managed_mcp(&self, cmd: &mut tokio::process::Command, cwd: &Path) {
-        if self.launch.is_some()
-            && matches!(
-                self.repl_guest,
-                crate::config::GuestId::PsychoScript
-                    | crate::config::GuestId::Monty
-                    | crate::config::GuestId::Lua
-            )
-        {
+        if self.launch.is_some() && self.repl_guest != crate::config::GuestId::Janet.into() {
             cmd.env("CANT_MCP_CWD", cwd)
                 .env("CANT_REPL_GUEST", self.repl_guest.as_str());
+            if self.repl_guest == crate::config::SessionGuest::Native {
+                cmd.env("CANT_STRICT", "0");
+            }
         }
     }
 }

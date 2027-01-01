@@ -87,10 +87,13 @@ impl Target {
                 let Some(tool) = params["name"].as_str() else {
                     return jsonrpc_error(id, -32602, "Expected tool name");
                 };
-                let arguments = params
+                let mut arguments = params
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                if options.worker_driver == "agy" {
+                    strip_host_ui_fields(&mut arguments);
+                }
                 DaemonRequest::ControlCall {
                     session_id,
                     launch,

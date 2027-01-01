@@ -908,7 +908,7 @@ async fn sessions_set_cwd_cli_and_protocol_v2_roundtrip_persists_across_restart(
                 updated_at: 100,
                 checkpoint_seed_pending: false,
                 guest_pinned: false,
-                repl_guest: Some(cant_host::config::GuestId::Janet),
+                repl_guest: Some(cant_host::config::GuestId::Janet.into()),
             },
         )));
         store.shutdown();
@@ -1290,4 +1290,61 @@ async fn native_mcp_is_control_only_and_tracks_live_adapters() {
     assert!(
         matches!(http_rpc(&endpoint,&DaemonRequest::ListWorkspaces,None).await.unwrap(),DaemonResponse::Workspaces{workspaces} if workspaces.is_empty())
     );
+}
+#[test]
+fn native_hook_override_allows_coding_and_mcp_rejects_conflicting_launch_selectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cant"));
+        cmd.env("CANT_CONFIG", dir.path().join("config.json"))
+            .env("CANT_STRICT", "0")
+            .env("CANT_REPL_GUEST", "native")
+            .env("CANT_MCP_CWD", dir.path())
+            .env("TOKIO_WORKER_THREADS", "1");
+        cmd
+    };
+    for (host, names) in [
+        (
+            "agy",
+            &["read_file", "write_file", "edit_file", "run_command"][..],
+        ),
+        ("codex", &["Bash", "apply_patch"][..]),
+    ] {
+        for name in names {
+            let (input, expected) = if host == "agy" {
+                (
+                    serde_json::json!({"toolCall":{"name":name,"args":{}}}),
+                    serde_json::json!({"decision":"allow"}),
+                )
+            } else {
+                (
+                    serde_json::json!({"tool_name":name,"tool_input":{}}),
+                    serde_json::json!({}),
+                )
+            };
+            let mut child = cli()
+                .args(["hook", "pre-tool", "--strict", "--host", host])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            write!(child.stdin.take().unwrap(), "{input}").unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                expected,
+                "{name}"
+            );
+        }
+    }
+    for args in [&[][..], &["--mode", "repl"], &["--language", "janet"]] {
+        let mut cmd = cli();
+        if !args.is_empty() {
+            cmd.env("CANT_REPL_LAUNCH", "fixture");
+        }
+        let out = cmd.arg("mcp").args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Native MCP requires"));
+    }
 }

@@ -121,7 +121,7 @@ pub(super) fn writer_stamp(entry: &SessionEntry) -> Result<blake3::Hash, String>
         s.status,
         &s.driver,
         &s.model,
-        entry.repl_guest,
+        entry.repl_guest.map(|g| g.as_str()),
         entry.runtime.incarnation.0.as_bytes(),
         entry.runtime.generation,
         entry.next_turn_seq,

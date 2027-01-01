@@ -1326,7 +1326,15 @@ impl CatalogBuilder {
         // Group explicitly trusted local Pi package skills and detect both package-vs-catalog
         // and package-only conflicts (never allowing a repo entry to silently shadow an adapter).
         let mut pkg_by_name: BTreeMap<String, Vec<PiPackageSkill>> = BTreeMap::new();
+        let skip = |doc: &str| {
+            language.prompt_syntax() == PromptSyntax::Native
+                && render::is_template(doc)
+                && matches!(render::project(doc, language.id), Ok(None))
+        };
         for pkg in pi_packages {
+            if skip(&pkg.markdown) {
+                continue;
+            }
             pkg_by_name.entry(pkg.name.clone()).or_default().push(pkg);
         }
         // Native readers bypass Cant. Never replay a raw template directory
@@ -1433,6 +1441,9 @@ impl CatalogBuilder {
             let workspace_override = workspace_overrides.get(&name).copied();
             let explicit_override = room_override.or(workspace_override);
             for (raw_markdown, mut acc) in variants {
+                if skip(&raw_markdown) {
+                    continue;
+                }
                 acc.origins.sort_by_key(|o| (origin_rank(o), o.label()));
                 let origin = acc.origins[0].clone();
                 let default_enabled = origin.default_enabled();
@@ -2808,6 +2819,52 @@ mod tests {
         for language in [crate::language::TEST_MONTY, crate::language::TEST_JANET] {
             check_withholding(language);
         }
+    }
+
+    #[test]
+    fn native_skips_repl_only_templates_but_stages_and_advertises_other_skills() {
+        let mut b = CatalogBuilder::default();
+        let plain = DOC.replace("demo-guide", "orchard");
+        b.include_workbench(
+            &WorkbenchSkills::try_from(vec![projectable(), plain.clone()]).unwrap(),
+            None,
+        );
+        let native = projectable()
+            .replace("demo-guide", "native-guide")
+            .replace("or monty", "or native");
+        b.include_stored(SkillOrigin::Workspace, "workspace".into(), vec![native])
+            .unwrap();
+        let catalog = b.resolve(
+            crate::language::NATIVE,
+            Default::default(),
+            Default::default(),
+            vec![],
+        );
+        let pi = &catalog.pi_launch;
+        assert!(!pi.suppress_pi_discovery && pi.notice.is_none());
+        assert_eq!(pi.pi_skills.len(), 2);
+        for launch in [&catalog.agy_launch, &catalog.codex_launch] {
+            let prompt = launch.format_prompt_context(PromptSyntax::Native).unwrap();
+            assert!(
+                prompt.contains("orchard") && prompt.contains("cant_skills"),
+                "{prompt}"
+            );
+            assert!(!prompt.contains("withheld") && !prompt.contains("demo-guide"));
+        }
+        let delta = catalog
+            .advertised_skills()
+            .updates_since(&Default::default(), PromptSyntax::Native)
+            .unwrap();
+        assert!(
+            delta.contains("[room skills updated")
+                && delta.contains("+ orchard")
+                && delta.contains("cant_skills")
+        );
+        let enabled = catalog.enabled_records();
+        assert!(enabled.iter().any(|r| r.markdown == plain));
+        assert!(enabled.iter().any(
+            |r| r.markdown.contains("Mock example.") && !r.markdown.contains("Janet example.")
+        ));
     }
 
     fn check_withholding(language: Language) {

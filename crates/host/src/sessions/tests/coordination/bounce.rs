@@ -95,7 +95,7 @@ async fn native_bounce_refreshes_the_next_real_turn_once_without_repinning() {
         assert_eq!(mgr.session_history(sid).unwrap().1, history);
         assert_eq!(
             mgr.inner.lock().unwrap().sessions[sid].repl_guest,
-            Some(GuestId::Janet)
+            Some(GuestId::Janet.into())
         );
     };
 

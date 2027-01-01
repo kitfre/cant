@@ -22,7 +22,7 @@ fn startup(commands: Value) -> String {
 fn fixture(stamped: bool, script: &str) -> (TempDir, InteractiveSpawnEnv, PiLaunchConfig) {
     let cwd = tempfile::tempdir().unwrap();
     let env = InteractiveSpawnEnv {
-        repl_guest: GuestId::Janet,
+        repl_guest: GuestId::Janet.into(),
         launch: stamped.then(|| ReplLaunchId(Uuid::new_v4().to_string())),
         daemon_socket: Some(cwd.path().join("fixture.sock")),
         slot_env: Default::default(),
@@ -94,7 +94,7 @@ async fn stamped_cwd_must_already_be_physical_before_session_setup() {
 #[test]
 fn requires_one_unsuffixed_marker_with_extension_provenance() {
     let valid = marker();
-    let accepts = |commands: Value| has_managed_marker(&commands, GuestId::Janet);
+    let accepts = |commands: Value| has_managed_marker(&commands, GuestId::Janet.into());
     assert!(accepts(json!([{"name":"other"},valid])));
     assert!(!accepts(json!([valid, valid])));
     for (field, value) in [
@@ -140,22 +140,37 @@ fn marker_must_match_the_pin_without_other_guest_or_shadowed_commands() {
             json!([expected, {"name":"cant-psychoscript-v1:2"}]),
             json!([expected, {"name":"cant-monty-v1:2"}]),
         ] {
-            assert!(!has_managed_marker(&invalid, guest), "{guest:?}: {invalid}");
+            assert!(
+                !has_managed_marker(&invalid, guest.into()),
+                "{guest:?}: {invalid}"
+            );
         }
     }
 }
 
 #[tokio::test]
 async fn pi_exports_and_preflights_only_the_launch_guest() {
+    let mut native = marker();
+    native["name"] = json!("cant-native-v1");
+    native["description"] = json!("Cant managed Native v1");
     for (guest, expected, reply) in [
-        (Some(GuestId::Janet), "janet", startup(json!([marker()]))),
         (
-            Some(GuestId::PsychoScript),
+            Some(SessionGuest::Native),
+            "native",
+            startup(json!([native])),
+        ),
+        (
+            Some(GuestId::Janet.into()),
+            "janet",
+            startup(json!([marker()])),
+        ),
+        (
+            Some(GuestId::PsychoScript.into()),
             "psychoscript",
             startup(json!([js_marker()])),
         ),
         (
-            Some(GuestId::Monty),
+            Some(GuestId::Monty.into()),
             "monty",
             startup(json!([monty_marker()])),
         ),
@@ -163,7 +178,7 @@ async fn pi_exports_and_preflights_only_the_launch_guest() {
     ] {
         let script = format!("[ \"${{CANT_REPL_GUEST-unset}}\" = {expected} ]\n{reply}");
         let (cwd, mut env, launch) = fixture(guest.is_some(), &script);
-        env.repl_guest = guest.unwrap_or(GuestId::Janet);
+        env.repl_guest = guest.unwrap_or(GuestId::Janet.into());
         env.slot_env
             .insert("CANT_REPL_GUEST".into(), "stale".into());
         let mut pi =

@@ -198,7 +198,10 @@ impl SessionManager {
                         }
                         if handle_json.is_some() {
                             entry.set_driver_handle(handle_json.clone());
-                            if let Some(id) = spawn_env.launch {
+                            if let Some(id) = spawn_env
+                                .launch
+                                .filter(|_| entry.runtime.janet_launch.is_none())
+                            {
                                 entry.runtime.janet_launch = Some(durable::Published::new(
                                     id,
                                     cwd_path.to_string_lossy().into_owned(),
@@ -516,10 +519,21 @@ impl SessionManager {
                     let refresh_guest = turns_on_handle == 0
                         && matches!(
                             syntax,
-                            PromptSyntax::Janet | PromptSyntax::PsychoScript | PromptSyntax::Lua
+                            PromptSyntax::Janet
+                                | PromptSyntax::PsychoScript
+                                | PromptSyntax::Lua
+                                | PromptSyntax::Native
                         );
                     let effective_prompt = if refresh_guest && channel_id.is_none() {
                         format!("{}\n\n{effective_prompt}", pin_language.repl_guidance())
+                    } else {
+                        effective_prompt
+                    };
+                    let effective_prompt = if syntax == PromptSyntax::Native
+                        && turns_on_handle == 0
+                        && role == AgentRole::Steward
+                    {
+                        format!("Use `cant_sessions` for peers and `cant_workspaces` for pooled slots.\n\n{effective_prompt}")
                     } else {
                         effective_prompt
                     };
@@ -1635,7 +1649,7 @@ impl TurnTimingTracker {
                 }
             }
         } else {
-            if let Some(id) = call_id {
+            if let Some(id) = call_id.filter(|id| !id.is_empty()) {
                 if self.active_tools.remove(id) && is_error {
                     self.tool_errors += 1;
                 }

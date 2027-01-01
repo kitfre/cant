@@ -18,6 +18,12 @@ pub(super) fn is_template(source: &str) -> bool {
 
 /// Render one complete SKILL.md without interpreting Markdown or performing I/O.
 pub fn render(source: &str, language: &str) -> Result<String, String> {
+    project(source, language)?.ok_or_else(|| format!("No {language} variant for skill"))
+}
+
+/// Missing language coverage is distinct from malformed template syntax.
+pub(super) fn project(source: &str, language: &str) -> Result<Option<String>, String> {
+    let mut covered = true;
     if !is_slug(language) {
         return Err("Invalid skill language ID".into());
     }
@@ -26,7 +32,7 @@ pub fn render(source: &str, language: &str) -> Result<String, String> {
     }
     if !is_template(source) {
         parse_skill_document(source).ok_or("Invalid SKILL.md")?;
-        return Ok(source.to_owned());
+        return Ok(Some(source.to_owned()));
     }
     parse_strict_workbench(source).ok_or("Expected a strict four-line skill header")?;
     let body = extract_markdown_body(source).ok_or("Missing skill body")?;
@@ -60,9 +66,7 @@ pub fn render(source: &str, language: &str) -> Result<String, String> {
             }
             let (tag, tail) = next.split_once("-->").ok_or("Unclosed skill marker")?;
             if tag == "end" {
-                if !seen.contains(language) {
-                    return Err(format!("No {language} variant for skill slot '{name}'"));
-                }
+                covered &= seen.contains(language);
                 rest = tail;
                 break;
             }
@@ -73,10 +77,13 @@ pub fn render(source: &str, language: &str) -> Result<String, String> {
         }
     }
     output.push_str(rest);
+    if !covered {
+        return Ok(None);
+    }
     if output.contains(PREFIX) || parse_strict_workbench(&output).is_none() {
         return Err("Invalid rendered skill".into());
     }
-    Ok(output)
+    Ok(Some(output))
 }
 
 #[cfg(test)]

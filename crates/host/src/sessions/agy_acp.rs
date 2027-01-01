@@ -80,12 +80,7 @@ impl AgyInteractiveProcess {
             .kill_on_drop(true);
         env.apply_to(&mut cmd);
         // Both MCP routes need the session key, not ACP's normalized path.
-        if matches!(
-            env.repl_guest,
-            crate::config::GuestId::PsychoScript
-                | crate::config::GuestId::Monty
-                | crate::config::GuestId::Lua
-        ) {
+        if env.repl_guest != crate::config::GuestId::Janet.into() {
             env.apply_managed_mcp(&mut cmd, cwd);
         } else if env.launch.is_some() {
             cmd.env("CANT_AGY_CWD", cwd);
@@ -1191,7 +1186,7 @@ async fn agy_exports_only_the_stamped_guests_mcp_route() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join(".");
         let env = InteractiveSpawnEnv {
-            repl_guest,
+            repl_guest: repl_guest.into(),
             launch: stamped.then(|| ReplLaunchId(Uuid::new_v4().to_string())),
             daemon_socket: Some(dir.path().join("daemon.sock")),
             slot_env: ["CANT_REPL_GUEST", "CANT_MCP_CWD", "CANT_AGY_CWD"]

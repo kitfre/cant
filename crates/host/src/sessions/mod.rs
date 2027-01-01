@@ -58,7 +58,7 @@ use crate::comms::{
 use crate::comms::{
     DeferReason, DeliveryOutcome, DeliveryReport, NotAddressedReason, TurnDisposition,
 };
-use crate::config::GuestId;
+use crate::config::{GuestId, SessionGuest};
 use crate::jobs::JobManager;
 use crate::language::{Language, Managed, PromptSyntax};
 use crate::now_ms;
@@ -495,7 +495,7 @@ impl SampleOrigin {
 struct SessionEntry {
     guest_pinned: bool,
     guest_switch_note: Option<String>,
-    repl_guest: Option<GuestId>,
+    repl_guest: Option<SessionGuest>,
     imported_through: Option<u64>,
     summary: SessionSummary,
     turns: Vec<SessionTurn>,
@@ -696,8 +696,8 @@ impl SessionsInner {
 }
 
 enum PreparedSession {
-    Unpooled(Option<GuestId>),
-    Pooled(String, Option<GuestId>),
+    Unpooled(Option<SessionGuest>),
+    Pooled(String, Option<SessionGuest>),
 }
 
 enum LaunchMode {
@@ -714,7 +714,7 @@ enum LaunchMode {
 }
 
 struct Launch {
-    repl_guest: GuestId,
+    repl_guest: SessionGuest,
     driver: InteractiveDriver,
     summary: SessionSummary,
     system_prompt: Option<String>,
@@ -1924,7 +1924,7 @@ impl SessionManager {
         opts: StartSessionOpts,
         guest: GuestId,
     ) -> Result<SessionSummary, String> {
-        self.start_unpooled(opts, SessionAdmission::LocalAdmin, Some(guest), None)
+        self.start_unpooled(opts, SessionAdmission::LocalAdmin, Some(guest.into()), None)
     }
 
     pub(crate) fn start_with_checkpoint(
@@ -1934,7 +1934,7 @@ impl SessionManager {
         src_checkpoint_id: String,
         src_session_id: String,
     ) -> Result<SessionSummary, String> {
-        let explicit = opts.guest.map(Self::backend_to_guest_id);
+        let explicit = opts.guest.map(SessionGuest::from);
         self.start_unpooled(
             opts,
             admission,
@@ -1951,15 +1951,6 @@ impl SessionManager {
         let driver = InteractiveDriver::parse(&opts.driver)?;
         let explicit = self.resolve_guest_override(&opts, driver, admission).await;
         self.start_unpooled(opts, admission, explicit, None)
-    }
-
-    fn backend_to_guest_id(backend: Backend) -> GuestId {
-        match backend {
-            Backend::Janet => GuestId::Janet,
-            Backend::PsychoScript => GuestId::PsychoScript,
-            Backend::Monty => GuestId::Monty,
-            Backend::Lua => GuestId::Lua,
-        }
     }
 
     fn available_backends_for_driver(&self, driver: InteractiveDriver) -> Vec<Backend> {
@@ -1979,6 +1970,9 @@ impl SessionManager {
                 out.push(backend);
             }
         }
+        if !self.additional_guests.is_empty() {
+            out.push(Backend::Native);
+        }
         out
     }
 
@@ -1987,9 +1981,9 @@ impl SessionManager {
         opts: &StartSessionOpts,
         driver: InteractiveDriver,
         admission: SessionAdmission,
-    ) -> Option<GuestId> {
+    ) -> Option<SessionGuest> {
         if let Some(explicit) = opts.guest {
-            return Some(Self::backend_to_guest_id(explicit));
+            return Some(SessionGuest::from(explicit));
         }
         let available = self.available_backends_for_driver(driver);
         if available.len() <= 1 {
@@ -2016,14 +2010,14 @@ impl SessionManager {
             driver.name(),
             &available,
         )?;
-        fut.await.map(Self::backend_to_guest_id)
+        fut.await.map(SessionGuest::from)
     }
 
     fn start_unpooled(
         self: &Arc<Self>,
         opts: StartSessionOpts,
         admission: SessionAdmission,
-        guest: Option<GuestId>,
+        guest: Option<SessionGuest>,
         branch_source: Option<(String, String)>,
     ) -> Result<SessionSummary, String> {
         drop(self.admit()?);
@@ -2043,15 +2037,11 @@ impl SessionManager {
         opts: &StartSessionOpts,
         driver: InteractiveDriver,
         backend: Option<Backend>,
-        explicit: Option<GuestId>,
-    ) -> Result<GuestId, String> {
-        let guest = match (explicit, backend) {
-            (Some(guest), _) => guest,
-            (None, Some(Backend::Janet)) => GuestId::Janet,
-            (None, Some(Backend::PsychoScript)) => GuestId::PsychoScript,
-            (None, Some(Backend::Monty)) => GuestId::Monty,
-            (None, Some(Backend::Lua)) => GuestId::Lua,
-            (None, None) => self.language.id.parse().map_err(str::to_owned)?,
+        explicit: Option<SessionGuest>,
+    ) -> Result<SessionGuest, String> {
+        let guest = match explicit.or_else(|| backend.map(SessionGuest::from)) {
+            Some(guest) => guest,
+            None => SessionGuest::Repl(self.language.id.parse().map_err(str::to_owned)?),
         };
         self.check_janet_start(opts, driver, guest)?;
         Ok(guest)
@@ -2654,6 +2644,17 @@ impl SessionManager {
             let inbox = entry
                 .runtime
                 .attach(retry.map(|cmd| self.admitted(&session_id, cmd)));
+            // Native MCP and Pi discover tools during initialization, before the
+            // driver can return a handle. Bind only to this live writer; the
+            // launch cannot authorize any REPL operation.
+            if repl_guest == SessionGuest::Native {
+                let launch = spawn_env.launch.clone().expect("native requires a launch");
+                entry.runtime.janet_launch = Some(durable::Published::new(
+                    launch,
+                    entry.summary.cwd.clone(),
+                    &inbox.stop,
+                ));
+            }
             let (init, failover_origin) = if let Some(Handoff {
                 init,
                 pending,

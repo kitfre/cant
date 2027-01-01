@@ -198,6 +198,9 @@ impl Language {
     }
 
     pub(crate) fn check_managed_driver(self, driver: &str) -> Result<(), String> {
+        if self.id == NATIVE.id && matches!(driver, "pi" | "agy" | "codex") {
+            return Ok(());
+        }
         let codex = match self.integration().managed {
             Managed::Primary => self.guest() == Some(GuestId::Lua),
             Managed::MixedOnly => true,
@@ -242,7 +245,11 @@ impl Language {
     }
 
     pub(crate) fn prompt_syntax(self) -> PromptSyntax {
-        self.integration().syntax
+        if self.id == NATIVE.id {
+            PromptSyntax::Native
+        } else {
+            self.integration().syntax
+        }
     }
 
     pub(crate) fn launch_help(self) -> Option<(&'static str, &'static str)> {
@@ -253,13 +260,16 @@ impl Language {
                 r#"Use "pi" or "agy"; "codex" requires a PsychoScript destination room."#,
             )),
             PromptSyntax::Lua => Some(("channel", r#"Use "pi", "agy" or "codex"."#)),
-            PromptSyntax::Monty | PromptSyntax::Neutral => None,
+            PromptSyntax::Monty | PromptSyntax::Native | PromptSyntax::Neutral => None,
         }
     }
 
     pub(crate) fn repl_guidance(self) -> String {
         let syntax = self.prompt_syntax();
         let (read, list) = syntax.skill_calls();
+        if syntax == PromptSyntax::Native {
+            return format!("- Native mode: use your harness coding tools; no Cant REPL. Use `cant_channels` for messages, `cant_room` for shared state, `cant_ctx` for context, and {list} / {read} for skills.");
+        }
         if syntax == PromptSyntax::PsychoScript {
             return format!(
                 "- Active REPL: PsychoScript (JavaScript). Use op=search and op=describe for enabled calls. \
@@ -300,6 +310,7 @@ impl Language {
                  {} If `cant-repl` is enabled, use only its Janet guide.",
                 self.repl_guidance()
             ),
+            PromptSyntax::Native => return format!("{}\n- Shared Room Env: `cant_room` actions list, get, set and watch. Pass basedOn for guarded writes and recheck stale reads.", self.repl_guidance()),
             PromptSyntax::Neutral => "the room environment capabilities",
         };
         format!(
@@ -318,6 +329,7 @@ impl Language {
             PromptSyntax::PsychoScript => {
                 ("cant().ctx.frame({id: \"<id>\"})", "cant().ctx.log({})")
             }
+            PromptSyntax::Native => return "Use native harness tools, not earlier REPL instructions. Do not replay prior calls. Use `cant_ctx` with action log or frame (id) to recover context; checkpoint to save it.".into(),
             PromptSyntax::Neutral => ("the frame reader", "the context log"),
         };
         format!(
@@ -336,6 +348,7 @@ pub(crate) enum PromptSyntax {
     Janet,
     PsychoScript,
     Lua,
+    Native,
     Neutral,
 }
 
@@ -345,6 +358,7 @@ impl PromptSyntax {
             Self::Janet => "`(room/list)`",
             Self::Monty | Self::Lua => "`room.list()`",
             Self::PsychoScript => "`cant().room.list({})`",
+            Self::Native => "`cant_room` (action: list)",
             Self::Neutral => "the room binding list",
         }
     }
@@ -354,6 +368,7 @@ impl PromptSyntax {
             Self::Janet => "channels/send",
             Self::Monty | Self::Lua => "channels.send",
             Self::PsychoScript => "cant().channels.send",
+            Self::Native => "cant_channels (action: send)",
             Self::Neutral => "channel messaging",
         }
     }
@@ -370,6 +385,10 @@ impl PromptSyntax {
                 "`cant().skills.read({name: \"<name>\"}).markdown`",
                 "`cant().skills.list()`",
             ),
+            Self::Native => (
+                r#"`cant_skills` (action: "read", name: "<name>")"#,
+                r#"`cant_skills` (action: "list")"#,
+            ),
             Self::Neutral => ("the skill reader", "the skill list"),
         }
     }
@@ -378,6 +397,13 @@ impl PromptSyntax {
 /// Default for standalone host clients. A REPL takes this identity from
 /// its provider instead, including when it reopens a persisted session.
 pub const JANET: Language = GuestId::Janet.language();
+
+/// Presentation metadata only: no GuestId, provider, host calls or execution.
+pub(crate) const NATIVE: Language = Language {
+    id: "native",
+    name: "native",
+    program_format: "",
+};
 
 /// Backend-specific checkpoint presentation and recovery hints for a durable guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

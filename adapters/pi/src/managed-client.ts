@@ -243,19 +243,65 @@ export function discardManagedLaunch(env: NodeJS.ProcessEnv) {
 	delete env.CANT_REPL_GUEST;
 }
 
-export function takeManaged(env: NodeJS.ProcessEnv, cwd: string): ManagedClient | undefined {
-	if (!hasManagedLaunch(env)) return undefined;
+function takeLaunch(env: NodeJS.ProcessEnv, cwd: string) {
 	const launch = Object.hasOwn(env, "CANT_REPL_LAUNCH") && env.CANT_REPL_LAUNCH;
 	// Only pre-pin launches omit this field. Never infer a guest from Ping or tool_info.
 	const guest = Object.hasOwn(env, "CANT_REPL_GUEST") ? env.CANT_REPL_GUEST : "janet";
 	discardManagedLaunch(env);
-	check(guest === "janet" || guest === "psychoscript" || guest === "monty" || guest === "lua");
 	const { CANT_WORKER_SESSION_ID: sessionId, CANT_SOCKET: path } = env;
 	check(launch && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(launch));
 	check(env.CANT_WORKER === "1" && env.CANT_WORKER_TURNS === "managed");
 	check(nonblank(sessionId) && sessionId === sessionId.trim() && !sessionId.includes("\0") && Buffer.byteLength(sessionId) <= 512);
 	// Linux sockaddr_un must fit including the terminator; never let Node truncate it.
 	check(canonical(path, 107) && path !== "/" && canonical(cwd, 4096));
+	return { sessionId, path, launch, guest };
+}
+
+// One short-lived socket per control operation. No spawn, raw request API,
+// replay on disconnect or caller-provided routing fields.
+export function takeControl(env: NodeJS.ProcessEnv, cwd: string, disabled: string[] = []) {
+	const { sessionId, path, launch, guest } = takeLaunch(env, cwd);
+	check(guest === "native" && env.CANT_MCP_CWD === cwd);
+	const scope = { session_id: sessionId, cwd, launch, disabled_namespaces: [...disabled] };
+	const lifetime = new AbortController();
+	async function request(body: Fields, signal?: AbortSignal) {
+		const cancel = new AbortController();
+		const closed = AbortSignal.any([lifetime.signal, cancel.signal, ...(signal ? [signal] : [])]);
+		closed.throwIfAborted();
+		const wire = connectHttp(path, closed, () => cancel.abort(), false);
+		try {
+			const reply = await wire.send({ ...body, ...scope });
+			check(reply.type === body.type && !JSON.stringify(reply).includes(launch));
+			return reply;
+		} catch {
+			throw new Error("Cant control connection unavailable or launch retired.");
+		} finally {
+			wire.dispose();
+		}
+	}
+	return {
+		close: () => lifetime.abort(),
+		async list() {
+			const reply = await request({ type: "control_tools" }, AbortSignal.timeout(TIMEOUT));
+			check(Array.isArray(reply.tools));
+			return reply.tools.map(value => {
+				const { name, description, input_schema } = fields(value);
+				check(nonblank(name) && typeof description === "string");
+				return { name, description, parameters: fields(input_schema) };
+			});
+		},
+		async call(tool: string, args: unknown, signal?: AbortSignal) {
+			const reply = await request({ type: "control_call", tool, arguments: structuredClone(args) }, signal);
+			check(typeof reply.ok === "boolean");
+			return { isError: !reply.ok, text: reply.ok ? JSON.stringify(reply.value ?? null) : String(reply.error ?? "Cant control call failed") };
+		},
+	};
+}
+
+export function takeManaged(env: NodeJS.ProcessEnv, cwd: string): ManagedClient | undefined {
+	if (!hasManagedLaunch(env)) return undefined;
+	const { sessionId, path, launch, guest } = takeLaunch(env, cwd);
+	check(guest === "janet" || guest === "psychoscript" || guest === "monty" || guest === "lua");
 	const key = { sessionId, cwd, language: guest, workerDriver: "pi" };
 	const lifetime = new AbortController();
 	const closed = lifetime.signal;

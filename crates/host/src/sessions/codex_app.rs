@@ -84,7 +84,9 @@ impl CodexAppProcess {
         let managed_cant = if env.launch.is_some()
             && matches!(
                 env.repl_guest,
-                crate::config::GuestId::PsychoScript | crate::config::GuestId::Lua
+                crate::config::SessionGuest::Repl(
+                    crate::config::GuestId::PsychoScript | crate::config::GuestId::Lua
+                ) | crate::config::SessionGuest::Native
             ) {
             env.apply_managed_mcp(&mut cmd, cwd);
             Some(managed::configure(&mut cmd)?)
@@ -1000,6 +1002,58 @@ fn parse_codex_item_activity(item: &Value, active: bool) -> Option<SessionEvent>
 mod tests {
     use super::*;
     use crate::usage_log::TurnTokenUsage;
+
+    #[tokio::test]
+    async fn native_codex_registers_control_bridge_and_passes_launch_only_in_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let launch = CodexLaunchConfig {
+            program: "/bin/sh".into(),
+            prefix_args: vec![
+                "-euc".into(),
+                r#"
+                test "$CANT_REPL_GUEST" = native
+                test "$CANT_MCP_CWD" = "$PWD"
+                test "$CANT_STRICT" = 0
+                test -n "$CANT_REPL_LAUNCH"
+                case "$*" in *"$CANT_REPL_LAUNCH"*) exit 1;; esac
+                printf '%s' "$*" > registration
+            "#
+                .into(),
+                "fixture".into(),
+            ],
+        };
+        let env = InteractiveSpawnEnv {
+            repl_guest: crate::config::SessionGuest::Native,
+            launch: Some(cant_protocol::daemon::ReplLaunchId(
+                Uuid::new_v4().to_string(),
+            )),
+            daemon_socket: Some(cwd.join("demo.sock")),
+            slot_env: [("CANT_STRICT".into(), "1".into())].into(),
+            session_id: "sess_demo".into(),
+            room_channel: None,
+            model: None,
+            system_prompt: None,
+            session_skills: Default::default(),
+            pi_session_file: None,
+            resume_handle: None,
+            strict_native: false,
+        };
+        CodexAppProcess::spawn(&launch, &cwd, &env)
+            .unwrap()
+            .shutdown()
+            .await;
+        let config = std::fs::read_to_string(cwd.join("registration")).unwrap();
+        for field in [
+            "mcp_servers.cant_managed",
+            "CANT_REPL_LAUNCH",
+            "CANT_REPL_GUEST",
+            "CANT_MCP_CWD",
+            "CANT_STRICT",
+        ] {
+            assert!(config.contains(field), "missing {field}");
+        }
+    }
 
     #[test]
     fn codex_tool_failures_use_structured_completion_fields() {

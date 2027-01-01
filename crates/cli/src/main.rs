@@ -171,8 +171,8 @@ enum Commands {
     /// Run the stdio MCP server bridge
     Mcp {
         /// Expose the REPL or only native control tools on a running daemon
-        #[arg(long, default_value = "repl", value_parser = ["repl", "native"])]
-        mode: String,
+        #[arg(long, value_parser = ["repl", "native"])]
+        mode: Option<String>,
         /// Direct unbound session on an already running daemon
         #[arg(long, conflicts_with = "background_tool")]
         session: Option<String>,
@@ -660,7 +660,16 @@ async fn run(cli: Cli) -> Result<(), String> {
             background_tool,
         } => {
             require_local("mcp")?;
-            if mode == "native" {
+            let stamped_native = std::env::var_os("CANT_REPL_GUEST").as_deref()
+                == Some(std::ffi::OsStr::new("native"));
+            if stamped_native
+                && (mode.as_deref() == Some("repl")
+                    || language.is_some()
+                    || std::env::var_os("CANT_REPL_LAUNCH").is_none_or(|id| id.is_empty()))
+            {
+                return Err("Native MCP requires a live launch and cannot be combined with --mode repl or --language".into());
+            }
+            if stamped_native || mode.as_deref() == Some("native") {
                 if language.is_some() || background_tool {
                     return Err(
                         "--mode native cannot be combined with --language or --background-tool"
@@ -1413,7 +1422,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 let active = guest::active(selected, observed)?;
                 let req = DaemonRequest::EvalScript {
                     cwd: cwd_str,
-                    language: active.as_str().into(),
+                    language: active.into(),
                     code: source,
                     inputs: BTreeMap::new(),
                     bindings: BTreeMap::new(),
@@ -2270,6 +2279,7 @@ mod tests {
             for guest in GuestId::ALL {
                 assert!(parse(guest.as_str()).is_ok());
             }
+            assert!(parse("native").is_err());
             assert!(parse("steel").is_err());
             assert!(parse("python").is_err());
             assert!(matches!(
@@ -2433,7 +2443,7 @@ mod tests {
         assert!(check_sub_llm_entry(&Commands::Ping, marker).is_err());
         assert!(check_sub_llm_entry(
             &Commands::Mcp {
-                mode: "repl".into(),
+                mode: None,
                 session: None,
                 disable: Vec::new(),
                 driver: None,

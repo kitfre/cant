@@ -310,6 +310,28 @@ impl std::fmt::Debug for ReplLaunchId {
     }
 }
 
+/// A language accepted by stateless execution. Native sessions never evaluate code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum CodeBackend {
+    Janet,
+    PsychoScript,
+    Monty,
+    Lua,
+}
+
+impl CodeBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Janet => "janet",
+            Self::PsychoScript => "psychoscript",
+            Self::Monty => "monty",
+            Self::Lua => "lua",
+        }
+    }
+}
+
 /// Backends selectable on an opt-in mixed host, not daemon primary languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -319,11 +341,13 @@ pub enum Backend {
     PsychoScript,
     Monty,
     Lua,
+    Native,
 }
 
 impl Backend {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Native => "native",
             Self::Janet => "janet",
             Self::PsychoScript => "psychoscript",
             Self::Monty => "monty",

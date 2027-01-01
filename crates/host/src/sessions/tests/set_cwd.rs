@@ -117,9 +117,8 @@ exec sleep 30
     assert!(mgr.adapters.claim_guest_policy(&adapter));
     assert!(!mgr.inner.lock().unwrap().sessions[&started.id].guest_pinned);
     assert_eq!(
-        mgr.available_backends_for_driver(InteractiveDriver::Agy)
-            .len(),
-        2
+        mgr.available_backends_for_driver(InteractiveDriver::Agy),
+        [Backend::Janet, Backend::Monty, Backend::Native]
     );
     store.enable_janet().unwrap();
     let scope = mgr
@@ -169,7 +168,7 @@ exec sleep 30
     assert!(policy.is_empty(), "cwd-only restart called guest policy");
     assert_eq!(
         mgr.inner.lock().unwrap().sessions[&started.id].repl_guest,
-        Some(GuestId::Janet)
+        Some(GuestId::Janet.into())
     );
     assert!(scope.authority_revoked().is_cancelled());
     // Old launch is now revoked; SQLite holds new cwd, cleared driver handle, and pending seed.
@@ -403,7 +402,7 @@ async fn set_cwd_detaches_live_idle_and_migrates_hibernated_error_interrupted_an
                     updated_at: 100,
                     checkpoint_seed_pending: false,
                     guest_pinned: false,
-                    repl_guest: Some(GuestId::Janet),
+                    repl_guest: Some(GuestId::Janet.into()),
                 })))
                 .unwrap();
         };

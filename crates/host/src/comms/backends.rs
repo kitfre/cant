@@ -158,7 +158,10 @@ impl CommsHub {
 
     #[cfg(test)]
     pub(crate) fn enable_mixed_backends(&self, policy: BackendPolicy) {
-        self.enable_mixed_backends_with(policy, vec![Backend::Janet, Backend::PsychoScript]);
+        self.enable_mixed_backends_with(
+            policy,
+            vec![Backend::Janet, Backend::PsychoScript, Backend::Native],
+        );
     }
 
     pub(crate) fn enable_mixed_backends_with(

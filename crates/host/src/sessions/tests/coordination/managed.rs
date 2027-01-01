@@ -528,7 +528,11 @@ async fn control_tools_bind_authority_and_filter_both_discovery_and_dispatch() {
         AdapterScope::Global,
         true,
         None,
-        vec![spec("demo/visible"), spec("demo/restricted")],
+        vec![
+            spec("demo/visible"),
+            spec("demo/restricted"),
+            spec("background/run"),
+        ],
         tx,
     );
     let mut wire = Wire::new(&repl).await;
@@ -566,6 +570,7 @@ async fn control_tools_bind_authority_and_filter_both_discovery_and_dispatch() {
             has("demo_visible")
                 && !has("demo_hidden")
                 && !has("demo_restricted")
+                && !has("background_run")
                 && !has("cant_room")
         );
     }
@@ -583,6 +588,7 @@ async fn control_tools_bind_authority_and_filter_both_discovery_and_dispatch() {
         "cant_room",
         "demo_hidden",
         "demo_restricted",
+        "background_run",
         "system_exec",
         "http_request",
         "files/read",

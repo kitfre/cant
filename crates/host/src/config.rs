@@ -56,6 +56,67 @@ impl<'de> Deserialize<'de> for GuestId {
     }
 }
 
+impl From<GuestId> for cant_protocol::daemon::CodeBackend {
+    fn from(id: GuestId) -> Self {
+        match id {
+            GuestId::Janet => Self::Janet,
+            GuestId::Lua => Self::Lua,
+            GuestId::Monty => Self::Monty,
+            GuestId::PsychoScript => Self::PsychoScript,
+        }
+    }
+}
+
+/// A pinned managed session, not a VM selector. A missing pin is a legacy
+/// session requiring adoption; it never means native.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionGuest {
+    Repl(GuestId),
+    Native,
+}
+
+impl SessionGuest {
+    pub const fn language(self) -> crate::language::Language {
+        match self {
+            Self::Repl(id) => id.language(),
+            Self::Native => crate::language::NATIVE,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.language().id
+    }
+}
+
+impl From<GuestId> for SessionGuest {
+    fn from(id: GuestId) -> Self {
+        Self::Repl(id)
+    }
+}
+
+impl From<cant_protocol::daemon::Backend> for SessionGuest {
+    fn from(backend: cant_protocol::daemon::Backend) -> Self {
+        use cant_protocol::daemon::Backend;
+        match backend {
+            Backend::Native => Self::Native,
+            Backend::Janet => Self::Repl(GuestId::Janet),
+            Backend::Lua => Self::Repl(GuestId::Lua),
+            Backend::Monty => Self::Repl(GuestId::Monty),
+            Backend::PsychoScript => Self::Repl(GuestId::PsychoScript),
+        }
+    }
+}
+
+impl std::str::FromStr for SessionGuest {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "native" => Ok(Self::Native),
+            _ => value.parse().map(Self::Repl),
+        }
+    }
+}
+
 /// Configuration sections that failed to parse or validate in `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConfigSection {

@@ -77,6 +77,7 @@ fn adapter_name(cap: &Cap, disabled: &[String]) -> Option<String> {
                     | "output"
                     | "llm"
                     | "jobs"
+                    | "background"
                     | "daemon"
                     | "client"
                     | "capabilities"

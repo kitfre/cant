@@ -2,7 +2,7 @@
 use super::{
     DrainPhase, InteractiveDriver, SessionEntry, SessionManager, SessionSummary, StartSessionOpts,
 };
-use crate::config::GuestId;
+use crate::config::SessionGuest;
 use crate::language::{Language, Managed};
 use crate::pool::runtime::Writer;
 use crate::store::checkpoints::{Fault, Partition, Scope, ScopeGuard};
@@ -17,7 +17,7 @@ pub(crate) enum JanetObservation {
     Managed(ReplLaunchId),
 }
 
-// Published once by the initialized interactive writer. A later request can observe
+// Published once by the live interactive writer. A later request can observe
 // this proof but never create or renew one, even for the same native handle.
 pub(super) struct Published {
     id: ReplLaunchId,
@@ -68,13 +68,19 @@ fn indirect(sid: &str) -> bool {
 pub(super) fn resolve_guest(
     primary: Language,
     additional: &[Language],
-    pin: Option<GuestId>,
+    pin: Option<SessionGuest>,
 ) -> Result<Language, String> {
     let guest = pin.ok_or(
         "Session REPL guest is unknown. For an unpinned legacy session, set CANT_DATA_DIR to the \
          existing data directory and confirm its original guest with cant daemon \
          --adopt-legacy-guest <janet|monty> --adopt-legacy-session <id>.",
     )?;
+    let SessionGuest::Repl(guest) = guest else {
+        if additional.is_empty() {
+            return Err("Native sessions require a mixed host".into());
+        }
+        return Ok(crate::language::NATIVE);
+    };
     if let Some(&language) = additional.iter().find(|l| l.guest() == Some(guest)) {
         return Ok(language);
     }
@@ -112,7 +118,7 @@ impl SessionEntry {
 }
 
 impl SessionManager {
-    pub(crate) fn managed_language(&self, pin: Option<GuestId>) -> Result<Language, String> {
+    pub(crate) fn managed_language(&self, pin: Option<SessionGuest>) -> Result<Language, String> {
         resolve_guest(self.language, &self.additional_guests, pin)
     }
 
@@ -215,7 +221,8 @@ impl SessionManager {
         id: &ReplLaunchId,
     ) -> Result<Language, String> {
         self.with_launch(sid, id, |session, language, launch| {
-            (launch.cwd() == cwd
+            (language.guest().is_some()
+                && launch.cwd() == cwd
                 && language
                     .integration()
                     .managed
@@ -232,7 +239,8 @@ impl SessionManager {
         id: &ReplLaunchId,
     ) -> Result<Language, String> {
         self.with_launch(sid, id, |session, language, launch| {
-            (launch.cwd() == cwd && session.driver == driver).then_some(language)
+            (language.guest().is_some() && launch.cwd() == cwd && session.driver == driver)
+                .then_some(language)
         })
     }
 
@@ -332,7 +340,7 @@ impl SessionManager {
         &self,
         opts: &StartSessionOpts,
         driver: InteractiveDriver,
-        guest: GuestId,
+        guest: SessionGuest,
     ) -> Result<(), String> {
         self.check_janet_launch(
             self.managed_language(Some(guest))?,
@@ -347,10 +355,10 @@ impl SessionManager {
         &self,
         entry: &SessionEntry,
         requested: Option<InteractiveDriver>,
-    ) -> Result<GuestId, String> {
+    ) -> Result<SessionGuest, String> {
         let language = self.managed_language(entry.repl_guest)?;
         self.check_janet_summary(language, &entry.summary, requested)?;
-        language.id.parse().map_err(str::to_owned)
+        Ok(entry.repl_guest.expect("validated session pin"))
     }
 
     pub(super) fn check_janet_summary(
@@ -445,6 +453,9 @@ impl SessionManager {
         // could revoke zero scopes between validating a route and publishing it.
         let (partition, runtime, _permit) = match (entry, observation) {
             (Some(entry), JanetObservation::Managed(id)) => {
+                if entry.repl_guest == Some(SessionGuest::Native) {
+                    return Err(Fault::Stale);
+                }
                 let guest = self
                     .managed_language(entry.repl_guest)
                     .map_err(|_| Fault::Stale)?;

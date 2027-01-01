@@ -12,6 +12,7 @@ import { GUESTS, replParameters } from "./guest.ts";
 import { CantClient, resolveCantBinary, type GuestId, type ReplRequest } from "./client.ts";
 import { registerJobsUi } from "./jobs-overlay.ts";
 import { discardManagedLaunch, hasManagedLaunch } from "./managed-client.ts";
+import { installNative } from "./native.ts";
 import { installManaged, managedClient } from "./managed.ts";
 import { PiBridge } from "./pi-bridge.ts";
 import { collectReplCapabilities } from "./repl-providers.ts";
@@ -97,6 +98,7 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		}
 		if (hasManagedLaunch(process.env) || hasManagedLaunch(envSource)) {
 			Object.defineProperty(process, consumed, { value: true });
+			if (envSource.CANT_REPL_GUEST === "native") return installNative(pi, options);
 			const client = managedClient(options);
 			return installManaged(pi, client, fileURLToPath(import.meta.url));
 		}

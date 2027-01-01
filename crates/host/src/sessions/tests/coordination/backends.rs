@@ -156,7 +156,7 @@ async fn room_choice_is_checked_before_invite_or_branch_even_after_pooled_prefli
     let driver = InteractiveDriver::Codex;
     assert_eq!(
         mgr.new_session_guest(&opts, driver, backend, None).unwrap(),
-        GuestId::PsychoScript
+        GuestId::PsychoScript.into()
     );
     let change = BackendChange::Channel { guest: None };
     let after = mgr
@@ -293,7 +293,7 @@ async fn unbound_and_create_use_default_but_delegated_name_uses_room_override() 
         wait_for_status(&mut events, &session.id, SessionStatus::Idle).await;
         let inner = mgr.inner.lock().unwrap();
         let entry = &inner.sessions[&session.id];
-        assert_eq!(entry.repl_guest, Some(GuestId::PsychoScript));
+        assert_eq!(entry.repl_guest, Some(GuestId::PsychoScript.into()));
         assert!(entry.runtime.janet_launch.is_some());
     }
     let child = mgr
@@ -360,7 +360,10 @@ async fn explicit_guest_override_and_guest_policy_v1_routing() {
                 assert_eq!(channel_id.as_deref(), Some(expected_room.as_str()));
                 assert_eq!(role, AgentRole::Peer);
                 assert_eq!(driver, "agy");
-                assert_eq!(available, vec![Backend::Janet, Backend::PsychoScript]);
+                assert_eq!(
+                    available,
+                    vec![Backend::Janet, Backend::PsychoScript, Backend::Native]
+                );
                 call_id
             }
             other => panic!("expected GuestPolicyV1, got {other:?}"),
@@ -381,7 +384,7 @@ async fn explicit_guest_override_and_guest_policy_v1_routing() {
     wait_for_status(&mut events, &via_policy.id, SessionStatus::Idle).await;
     assert_eq!(
         mgr.inner.lock().unwrap().sessions[&via_policy.id].repl_guest,
-        Some(GuestId::PsychoScript)
+        Some(GuestId::PsychoScript.into())
     );
 
     // 2. Explicit guest wins without calling the adapter.
@@ -398,7 +401,7 @@ async fn explicit_guest_override_and_guest_policy_v1_routing() {
     wait_for_status(&mut events, &explicit.id, SessionStatus::Idle).await;
     assert_eq!(
         mgr.inner.lock().unwrap().sessions[&explicit.id].repl_guest,
-        Some(GuestId::Janet)
+        Some(GuestId::Janet.into())
     );
     assert!(rx.try_recv().is_err());
 
@@ -441,7 +444,7 @@ async fn explicit_guest_override_and_guest_policy_v1_routing() {
     wait_for_status(&mut events, &in_private.id, SessionStatus::Idle).await;
     assert_eq!(
         mgr.inner.lock().unwrap().sessions[&in_private.id].repl_guest,
-        Some(GuestId::Janet)
+        Some(GuestId::Janet.into())
     );
     assert!(rx.try_recv().is_err());
 
@@ -538,6 +541,7 @@ async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
             Backend::PsychoScript,
             Backend::Monty,
             Backend::Lua,
+            Backend::Native,
         ],
     );
     let mgr = Arc::new(SessionManager::build_with_languages(
@@ -566,7 +570,7 @@ async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
         ..Default::default()
     };
 
-    // Backend settings expose all four guests.
+    // Backend settings expose four guests and native.
     let settings = mgr.backend_settings(Some(&w.room), None).unwrap();
     assert_eq!(
         settings.available,
@@ -574,11 +578,12 @@ async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
             Backend::Janet,
             Backend::PsychoScript,
             Backend::Monty,
-            Backend::Lua
+            Backend::Lua,
+            Backend::Native
         ]
     );
 
-    // Attach guest_policy_v1 adapter and verify it sees all 4 guests and can vote Lua.
+    // Attach guest_policy_v1 adapter and verify it sees four guests and native and can vote Lua.
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let (session, _) = mgr.adapters.attach(
         "ab-3way".into(),
@@ -602,7 +607,8 @@ async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
                         Backend::Janet,
                         Backend::PsychoScript,
                         Backend::Monty,
-                        Backend::Lua
+                        Backend::Lua,
+                        Backend::Native
                     ]
                 );
                 call_id
@@ -620,10 +626,10 @@ async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
     wait_for_status(&mut events, &voted.id, SessionStatus::Idle).await;
     assert_eq!(
         mgr.inner.lock().unwrap().sessions[&voted.id].repl_guest,
-        Some(GuestId::Lua)
+        Some(GuestId::Lua.into())
     );
 
-    // Pi driver advertises all four guests; explicit guest: Some(Backend::Monty)
+    // Pi driver advertises four guests and native; explicit guest: Some(Backend::Monty)
     // wins on agy without calling policy, and rejects codex (Managed::Primary).
     assert_eq!(
         mgr.available_backends_for_driver(InteractiveDriver::Pi),
@@ -631,12 +637,13 @@ async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
             Backend::Janet,
             Backend::PsychoScript,
             Backend::Monty,
-            Backend::Lua
+            Backend::Lua,
+            Backend::Native
         ]
     );
     assert_eq!(
         mgr.available_backends_for_driver(InteractiveDriver::Codex),
-        vec![Backend::PsychoScript, Backend::Lua]
+        vec![Backend::PsychoScript, Backend::Lua, Backend::Native]
     );
     let mut codex = voted.clone();
     codex.driver = "codex".into();
@@ -646,7 +653,10 @@ async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
             WsServerFrame::GuestPolicyV1 {
                 call_id, available, ..
             } => {
-                assert_eq!(available, vec![Backend::PsychoScript, Backend::Lua]);
+                assert_eq!(
+                    available,
+                    vec![Backend::PsychoScript, Backend::Lua, Backend::Native]
+                );
                 call_id
             }
             other => panic!("expected GuestPolicyV1, got {other:?}"),
@@ -655,8 +665,12 @@ async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
         (_session, rx)
     });
     assert_eq!(
-        mgr.rotation_guest(&codex, GuestId::PsychoScript, &CancellationToken::new())
-            .await,
+        mgr.rotation_guest(
+            &codex,
+            GuestId::PsychoScript.into(),
+            &CancellationToken::new()
+        )
+        .await,
         None
     );
     let (_session, mut rx) = codex_responder.await.unwrap();
@@ -674,7 +688,7 @@ async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
     wait_for_status(&mut events, &explicit_monty.id, SessionStatus::Idle).await;
     assert_eq!(
         mgr.inner.lock().unwrap().sessions[&explicit_monty.id].repl_guest,
-        Some(GuestId::Monty)
+        Some(GuestId::Monty.into())
     );
     let codex_err = mgr
         .start_with_admission(
@@ -690,5 +704,63 @@ async fn four_guest_mixed_host_votes_lua_and_routes_explicit_monty() {
     assert!(codex_err.contains("Monty"), "{codex_err}");
     assert!(rx.try_recv().is_err());
 
+    w.close(mgr);
+}
+#[tokio::test]
+async fn native_defaults_and_overrides_persist_and_launch_without_a_code_guest() {
+    assert!(
+        durable::resolve_guest(TEST_JANET, &[], Some(crate::config::SessionGuest::Native)).is_err()
+    );
+    let w = World::new(false, false);
+    let mgr = mixed(&w);
+    let room = Some(w.room.as_str());
+    let initial = mgr.backend_settings(room, None).unwrap();
+    let settings = mgr
+        .backend_settings(
+            room,
+            Some((
+                &initial.revision,
+                BackendChange::Default {
+                    guest: Backend::Native,
+                },
+            )),
+        )
+        .unwrap();
+    mgr.backend_settings(
+        room,
+        Some((
+            &settings.revision,
+            BackendChange::Channel {
+                guest: Some(Backend::Native),
+            },
+        )),
+    )
+    .unwrap();
+    let stored = mgr.store().unwrap().backend_policy().unwrap();
+    assert_eq!(stored.default, Backend::Native);
+    assert_eq!(stored.overrides.get(&w.room), Some(&Backend::Native));
+    let mut events = mgr.subscribe_events();
+    for (channel, guest) in [
+        (None, None),
+        (Some(w.room.clone()), None),
+        (None, Some(Backend::Native)),
+    ] {
+        let started = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: w.dir.display().to_string(),
+                channel,
+                guest,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+        let inner = mgr.inner.lock().unwrap();
+        let entry = &inner.sessions[&started.id];
+        assert_eq!(entry.repl_guest, Some(crate::config::SessionGuest::Native));
+        assert_eq!(entry.guest_pinned, guest.is_some());
+        assert!(entry.runtime.janet_launch.is_some());
+    }
     w.close(mgr);
 }

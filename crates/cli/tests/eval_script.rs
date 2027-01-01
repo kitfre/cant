@@ -17,7 +17,7 @@ use cant_host::{
 use cant_lang_janet::JanetLanguage;
 use cant_lang_monty::MontyLanguage;
 use cant_lang_psychoscript::PsychoScriptLanguage;
-use cant_protocol::daemon::{DaemonRequest, DaemonResponse, EvalBinding};
+use cant_protocol::daemon::{CodeBackend, DaemonRequest, DaemonResponse, EvalBinding};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -146,7 +146,7 @@ async fn eval_script_native_guests_return_json_with_stateless_caps_and_disabled_
     "#;
     let lua = rpc(DaemonRequest::EvalScript {
         cwd: cwd.clone(),
-        language: "lua".into(),
+        language: CodeBackend::Lua,
         code: lua_code.into(),
         inputs: BTreeMap::from([("path".into(), "note.txt".into())]),
         bindings: Default::default(),
@@ -186,7 +186,7 @@ async fn eval_script_native_guests_return_json_with_stateless_caps_and_disabled_
 "#;
     let resp = rpc(DaemonRequest::EvalScript {
         cwd: cwd.clone(),
-        language: "janet".into(),
+        language: CodeBackend::Janet,
         code: janet_code.into(),
         inputs: BTreeMap::from([("url".into(), http_url.clone())]),
         bindings: Default::default(),
@@ -226,7 +226,7 @@ async fn eval_script_native_guests_return_json_with_stateless_caps_and_disabled_
     // Top-level nil in Janet maps cleanly to JSON null.
     let nil_resp = rpc(DaemonRequest::EvalScript {
         cwd: cwd.clone(),
-        language: "janet".into(),
+        language: CodeBackend::Janet,
         code: "nil".into(),
         inputs: Default::default(),
         bindings: Default::default(),
@@ -247,7 +247,7 @@ async fn eval_script_native_guests_return_json_with_stateless_caps_and_disabled_
     // 2. Janet: disabled namespaces structurally unavailable + non-JSON return rejected cleanly.
     let blocked = rpc(DaemonRequest::EvalScript {
         cwd: cwd.clone(),
-        language: "janet".into(),
+        language: CodeBackend::Janet,
         code: "(sessions/list)".into(),
         inputs: Default::default(),
         bindings: Default::default(),
@@ -268,7 +268,7 @@ async fn eval_script_native_guests_return_json_with_stateless_caps_and_disabled_
 
     let bad_janet = rpc(DaemonRequest::EvalScript {
         cwd: cwd.clone(),
-        language: "janet".into(),
+        language: CodeBackend::Janet,
         code: "(fn [x] x)".into(),
         inputs: Default::default(),
         bindings: Default::default(),
@@ -303,7 +303,7 @@ http_resp = http.request(inputs["url"]).body
 "#;
     let resp = rpc(DaemonRequest::EvalScript {
         cwd: cwd.clone(),
-        language: "monty".into(),
+        language: CodeBackend::Monty,
         code: monty_code.into(),
         inputs: BTreeMap::from([("url".into(), http_url.clone())]),
         bindings: Default::default(),
@@ -343,7 +343,7 @@ http_resp = http.request(inputs["url"]).body
     // 4. Monty: disabled namespace fails cleanly + non-JSON return rejected with JsonValueError.
     let blocked_py = rpc(DaemonRequest::EvalScript {
         cwd: cwd.clone(),
-        language: "monty".into(),
+        language: CodeBackend::Monty,
         code: "from cant import llm\nllm.ask('hi')".into(),
         inputs: Default::default(),
         bindings: Default::default(),
@@ -364,7 +364,7 @@ http_resp = http.request(inputs["url"]).body
 
     let bad_py = rpc(DaemonRequest::EvalScript {
         cwd: cwd.clone(),
-        language: "monty".into(),
+        language: CodeBackend::Monty,
         code: "def f():\n    return 1\nf".into(),
         inputs: Default::default(),
         bindings: Default::default(),
@@ -465,7 +465,7 @@ async fn eval_script_timeout_and_http_disconnect_cancel_promptly() {
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd: cwd.clone(),
-            language: "lua".into(),
+            language: CodeBackend::Lua,
             code: "while true do end".into(),
             inputs: Default::default(),
             bindings: Default::default(),
@@ -487,7 +487,7 @@ async fn eval_script_timeout_and_http_disconnect_cancel_promptly() {
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd: cwd.clone(),
-            language: "janet".into(),
+            language: CodeBackend::Janet,
             code: r#"(system/run ["sleep" "30"])"#.into(),
             inputs: Default::default(),
             bindings: Default::default(),
@@ -520,7 +520,7 @@ async fn eval_script_timeout_and_http_disconnect_cancel_promptly() {
     // 2. HTTP/1.1 client disconnect cancels an in-flight EvalScript cleanly without hanging daemon shutdown.
     let payload = serde_json::to_string(&DaemonRequest::EvalScript {
         cwd: cwd.clone(),
-        language: "janet".into(),
+        language: CodeBackend::Janet,
         code: r#"(system/run ["sleep" "30"])"#.into(),
         inputs: Default::default(),
         bindings: Default::default(),
@@ -545,7 +545,7 @@ async fn eval_script_timeout_and_http_disconnect_cancel_promptly() {
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd,
-            language: "janet".into(),
+            language: CodeBackend::Janet,
             code: "true".into(),
             inputs: Default::default(),
             bindings: Default::default(),
@@ -605,7 +605,7 @@ const envVal = cant().system.exec({ command: "sh", args: ["-c", 'printf "%s" "$B
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd: cwd.clone(),
-            language: "psychoscript".into(),
+            language: CodeBackend::PsychoScript,
             code: js_code.into(),
             inputs: BTreeMap::from([("tag".into(), "js-ok".into())]),
             bindings: BTreeMap::from([
@@ -668,7 +668,7 @@ const envVal = cant().system.exec({ command: "sh", args: ["-c", 'printf "%s" "$B
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd,
-            language: "psychoscript".into(),
+            language: CodeBackend::PsychoScript,
             code: "cant().sessions.list()".into(),
             inputs: Default::default(),
             bindings: Default::default(),
@@ -765,7 +765,7 @@ async fn eval_script_typed_and_untyped_bindings_across_native_guests() {
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd: cwd.clone(),
-            language: "lua".into(),
+            language: CodeBackend::Lua,
             code: lua_code.into(),
             inputs: Default::default(),
             bindings: bindings.clone(),
@@ -810,7 +810,7 @@ wire = cant.to_wire(event)
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd: cwd.clone(),
-            language: "monty".into(),
+            language: CodeBackend::Monty,
             code: monty_code.into(),
             inputs: Default::default(),
             bindings: bindings.clone(),
@@ -859,7 +859,7 @@ wire = cant.to_wire(event)
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd: cwd.clone(),
-            language: "janet".into(),
+            language: CodeBackend::Janet,
             code: janet_code.into(),
             inputs: Default::default(),
             bindings,
@@ -896,7 +896,7 @@ wire = cant.to_wire(event)
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd: cwd.clone(),
-            language: "monty".into(),
+            language: CodeBackend::Monty,
             code: "True".into(),
             inputs: Default::default(),
             bindings: BTreeMap::from([(
@@ -927,7 +927,7 @@ wire = cant.to_wire(event)
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd: cwd.clone(),
-            language: "janet".into(),
+            language: CodeBackend::Janet,
             code: "true".into(),
             inputs: Default::default(),
             bindings: BTreeMap::from([(
@@ -958,7 +958,7 @@ wire = cant.to_wire(event)
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd: cwd.clone(),
-            language: "monty".into(),
+            language: CodeBackend::Monty,
             code: "True".into(),
             inputs: Default::default(),
             bindings: BTreeMap::from([(
@@ -995,7 +995,7 @@ wire = cant.to_wire(event)
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd: cwd.clone(),
-            language: "monty".into(),
+            language: CodeBackend::Monty,
             code: "True".into(),
             inputs: Default::default(),
             bindings: BTreeMap::from([
@@ -1046,7 +1046,7 @@ wire = cant.to_wire(event)
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd: cwd.clone(),
-            language: "janet".into(),
+            language: CodeBackend::Janet,
             code: "true".into(),
             inputs: Default::default(),
             bindings: BTreeMap::from([(
@@ -1085,7 +1085,7 @@ wire = cant.to_wire(event)
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd: cwd.clone(),
-            language: "monty".into(),
+            language: CodeBackend::Monty,
             code: "True".into(),
             inputs: Default::default(),
             bindings: BTreeMap::from([(
@@ -1120,7 +1120,7 @@ wire = cant.to_wire(event)
         &endpoint,
         &DaemonRequest::EvalScript {
             cwd,
-            language: "janet".into(),
+            language: CodeBackend::Janet,
             code: "true".into(),
             inputs: Default::default(),
             bindings: BTreeMap::from([(

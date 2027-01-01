@@ -25,7 +25,7 @@ pub(crate) use self::restarts::RestartEvent;
 pub use self::schema::DbOpenError;
 use self::schema::{open_in_memory, open_or_recover_disk, DbLockGuard, DEFAULT_DB_LOCK_TIMEOUT};
 use crate::comms::coordination::{Coordination, NoticeKey, Pending, RecoveryFence};
-use crate::config::{GuestId, PersistenceConfig};
+use crate::config::{GuestId, PersistenceConfig, SessionGuest};
 use crate::now_ms;
 use crate::sessions::TurnAudience;
 use cant_protocol::daemon::{
@@ -121,7 +121,7 @@ pub struct CommsSnapshot {
 pub struct SessionRow {
     pub summary: SessionSummary,
     /// Absent or unreadable pins cannot authorize a managed launch.
-    pub repl_guest: Option<GuestId>,
+    pub repl_guest: Option<SessionGuest>,
     /// Only an explicit guest override disables policy re-roll on rotation.
     pub guest_pinned: bool,
     pub daemon_epoch_id: Option<String>,
@@ -313,7 +313,7 @@ pub enum StoreOp {
     AppendContextFrame(Box<context::NewContextFrame>),
     RotateSession {
         cwd: String,
-        switch_guest: Option<GuestId>,
+        switch_guest: Option<SessionGuest>,
         session_id: String,
         active_checkpoint_id: String,
         updated_at: u64,
@@ -2056,7 +2056,7 @@ fn apply_op_collecting(
                     context_usage_json,
                     row.summary.active_checkpoint_id,
                     if row.checkpoint_seed_pending { 1i64 } else { 0i64 },
-                    row.repl_guest.map(GuestId::as_str),
+                    row.repl_guest.map(SessionGuest::as_str),
                     row.guest_pinned,
                 ],
             )
@@ -2370,7 +2370,7 @@ fn apply_op_collecting(
                         session_id,
                         active_checkpoint_id,
                         *updated_at as i64,
-                        switch_guest.map(GuestId::as_str),
+                        switch_guest.map(SessionGuest::as_str),
                         cwd
                     ],
                 )
@@ -3580,23 +3580,23 @@ mod tests {
         // A fresh insert sets its pin. An upsert can update other fields but
         // must not fill a legacy NULL, repair a bad pin or replace a valid one.
         let mut row = initial["legacy"].clone();
-        row.repl_guest = Some(Monty);
+        row.repl_guest = Some(Monty.into());
         for id in ["legacy", "unknown", "fresh"] {
             row.summary.id = id.into();
             store
                 .commit(StoreOp::UpsertSession(Box::new(row.clone())))
                 .unwrap();
         }
-        row.repl_guest = Some(Janet);
+        row.repl_guest = Some(Janet.into());
         row.updated_at = 2;
         store.commit(StoreOp::UpsertSession(Box::new(row))).unwrap();
         assert_eq!(rows()["fresh"].updated_at, 2);
         store.adopt_legacy_guest(Janet, None).unwrap();
         store.adopt_legacy_guest(Janet, None).unwrap();
         let bulk = rows();
-        assert_eq!(bulk["legacy"].repl_guest, Some(Janet));
-        assert_eq!(bulk["matched"].repl_guest, Some(Janet));
-        assert_eq!(bulk["fresh"].repl_guest, Some(Monty));
+        assert_eq!(bulk["legacy"].repl_guest, Some(Janet.into()));
+        assert_eq!(bulk["matched"].repl_guest, Some(Janet.into()));
+        assert_eq!(bulk["fresh"].repl_guest, Some(Monty.into()));
         for id in ["mixed", "other", "unknown", "corrupt", "blob"] {
             assert_eq!(bulk[id].repl_guest, None, "{id}");
         }
@@ -3612,7 +3612,7 @@ mod tests {
             );
         }
         let scoped = rows();
-        assert_eq!(scoped["mixed"].repl_guest, Some(Monty));
+        assert_eq!(scoped["mixed"].repl_guest, Some(Monty.into()));
         assert_eq!(scoped["other"].repl_guest, None);
         store.shutdown();
         let db = Connection::open(path).unwrap();
@@ -3786,7 +3786,7 @@ mod tests {
             });
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 guest_pinned: false,
-                repl_guest: Some(GuestId::Janet),
+                repl_guest: Some(GuestId::Janet.into()),
                 summary: SessionSummary {
                     id: "sess_abc".into(),
                     channel_id: Some("ch-3".into()),
@@ -3891,7 +3891,7 @@ mod tests {
             ] {
                 store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                     guest_pinned: false,
-                    repl_guest: Some(GuestId::Janet),
+                    repl_guest: Some(GuestId::Janet.into()),
                     summary: SessionSummary {
                         id: sid.into(),
                         channel_id: Some("ch-1".into()),
@@ -4610,7 +4610,7 @@ mod tests {
         let make_session =
             |sid: &str, cid: &str, status: SessionStatus, interrupted: Option<u64>| SessionRow {
                 guest_pinned: false,
-                repl_guest: Some(GuestId::Janet),
+                repl_guest: Some(GuestId::Janet.into()),
                 summary: SessionSummary {
                     id: sid.into(),
                     channel_id: Some(cid.into()),
@@ -5240,7 +5240,7 @@ mod tests {
             store
                 .commit(StoreOp::UpsertSession(Box::new(SessionRow {
                     guest_pinned: false,
-                    repl_guest: Some(GuestId::Janet),
+                    repl_guest: Some(GuestId::Janet.into()),
                     summary: SessionSummary {
                         id: "sess-metrics".into(),
                         channel_id: None,

@@ -101,7 +101,7 @@ async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
     for driver in ["agy", "pi", "codex"] {
         let dir = tempfile::tempdir().unwrap();
         let env = InteractiveSpawnEnv {
-            repl_guest: crate::config::GuestId::Janet,
+            repl_guest: crate::config::GuestId::Janet.into(),
             launch: None,
             session_id: "demo".into(),
             daemon_socket: Some(dir.path().join("daemon.sock")),
@@ -2361,6 +2361,27 @@ exec sleep 30
 }
 
 #[test]
+fn empty_tool_ids_close_anonymous_spans() {
+    let t = std::time::Instant::now();
+    let mut tracker = TurnTimingTracker::new(t);
+    tracker.on_activity(t, Some(""), Some("read"), true, false);
+    tracker.on_activity(
+        t + Duration::from_millis(7),
+        Some(""),
+        Some("read"),
+        false,
+        true,
+    );
+    assert_eq!(tracker.tool_errors, 1);
+    assert_eq!(
+        tracker
+            .finish(t + Duration::from_millis(20), 1, None)
+            .tool_exec_ms,
+        7
+    );
+}
+
+#[test]
 fn turn_timing_tracker_unions_overlapping_tools_and_ignores_thoughts() {
     let t0 = std::time::Instant::now();
     let mut tracker = TurnTimingTracker::new(t0);
@@ -3772,7 +3793,7 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
         ] {
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 guest_pinned: false,
-                repl_guest: Some(crate::config::GuestId::Janet),
+                repl_guest: Some(crate::config::GuestId::Janet.into()),
                 summary: SessionSummary {
                     id: sid.into(),
                     channel_id: Some(ch_id.clone()),
@@ -4282,7 +4303,7 @@ exec sleep 30
         ] {
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 guest_pinned: false,
-                repl_guest: Some(crate::config::GuestId::Janet),
+                repl_guest: Some(crate::config::GuestId::Janet.into()),
                 summary: SessionSummary {
                     id: sid.into(),
                     driver: "agy".into(),
@@ -4465,7 +4486,7 @@ async fn detached_model_switch_waits_for_wake_to_attach() {
         let attached = mgr
             .launch(
                 Launch {
-                    repl_guest: crate::config::GuestId::Janet,
+                    repl_guest: crate::config::GuestId::Janet.into(),
                     driver: InteractiveDriver::Agy,
                     summary,
                     system_prompt: None,
@@ -4763,7 +4784,7 @@ async fn wake_session_rejects_missing_cwd_even_with_a_valid_mount() {
             .unwrap();
         store.send(StoreOp::UpsertSession(Box::new(SessionRow {
             guest_pinned: false,
-            repl_guest: Some(crate::config::GuestId::Janet),
+            repl_guest: Some(crate::config::GuestId::Janet.into()),
             summary: SessionSummary {
                 id: "sess_moved".into(),
                 driver: "agy".into(),
@@ -7575,7 +7596,7 @@ done
         let socket = dir.path().join("fixture.sock");
         let id = ReplLaunchId(Uuid::new_v4().to_string());
         let mut env = InteractiveSpawnEnv {
-            repl_guest: crate::config::GuestId::Janet,
+            repl_guest: crate::config::GuestId::Janet.into(),
             launch: Some(id.clone()),
             session_id: CHIEF.into(),
             daemon_socket: Some(socket.clone()),
@@ -7585,6 +7606,7 @@ done
                 "CANT_AGY_CWD",
                 "CANT_MCP_CWD",
                 "CANT_REPL_GUEST",
+                "CANT_STRICT",
                 "CANT_ROOM_CHANNEL",
                 "CANT_WORKER_SESSION_ID",
             ]
@@ -7602,12 +7624,13 @@ done
         assert!(!format!("{env:?}").contains(&id.0));
         let room = Some("ch-demo");
         for (guest, stamped, room, managed_mcp) in [
-            (GuestId::Janet, true, None, false),
-            (GuestId::Janet, true, room, false),
-            (GuestId::PsychoScript, false, room, false),
-            (GuestId::PsychoScript, true, room, true),
-            (GuestId::Monty, false, room, false),
-            (GuestId::Monty, true, room, true),
+            (GuestId::Janet.into(), true, None, false),
+            (GuestId::Janet.into(), true, room, false),
+            (GuestId::PsychoScript.into(), false, room, false),
+            (GuestId::PsychoScript.into(), true, room, true),
+            (GuestId::Monty.into(), false, room, false),
+            (GuestId::Monty.into(), true, room, true),
+            (crate::config::SessionGuest::Native, true, room, true),
         ] {
             env.repl_guest = guest;
             env.launch = stamped.then(|| id.clone());
@@ -7627,6 +7650,10 @@ done
             assert_eq!(read("CANT_SOCKET"), socket.to_str());
             assert_eq!(read("CANT_WORKER_SESSION_ID"), Some(CHIEF));
             assert_eq!(read("CANT_ROOM_CHANNEL"), room);
+            assert_eq!(
+                read("CANT_STRICT"),
+                (guest == crate::config::SessionGuest::Native).then_some("0")
+            );
             assert_eq!(read("CANT_AGY_CWD"), None);
             assert_eq!(read("CANT_REPL_LAUNCH"), stamped.then_some(id.0.as_str()));
             assert_eq!(
@@ -9193,7 +9220,7 @@ cat >/dev/null"#;
                 let mut inner = mgr.inner.lock().unwrap();
                 let entry = inner.sessions.get_mut(sid).unwrap();
                 entry.summary.driver = "codex".into();
-                entry.repl_guest = Some(guest);
+                entry.repl_guest = Some(guest.into());
                 entry.set_driver_handle(Some(
                     serde_json::to_string(&DriverSessionHandle::Codex {
                         thread_id: sid.into(),
@@ -15356,7 +15383,7 @@ done
                 .id;
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 guest_pinned: false,
-                repl_guest: Some(crate::config::GuestId::Janet),
+                repl_guest: Some(crate::config::GuestId::Janet.into()),
                 summary: SessionSummary {
                     id: sid.into(),
                     driver: "agy".into(),
@@ -16018,7 +16045,7 @@ done
             let (store, _) = StateStore::open(&cfg).unwrap();
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 guest_pinned: false,
-                repl_guest: Some(crate::config::GuestId::Janet),
+                repl_guest: Some(crate::config::GuestId::Janet.into()),
                 summary: SessionSummary {
                     id: sid.into(),
                     driver: "agy".into(),
@@ -16142,7 +16169,7 @@ done
             let (store, _) = StateStore::open(&cfg).unwrap();
             store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 guest_pinned: false,
-                repl_guest: Some(crate::config::GuestId::Janet),
+                repl_guest: Some(crate::config::GuestId::Janet.into()),
                 summary: SessionSummary {
                     id: sid.into(),
                     driver: "agy".into(),
@@ -21074,7 +21101,7 @@ done
         store
             .commit(StoreOp::UpsertSession(Box::new(SessionRow {
                 guest_pinned: false,
-                repl_guest: Some(crate::config::GuestId::Janet),
+                repl_guest: Some(crate::config::GuestId::Janet.into()),
                 summary: SessionSummary {
                     id: "steward".into(),
                     channel_id: Some(room.id.clone()),
@@ -21325,7 +21352,7 @@ async fn remove_session_persists_eval_summary_before_session_events_cascade() {
             .unwrap();
         store.send(StoreOp::UpsertSession(Box::new(SessionRow {
             guest_pinned: false,
-            repl_guest: Some(crate::config::GuestId::Monty),
+            repl_guest: Some(crate::config::GuestId::Monty.into()),
             summary: SessionSummary {
                 id: "sess_eval_peer".into(),
                 channel_id: Some(ch_id.clone()),

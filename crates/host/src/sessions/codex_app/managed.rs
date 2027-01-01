@@ -10,6 +10,7 @@ const ENV_VARS: &[&str] = &[
     "CANT_SOCKET",
     "CANT_REPL_GUEST",
     "CANT_MCP_CWD",
+    "CANT_STRICT",
     "CANT_CONFIG",
 ];
 

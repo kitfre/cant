@@ -24,6 +24,7 @@ pub enum Backend {
     @std.Json(rename: "psychoscript") Psychoscript,
     @std.Json(rename: "monty") Monty,
     @std.Json(rename: "lua") Lua,
+    @std.Json(rename: "native") Native,
 }
 
 pub enum BackendChange {
@@ -227,6 +228,14 @@ pub struct CheckpointTelemetry {
     @std.Json(rename: "seedTokens") seed_tokens: u64,
     @std.Json(rename: "stubCount") stub_count: u32,
     trigger: str,
+}
+
+@derive(std.Json, Copy, Eq)
+pub enum CodeBackend {
+    @std.Json(rename: "janet") Janet,
+    @std.Json(rename: "psychoscript") Psychoscript,
+    @std.Json(rename: "monty") Monty,
+    @std.Json(rename: "lua") Lua,
 }
 
 @derive(std.Json, Copy, Eq)
@@ -743,7 +752,7 @@ pub enum DaemonRequest {
         disabled_namespaces: Vec<str> = [],
         env: Map<str, str> = Map.new(),
         inputs: Map<str, str> = Map.new(),
-        language: str,
+        language: CodeBackend,
         timeout_ms: Option<u64> = .None,
     },
     RoomEnvSnapshot {
@@ -1198,7 +1207,7 @@ priv enum DaemonRequestChunk4 {
         @std.Json(omit_empty) disabled_namespaces: Vec<str> = [],
         @std.Json(omit_empty) env: Map<str, str> = Map.new(),
         @std.Json(omit_empty) inputs: Map<str, str> = Map.new(),
-        language: str,
+        language: CodeBackend,
         @std.Json(omit_empty) timeout_ms: Option<u64> = .None,
     },
     @std.Json(rename: "room_env_snapshot") RoomEnvSnapshot {

@@ -377,7 +377,7 @@ pub enum DaemonRequest {
         /// Trusted workbench snapshot for this room. Omit to reuse, send [] to clear.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workbench_skills: Option<Vec<String>>,
-        /// Optional explicit REPL guest backend override for this session.
+        /// Optional explicit backend override for this session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guest: Option<Backend>,
     },
@@ -400,7 +400,7 @@ pub enum DaemonRequest {
         /// Trusted workbench snapshot for this room. Omit to reuse, send [] to clear.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workbench_skills: Option<Vec<String>>,
-        /// Optional explicit REPL guest backend override for this session.
+        /// Optional explicit backend override for this session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guest: Option<Backend>,
     },
@@ -496,7 +496,7 @@ pub enum DaemonRequest {
     /// checkpoint persistence.
     EvalScript {
         cwd: String,
-        language: String,
+        language: CodeBackend,
         code: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         inputs: BTreeMap<String, String>,

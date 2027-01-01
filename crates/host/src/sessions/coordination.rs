@@ -280,6 +280,11 @@ impl SessionsInner {
                 "cant().workspaces.list({})",
                 "cant().sessions.prompt({sessionId, prompt})",
             ),
+            PromptSyntax::Native => (
+                "cant_sessions (list)",
+                "cant_workspaces (list)",
+                "cant_sessions (prompt)",
+            ),
             PromptSyntax::Neutral => ("session status", "workspace status", "session prompt"),
         };
         if count > 0 {

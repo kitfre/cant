@@ -585,6 +585,7 @@ impl ReplManager {
                     available.push(backend);
                 }
             }
+            available.push(cant_protocol::daemon::Backend::Native);
             self.comms
                 .enable_mixed_backends_with(self.store.backend_policy()?, available);
         }
