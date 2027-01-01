@@ -229,6 +229,11 @@ impl PiRpcProcess {
         } else {
             cmd.arg("--no-session");
         }
+        if matches!(managed_guest, Some(SessionGuest::Repl(_))) {
+            // Keep strict managed REPL sessions isolated from Pi's built-in codemode
+            // even when the user enables it in ~/.pi/agent/settings.json.
+            cmd.args(["--exclude-tools", "codemode"]);
+        }
         cmd.current_dir(cwd_str)
             .env("CANT_WORKER_TURNS", "managed")
             .stdin(Stdio::piped())

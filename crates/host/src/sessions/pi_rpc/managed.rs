@@ -125,6 +125,13 @@ fn monty_marker() -> Value {
     m
 }
 
+fn lua_marker() -> Value {
+    let mut m = marker();
+    m["name"] = "cant-lua-v1".into();
+    m["description"] = "Cant managed Lua v1".into();
+    m
+}
+
 #[test]
 fn marker_must_match_the_pin_without_other_guest_or_shadowed_commands() {
     for (guest, expected, other) in [
@@ -153,30 +160,46 @@ async fn pi_exports_and_preflights_only_the_launch_guest() {
     let mut native = marker();
     native["name"] = json!("cant-native-v1");
     native["description"] = json!("Cant managed Native v1");
-    for (guest, expected, reply) in [
+    for (guest, expected, exclude_codemode, reply) in [
         (
             Some(SessionGuest::Native),
             "native",
+            false,
             startup(json!([native])),
         ),
         (
             Some(GuestId::Janet.into()),
             "janet",
+            true,
             startup(json!([marker()])),
         ),
         (
             Some(GuestId::PsychoScript.into()),
             "psychoscript",
+            true,
             startup(json!([js_marker()])),
         ),
         (
             Some(GuestId::Monty.into()),
             "monty",
+            true,
             startup(json!([monty_marker()])),
         ),
-        (None, "unset", STATE.into()),
+        (
+            Some(GuestId::Lua.into()),
+            "lua",
+            true,
+            startup(json!([lua_marker()])),
+        ),
+        (None, "unset", false, STATE.into()),
     ] {
-        let script = format!("[ \"${{CANT_REPL_GUEST-unset}}\" = {expected} ]\n{reply}");
+        let arg_check = if exclude_codemode {
+            r#"[ "$#" = 6 ] && [ "$5" = --exclude-tools ] && [ "$6" = codemode ]"#
+        } else {
+            r#"[ "$#" = 4 ]"#
+        };
+        let script =
+            format!("[ \"${{CANT_REPL_GUEST-unset}}\" = {expected} ] && {arg_check}\n{reply}");
         let (cwd, mut env, launch) = fixture(guest.is_some(), &script);
         env.repl_guest = guest.unwrap_or(GuestId::Janet.into());
         env.slot_env
