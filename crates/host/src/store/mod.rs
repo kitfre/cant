@@ -12,6 +12,7 @@ pub(crate) mod checkpoints;
 pub mod context;
 mod documents;
 pub mod gc;
+pub mod nodes;
 pub mod object_store;
 mod pool;
 mod restarts;
@@ -363,6 +364,7 @@ enum StoreCmd {
     Janet(checkpoints::Command),
     Document(documents::Command),
     Pool(pool::Command),
+    Nodes(nodes::Command),
     Restarts(restarts::Command),
     Skills(skills::Command),
     Context(context::Command),
@@ -1107,6 +1109,10 @@ fn handle_control(
             false
         }
         StoreCmd::Pool(command) => {
+            command.execute(conn);
+            false
+        }
+        StoreCmd::Nodes(command) => {
             command.execute(conn);
             false
         }
@@ -2956,6 +2962,8 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                         active_checkpoint_id,
                         auto_rotate_percent: None,
                         last_checkpoint_stats: None,
+                        node_id: None,
+                        node_name: None,
                     },
                     guest_pinned: r.get(26)?,
                     repl_guest: r.get_ref(25)?.as_str().ok().and_then(|id| id.parse().ok()),
@@ -3806,6 +3814,8 @@ mod tests {
                     active_checkpoint_id: None,
                     auto_rotate_percent: None,
                     last_checkpoint_stats: None,
+                    node_id: None,
+                    node_name: None,
                 },
                 daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
                 driver_handle_json: Some("{\"piSessionFile\":\"/tmp/a.jsonl\"}".into()),
@@ -3911,6 +3921,8 @@ mod tests {
                         active_checkpoint_id: None,
                         auto_rotate_percent: None,
                         last_checkpoint_stats: None,
+                        node_id: None,
+                        node_name: None,
                     },
                     daemon_epoch_id: Some(ep.clone()),
                     driver_handle_json: None,
@@ -4630,6 +4642,8 @@ mod tests {
                     active_checkpoint_id: None,
                     auto_rotate_percent: None,
                     last_checkpoint_stats: None,
+                    node_id: None,
+                    node_name: None,
                 },
                 daemon_epoch_id: None,
                 driver_handle_json: None,
@@ -5260,6 +5274,8 @@ mod tests {
                         active_checkpoint_id: None,
                         auto_rotate_percent: None,
                         last_checkpoint_stats: None,
+                        node_id: None,
+                        node_name: None,
                     },
                     daemon_epoch_id: None,
                     driver_handle_json: None,

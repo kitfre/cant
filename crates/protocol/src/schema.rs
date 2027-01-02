@@ -521,6 +521,7 @@ mod tests {
                             repo: PathBuf::from("/workspace/missing"),
                             reason: "not found".into(),
                         }],
+                        nodes: vec![],
                     },
                 },
             },

@@ -27,7 +27,7 @@ fn action(namespace: &str, op: &str) -> Option<(String, String)> {
         "skills" => "list read",
         "ctx" => "log frame pin unpin fold slice checkpoint checkpoints inspect branch",
         "sessions" => "list start prompt resume stop remove rename setModel setCwd",
-        "workspaces" => "list acquire renew release land discard reset refresh diff editSlot removeSlot upsertRepo removeRepo",
+        "workspaces" => "list acquire renew release land discard reset refresh diff readFile editSlot removeSlot upsertRepo removeRepo",
         _ => return None,
     };
     if !allowed.split_whitespace().any(|name| name == op) {

@@ -493,6 +493,18 @@ async fn execute(
                 Ok(out)
             }
         }
+        PoolReply::FileContent {
+            content, truncated, ..
+        } => {
+            if truncated {
+                Ok(format!(
+                    "{content}
+[file truncated]"
+                ))
+            } else {
+                Ok(content)
+            }
+        }
         PoolReply::Failed {
             code: PoolError::NotFound,
             ..

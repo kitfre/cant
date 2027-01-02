@@ -4,6 +4,7 @@
 //! (Claude Code, Codex, etc.).
 
 mod comms;
+mod node;
 mod repl;
 mod rpc;
 mod sessions;
@@ -18,6 +19,7 @@ pub use crate::pool::*;
 pub use crate::runner::{MountedPrelude, PreludeExport, RunnerUsage};
 
 pub use comms::*;
+pub use node::*;
 pub use repl::*;
 pub use rpc::*;
 pub use sessions::*;

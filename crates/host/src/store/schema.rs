@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 32;
+pub const CURRENT_SCHEMA_VERSION: u32 = 33;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -649,6 +649,52 @@ INSERT INTO backend_policy(channel_id, guest)
     SELECT NULL, 'janet' WHERE NOT EXISTS (SELECT 1 FROM backend_policy WHERE channel_id IS NULL);
 "#;
 
+const MIGRATION_V33: &str = r#"
+CREATE TABLE IF NOT EXISTS nodes (
+    node_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    ed25519_pk BLOB NOT NULL,
+    mldsa65_pk BLOB NOT NULL,
+    key_version INTEGER NOT NULL DEFAULT 1,
+    allow_private_rooms INTEGER NOT NULL DEFAULT 0,
+    allowed_repos_json TEXT NOT NULL DEFAULT '[]',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    created_at_ms INTEGER NOT NULL,
+    last_seen_ms INTEGER NOT NULL,
+    revoked_at_ms INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS node_enrollment_tokens (
+    token_hash BLOB PRIMARY KEY,
+    name TEXT,
+    allowed_repos_json TEXT NOT NULL DEFAULT '[]',
+    allow_private_rooms INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    used_at_ms INTEGER,
+    used_by_node_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS node_assignments (
+    assignment_id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    slot_id TEXT NOT NULL,
+    repo_key TEXT NOT NULL,
+    lease_epoch INTEGER NOT NULL,
+    base_rev TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS node_assignments_node_state
+    ON node_assignments(node_id, state);
+CREATE INDEX IF NOT EXISTS node_assignments_session
+    ON node_assignments(session_id);
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -995,6 +1041,14 @@ fn run_migrations_with_dir(
             }
         }
         tx.pragma_update(None, "user_version", 32u32)
+            .map_err(migration)?;
+        tx.commit().map_err(migration)?;
+    }
+    if version < 33 {
+        let migration = |e| classify_migration_error("v33 distributed nodes", e);
+        let tx = conn.transaction().map_err(migration)?;
+        tx.execute_batch(MIGRATION_V33).map_err(migration)?;
+        tx.pragma_update(None, "user_version", 33u32)
             .map_err(migration)?;
         tx.commit().map_err(migration)?;
     }

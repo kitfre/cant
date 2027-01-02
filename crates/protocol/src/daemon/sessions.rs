@@ -154,6 +154,12 @@ pub struct SessionSummary {
     /// Telemetry summary for the session's active (or most recently created) durable checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checkpoint_stats: Option<CheckpointTelemetry>,
+    /// Worker node ID when running on a remote node (`None` = local Hub).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<super::NodeId>,
+    /// Worker node display name when running on a remote node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -403,9 +403,25 @@ pub enum DaemonRequest {
         /// Optional explicit backend override for this session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guest: Option<Backend>,
+        /// Optional target node selector (`node_id`, `node_name`, or `"local"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+        /// Optional required node labels for remote placement.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
     },
     WorkspacePool {
         request: crate::pool::PoolRequest,
+    },
+    ListNodes,
+    NodePolicyUpdate {
+        node_id: NodeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_private_rooms: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed_repos: Option<Vec<RepoKey>>,
+        #[serde(default)]
+        revoke: bool,
     },
     SessionPrompt {
         session_id: String,
@@ -806,6 +822,9 @@ pub enum DaemonResponse {
     },
     WorkspacePool {
         reply: crate::pool::PoolReply,
+    },
+    Nodes {
+        nodes: Vec<NodeSummary>,
     },
     ChannelDeleted {
         channel_id: String,

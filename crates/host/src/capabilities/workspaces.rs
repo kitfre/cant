@@ -423,6 +423,22 @@ pub(crate) async fn dispatch(
                         truncated: diff.truncated,
                     });
                 }
+                PoolRequest::ReadFile {
+                    slot_id,
+                    rel_path,
+                    offset,
+                    limit,
+                } => {
+                    let _ = find(&slot_id)?;
+                    let file = manager
+                        .read_file_detailed(slot_id, rel_path, offset, limit)
+                        .await?;
+                    return Ok(PoolReply::FileContent {
+                        content: file.content,
+                        truncated: file.truncated,
+                        total_lines: file.total_lines,
+                    });
+                }
                 PoolRequest::Discard { confirm: false, .. } => {
                     return Err(PoolFailure::new(PoolError::InvalidRequest));
                 }
@@ -635,6 +651,15 @@ impl Capability for WorkspaceOp {
                 "diff": diff,
                 "truncated": truncated,
             }),
+            PoolReply::FileContent {
+                content,
+                truncated,
+                total_lines,
+            } => json!({
+                "content": content,
+                "truncated": truncated,
+                "totalLines": total_lines,
+            }),
             PoolReply::Failed { code, message } => {
                 return Err(CapabilityError::exec(
                     "WorkspaceError",
@@ -736,12 +761,19 @@ pub fn register(catalog: &CapabilityCatalog) {
             "slotId maxBytes",
             "slotId",
         ),
+        (
+            "readFile",
+            "read_file",
+            "Read a bounded UTF-8 line slice of a relative file strictly inside a workspace slot.",
+            "slotId relPath offset limit",
+            "slotId relPath",
+        ),
     ] {
         let properties: Map<String, Value> = fields
             .split_whitespace()
             .map(|name| {
                 let schema = match name {
-                    "expectedVersion" | "ttlMs" | "slots" | "maxBytes" => {
+                    "expectedVersion" | "ttlMs" | "slots" | "maxBytes" | "offset" | "limit" => {
                         json!({"type": "integer"})
                     }
                     "confirm" | "pruneDisk" => json!({"type": "boolean"}),
@@ -768,6 +800,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             "list" | "upsert_repo" | "remove_repo" | "remove_slot" => pool_snapshot_schema(),
             "acquire" => lease_grant_schema(),
             "diff" => slot_diff_schema(),
+            "read_file" => slot_file_content_schema(),
             _ => slot_summary_schema(),
         };
         let meta = CapabilityMeta {
@@ -808,7 +841,7 @@ fn slot_state_schema() -> Value {
         variant("dirty", json!({
             "last_owner": owner, "task": text,
             "reason": {"type": "string", "enum": [
-                "edits", "conflict", "drift", "writer_unverified", "missing", "incomplete", "unsafe"
+                "edits", "conflict", "drift", "writer_unverified", "missing", "incomplete", "unsafe", "fenced"
             ]},
         })),
     ]})
@@ -882,6 +915,18 @@ fn pool_snapshot_schema() -> Value {
                     }
                 }
             }
+        }
+    })
+}
+
+fn slot_file_content_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["content", "truncated", "totalLines"],
+        "properties": {
+            "content": { "type": "string" },
+            "truncated": { "type": "boolean" },
+            "totalLines": { "type": "integer", "minimum": 0 }
         }
     })
 }
@@ -973,6 +1018,10 @@ fn slot_schemas_match_pool_replies() {
         observed_at_ms: None,
         busy: false,
         sccache: SccacheStatus::Off,
+        node_id: None,
+        node_name: None,
+        node_labels: Vec::new(),
+        node_status: None,
     });
     for op in [
         "renew", "release", "refresh", "land", "discard", "reset", "editSlot",
@@ -992,6 +1041,8 @@ fn slot_schemas_match_pool_replies() {
         rev: 1,
         repos: vec![RepoSummary {
             id: RepoId("repo-demo".into()),
+            repo_key: None,
+            root_commit: None,
             repo: "/workspace/demo".into(),
             vcs: Vcs::Git,
             limit: 4,
@@ -1009,6 +1060,7 @@ fn slot_schemas_match_pool_replies() {
             repo: "/workspace/missing".into(),
             reason: "directory not found".into(),
         }],
+        nodes: vec![],
     };
     let mut wire = json!(snapshot);
     for op in ["list", "upsertRepo", "removeRepo", "removeSlot"] {
@@ -1026,4 +1078,10 @@ fn slot_schemas_match_pool_replies() {
         "truncated": false
     });
     result("diff").check(&diff_reply).unwrap();
+    let file_reply = json!({
+        "content": "fn main() {}",
+        "truncated": false,
+        "totalLines": 1
+    });
+    result("readFile").check(&file_reply).unwrap();
 }

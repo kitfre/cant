@@ -2853,7 +2853,21 @@
                 "null"
               ]
             },
+            "labels": {
+              "description": "Optional required node labels for remote placement.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "node": {
+              "description": "Optional target node selector (`node_id`, `node_name`, or `\"local\"`).",
               "type": [
                 "string",
                 "null"
@@ -2914,6 +2928,53 @@
           "required": [
             "type",
             "request"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "list_nodes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "allow_private_rooms": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "allowed_repos": {
+              "items": {
+                "$ref": "#/$defs/RepoKey"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "node_id": {
+              "$ref": "#/$defs/NodeId"
+            },
+            "revoke": {
+              "default": false,
+              "type": "boolean"
+            },
+            "type": {
+              "const": "node_policy_update",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "node_id"
           ],
           "type": "object"
         },
@@ -3990,6 +4051,25 @@
           "required": [
             "type",
             "reply"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "nodes": {
+              "items": {
+                "$ref": "#/$defs/NodeSummary"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "nodes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "nodes"
           ],
           "type": "object"
         },
@@ -5148,7 +5228,8 @@
         "writer_unverified",
         "missing",
         "incomplete",
-        "unsafe"
+        "unsafe",
+        "fenced"
       ],
       "type": "string"
     },
@@ -6137,6 +6218,106 @@
       ],
       "type": "object"
     },
+    "NodeHealth": {
+      "description": "Live connectivity and trust status of an enrolled worker node.",
+      "enum": [
+        "online",
+        "degraded",
+        "offline",
+        "revoked"
+      ],
+      "type": "string"
+    },
+    "NodeId": {
+      "description": "Cryptographically derived worker node identifier (`node_<16 hex>`).",
+      "type": "string"
+    },
+    "NodeSummary": {
+      "description": "Public Hub summary of an enrolled worker node.",
+      "properties": {
+        "activeSessions": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "allowPrivateRooms": {
+          "default": false,
+          "type": "boolean"
+        },
+        "arch": {
+          "type": "string"
+        },
+        "backends": {
+          "items": {
+            "$ref": "#/$defs/Backend"
+          },
+          "type": "array"
+        },
+        "cpuCores": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "drivers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "gpu": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "labels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "lastSeenMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "memoryGib": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/NodeHealth"
+        },
+        "toolchains": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "status",
+        "os",
+        "arch",
+        "cpuCores",
+        "memoryGib",
+        "lastSeenMs"
+      ],
+      "type": "object"
+    },
     "NotAddressedReason": {
       "enum": [
         "notMentioned",
@@ -6409,6 +6590,32 @@
             "stat",
             "diff",
             "truncated"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "file_content",
+              "type": "string"
+            },
+            "totalLines": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "content",
+            "truncated",
+            "totalLines"
           ],
           "type": "object"
         },
@@ -6844,6 +7051,43 @@
             "slotId"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "offset": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "read_file",
+              "type": "string"
+            },
+            "relPath": {
+              "type": "string"
+            },
+            "slotId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "slotId",
+            "relPath"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -6851,6 +7095,12 @@
       "properties": {
         "epoch": {
           "type": "string"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/NodeSummary"
+          },
+          "type": "array"
         },
         "repos": {
           "items": {
@@ -7361,6 +7611,10 @@
       ],
       "type": "object"
     },
+    "RepoKey": {
+      "description": "Logical repository key shared across Hub and Nodes (`[a-z0-9][a-z0-9._-]{0,63}`).",
+      "type": "string"
+    },
     "RepoSummary": {
       "properties": {
         "baseRef": {
@@ -7392,6 +7646,22 @@
         },
         "repo": {
           "type": "string"
+        },
+        "repoKey": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RepoKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rootCommit": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "runCmd": {
           "items": {
@@ -7964,6 +8234,24 @@
             "null"
           ]
         },
+        "nodeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Worker node ID when running on a remote node (`None` = local Hub)."
+        },
+        "nodeName": {
+          "description": "Worker node display name when running on a remote node.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "parentSessionId": {
           "type": [
             "string",
@@ -8531,6 +8819,38 @@
         },
         "id": {
           "type": "string"
+        },
+        "nodeId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "nodeLabels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "nodeName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nodeStatus": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeHealth"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "observedAtMs": {
           "format": "uint64",

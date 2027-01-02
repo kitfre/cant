@@ -2197,6 +2197,8 @@ impl SessionManager {
             active_checkpoint_id: active_checkpoint_id.clone(),
             auto_rotate_percent: None,
             last_checkpoint_stats,
+            node_id: None,
+            node_name: None,
         };
         Self::enrich_summary_with(&ctx_cfg, &mut summary, false);
 

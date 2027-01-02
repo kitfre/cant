@@ -7,9 +7,11 @@ mod external;
 mod git;
 mod jj;
 mod overlay;
+mod read_file;
 mod root;
 pub(crate) mod runtime;
 mod vcs;
+pub use read_file::{read_slot_file, SlotFileContent};
 pub use root::SlotIdentity;
 pub(crate) use root::{RootIdentity, RootMatch};
 pub use runtime::redact as redact_credentials;
@@ -308,6 +310,66 @@ pub struct SlotRecord {
     returned_path: Option<PathBuf>,
     observed_at_ms: Option<u64>,
     sccache: SccacheStatus,
+}
+
+/// Resolve the underlying Git object directory for a Git repo, colocated `jj` repo, or pure
+/// non-colocated Git-backed `jj` repo (`.jj/repo/store/git`).
+pub fn resolve_repo_git_dir(repo_path: &Path, vcs: Vcs) -> std::result::Result<PathBuf, PoolError> {
+    let canonical_root = repo_path.canonicalize().map_err(|_| PoolError::Unsafe)?;
+    match vcs {
+        Vcs::Git => git::common(&canonical_root),
+        Vcs::Jj => {
+            let store = jj::store(&canonical_root)?;
+            jj::git_dir(&store)
+        }
+    }
+}
+
+/// Compute sorted, deduplicated root commit OIDs for `git_dir` via
+/// `git --git-dir=<git_dir> -c core.hooksPath=/dev/null rev-list --max-parents=0 ...`.
+/// Falls back to `--branches --remotes` and `--all` when `HEAD` is unborn (e.g. non-colocated `jj`).
+pub async fn root_commit_oids(git_dir: &Path) -> std::result::Result<Vec<Revision>, PoolError> {
+    async fn query(git_dir: &Path, rev_args: &[&str]) -> Option<Vec<Revision>> {
+        let out = tokio::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .arg("--git-dir")
+            .arg(git_dir)
+            .arg("-c")
+            .arg("core.hooksPath=/dev/null")
+            .args(["rev-list", "--max-parents=0"])
+            .args(rev_args)
+            .output()
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let mut roots: Vec<Revision> = String::from_utf8(out.stdout)
+            .ok()?
+            .lines()
+            .map(str::trim)
+            .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|s| Revision(s.to_owned()))
+            .collect();
+        roots.sort();
+        roots.dedup();
+        (!roots.is_empty()).then_some(roots)
+    }
+
+    if let Some(roots) = query(git_dir, &["HEAD"]).await {
+        return Ok(roots);
+    }
+    if let Some(roots) = query(git_dir, &["--branches", "--remotes"]).await {
+        return Ok(roots);
+    }
+    if let Some(roots) = query(git_dir, &["--all"]).await {
+        return Ok(roots);
+    }
+    Err(PoolError::Unsafe)
 }
 
 /// The backend cannot modify the actor's lease, slot identity or version.

@@ -42,6 +42,7 @@ impl Default for PoolRuntime {
             rev: 0,
             repos: Vec::new(),
             unavailable_repos: Vec::new(),
+            nodes: Vec::new(),
         }));
         Self {
             state: Mutex::new(State::default()),

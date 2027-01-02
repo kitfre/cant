@@ -844,29 +844,70 @@ pub(crate) async fn dispatch_rpc<'a>(
             role,
             workbench_skills,
             guest,
-        } => match manager
-            .sessions()
-            .start_pooled(
-                crate::sessions::StartSessionOpts {
-                    workbench_skills,
-                    driver,
-                    cwd,
-                    model,
-                    channel,
-                    handle,
-                    parent_session_id,
-                    system_prompt,
-                    role,
-                    guest,
+            node,
+            labels,
+        } => {
+            if node.as_deref().is_some_and(|n| n != "local") || !labels.is_empty() {
+                DaemonResponse::Error {
+                    message: "Remote node placement is not connected on this Hub yet".into(),
+                }
+            } else {
+                match manager
+                    .sessions()
+                    .start_pooled(
+                        crate::sessions::StartSessionOpts {
+                            workbench_skills,
+                            driver,
+                            cwd,
+                            model,
+                            channel,
+                            handle,
+                            parent_session_id,
+                            system_prompt,
+                            role,
+                            guest,
+                        },
+                        workspace,
+                        crate::comms::SessionAdmission::LocalAdmin,
+                    )
+                    .await
+                {
+                    Ok(session) => DaemonResponse::SessionStarted { session },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+        }
+        DaemonRequest::ListNodes => {
+            let st = Arc::clone(manager.store());
+            match st.node_list().await {
+                Ok(records) => DaemonResponse::Nodes {
+                    nodes: records.iter().map(|r| r.to_summary(None, 0)).collect(),
                 },
-                workspace,
-                crate::comms::SessionAdmission::LocalAdmin,
-            )
-            .await
-        {
-            Ok(session) => DaemonResponse::SessionStarted { session },
-            Err(message) => DaemonResponse::Error { message },
-        },
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        DaemonRequest::NodePolicyUpdate {
+            node_id,
+            allow_private_rooms,
+            allowed_repos,
+            revoke,
+        } => {
+            let st = Arc::clone(manager.store());
+            let revoke_at = revoke.then(crate::now_ms);
+            match st
+                .node_update_policy(node_id, allow_private_rooms, allowed_repos, revoke_at)
+                .await
+            {
+                Ok(rec) => DaemonResponse::Nodes {
+                    nodes: vec![rec.to_summary(None, 0)],
+                },
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         DaemonRequest::WorkspacePool { request } => {
             use crate::capabilities::workspaces::{dispatch, Caller};
             use cant_protocol::pool::PoolReply;

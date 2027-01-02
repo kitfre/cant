@@ -89,12 +89,23 @@ pub(super) enum Action {
         slot_id: SlotId,
         max_bytes: usize,
     },
+    ReadFile {
+        slot_id: SlotId,
+        rel_path: String,
+        offset: Option<u32>,
+        limit: Option<u32>,
+    },
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Internal pool actor channel reply mirrors PoolReply::Updated"
+)]
 pub(super) enum Reply {
     Granted(LeaseGrant, oneshot::Sender<()>),
     Updated(SlotSummary),
     Diff(SlotDiff),
+    FileContent(SlotFileContent),
     RepoUpdated,
     RepoRemoved,
     SlotRemoved,
@@ -299,6 +310,7 @@ impl WorkspacePoolManager {
             rev: 1,
             repos: actors.values().map(actor::Actor::summary).collect(),
             unavailable_repos,
+            nodes: Vec::new(),
         });
         let (tx, latest) = match external_tx {
             Some(tx) => {
@@ -730,6 +742,31 @@ impl WorkspacePoolManager {
             .await?
         {
             Reply::Diff(diff) => Ok(diff),
+            _ => Err(PoolFailure::new(PoolError::RecoveryRequired)),
+        }
+    }
+
+    pub async fn read_file_detailed(
+        &self,
+        slot_id: SlotId,
+        rel_path: String,
+        offset: Option<u32>,
+        limit: Option<u32>,
+    ) -> std::result::Result<SlotFileContent, PoolFailure> {
+        let lane = self.lane_sender(&slot_id)?;
+        match self
+            .request_detailed(
+                &lane,
+                Action::ReadFile {
+                    slot_id,
+                    rel_path,
+                    offset,
+                    limit,
+                },
+            )
+            .await?
+        {
+            Reply::FileContent(content) => Ok(content),
             _ => Err(PoolFailure::new(PoolError::RecoveryRequired)),
         }
     }

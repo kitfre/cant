@@ -1,5 +1,6 @@
 //! Workspace pool wire values. Public observations never carry lease credentials.
 
+use crate::daemon::{NodeHealth, NodeId, NodeSummary, RepoKey};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, path::PathBuf};
 
@@ -97,6 +98,7 @@ pub enum DirtyReason {
     Missing,
     Incomplete,
     Unsafe,
+    Fenced,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +163,8 @@ pub struct PoolSnapshot {
     pub repos: Vec<RepoSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable_repos: Vec<UnavailableRepo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<NodeSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +172,10 @@ pub struct PoolSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct RepoSummary {
     pub id: RepoId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_key: Option<RepoKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_commit: Option<Revision>,
     pub repo: PathBuf,
     pub vcs: Vcs,
     pub limit: u32,
@@ -203,6 +211,14 @@ pub struct SlotSummary {
     pub observed_at_ms: Option<u64>,
     pub busy: bool,
     pub sccache: SccacheStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_status: Option<NodeHealth>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +370,14 @@ pub enum PoolRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
     },
+    ReadFile {
+        slot_id: SlotId,
+        rel_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -382,6 +406,12 @@ pub enum PoolReply {
         stat: String,
         diff: String,
         truncated: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    FileContent {
+        content: String,
+        truncated: bool,
+        total_lines: u32,
     },
     Failed {
         code: PoolError,

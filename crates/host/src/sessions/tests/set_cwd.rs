@@ -390,6 +390,8 @@ async fn set_cwd_detaches_live_idle_and_migrates_hibernated_error_interrupted_an
                         active_checkpoint_id: None,
                         auto_rotate_percent: None,
                         last_checkpoint_stats: None,
+                        node_id: None,
+                        node_name: None,
                     },
                     daemon_epoch_id: Some(store.daemon_epoch_id().into()),
                     driver_handle_json: Some(r#"{"kind":"agy","session_id":"stale"}"#.into()),

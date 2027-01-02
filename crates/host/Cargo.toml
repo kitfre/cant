@@ -15,7 +15,13 @@ grep-searcher = "0.1"
 ignore = { workspace = true }
 libc = { workspace = true }
 regex = { workspace = true }
+aws-lc-rs = { workspace = true }
+rcgen = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
 ring = "0.17"
 serde = { workspace = true }
 serde_json = { workspace = true }

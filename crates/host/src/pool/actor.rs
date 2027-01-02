@@ -82,6 +82,10 @@ impl SlotRecord {
             observed_at_ms: observed.and(self.observed_at_ms),
             busy: self.busy,
             sccache: self.sccache,
+            node_id: None,
+            node_name: None,
+            node_labels: Vec::new(),
+            node_status: None,
         }
     }
 
@@ -671,6 +675,8 @@ impl Actor {
         let r = &self.repo;
         RepoSummary {
             id: r.id.clone(),
+            repo_key: None,
+            root_commit: None,
             repo: r.source.clone(),
             vcs: r.vcs,
             limit: r.limit,
@@ -937,7 +943,8 @@ impl Actor {
             | Action::DrainForRemove { .. }
             | Action::EditSlot { .. }
             | Action::RemoveSlot { .. }
-            | Action::Diff { .. } => unreachable!("handled before reserve"),
+            | Action::Diff { .. }
+            | Action::ReadFile { .. } => unreachable!("handled before reserve"),
         };
         Ok((self.slots[self.locate(id)?].clone(), op))
     }
@@ -1109,6 +1116,37 @@ impl Actor {
                         }
                         Ok(Err(e)) => {
                             let _ = reply.send(Err(PoolFailure::from(e)));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    continue;
+                }
+                Action::ReadFile {
+                    slot_id,
+                    rel_path,
+                    offset,
+                    limit,
+                } => {
+                    let slot_path = match self.locate(&slot_id) {
+                        Ok(i) => self.slots[i].path.clone(),
+                        Err(e) => {
+                            let _ = reply.send(Err(PoolFailure::from(e)));
+                            continue;
+                        }
+                    };
+                    let work = async move {
+                        tokio::task::spawn_blocking(move || {
+                            read_slot_file(&slot_path, &rel_path, offset, limit)
+                        })
+                        .await
+                        .map_err(|_| PoolFailure::new(PoolError::RecoveryRequired))?
+                    };
+                    match self.during(work, &mut renewals, &tx).await {
+                        Ok(Ok(content)) => {
+                            let _ = reply.send(Ok(Reply::FileContent(content)));
+                        }
+                        Ok(Err(e)) => {
+                            let _ = reply.send(Err(e));
                         }
                         Err(e) => return Err(e),
                     }

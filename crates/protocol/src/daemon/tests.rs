@@ -992,6 +992,8 @@ fn guest_override_and_guest_policy_v1_round_trip() {
             task: Some("demo".into()),
             base_ref: None,
         },
+        node: None,
+        labels: Vec::new(),
     };
     let pooled_wire = serde_json::to_value(&pooled).unwrap();
     assert_eq!(pooled_wire["guest"], "janet");
@@ -1083,4 +1085,154 @@ fn guest_override_and_guest_policy_v1_round_trip() {
         .unwrap()
         .get("channel_id")
         .is_none());
+}
+
+#[test]
+fn node_wire_types_repo_key_validation_and_backwards_compat() {
+    use super::*;
+    use serde_json::json;
+    // RepoKey slug validation: [a-z0-9][a-z0-9._-]{0,63}
+    assert!(RepoKey::parse("spindle").is_ok());
+    assert!(RepoKey::parse("a.b_c-0").is_ok());
+    assert!(RepoKey::parse("a".repeat(64)).is_ok());
+    for bad in [
+        "",
+        "Spindle",
+        "-leading",
+        ".leading",
+        "a/b",
+        "a b",
+        &"a".repeat(65),
+    ] {
+        assert!(
+            RepoKey::parse(bad).is_err(),
+            "expected invalid RepoKey for {bad:?}"
+        );
+        assert!(
+            serde_json::from_value::<RepoKey>(json!(bad)).is_err(),
+            "expected deserialize failure for {bad:?}"
+        );
+    }
+
+    // ReadFile & FileContent roundtrip
+    let req = DaemonRequest::WorkspacePool {
+        request: PoolRequest::ReadFile {
+            slot_id: SlotId("slot-1".into()),
+            rel_path: "src/lib.rs".into(),
+            offset: Some(10),
+            limit: Some(50),
+        },
+    };
+    let req_val = serde_json::to_value(&req).unwrap();
+    let req_back: DaemonRequest = serde_json::from_value(req_val.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&req_back).unwrap(), req_val);
+
+    let rep = DaemonResponse::WorkspacePool {
+        reply: PoolReply::FileContent {
+            content: "fn main() {}".into(),
+            truncated: false,
+            total_lines: 1,
+        },
+    };
+    let rep_val = serde_json::to_value(&rep).unwrap();
+    let rep_back: DaemonResponse = serde_json::from_value(rep_val.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&rep_back).unwrap(), rep_val);
+
+    // ListNodes & NodePolicyUpdate + Nodes response
+    let list_req = DaemonRequest::ListNodes;
+    assert_eq!(
+        serde_json::to_value(&list_req).unwrap(),
+        json!({ "type": "list_nodes" })
+    );
+    let policy_req = DaemonRequest::NodePolicyUpdate {
+        node_id: NodeId("node_0123456789abcdef".into()),
+        allow_private_rooms: Some(true),
+        allowed_repos: Some(vec![RepoKey::parse("spindle").unwrap()]),
+        revoke: false,
+    };
+    let pol_val = serde_json::to_value(&policy_req).unwrap();
+    let pol_back: DaemonRequest = serde_json::from_value(pol_val.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&pol_back).unwrap(), pol_val);
+
+    // WsNodeHubFrame & WsNodeClientFrame roundtrip + TransferGrant redacted Debug
+    let grant = TransferGrant {
+        transfer_id: "tx-1".into(),
+        direction: TransferDirection::Upload,
+        token: "super-secret-token".into(),
+        url_path: "/v2/node/transfers/tx-1".into(),
+        max_bytes: 64 * 1024 * 1024,
+        expected_sha256: None,
+        expires_at_ms: 99_000,
+    };
+    let dbg = format!("{grant:?}");
+    assert!(dbg.contains("[redacted]"));
+    assert!(!dbg.contains("super-secret-token"));
+
+    let hub_frame = WsNodeHubFrame::SlotCreateBundle {
+        req_id: "req-1".into(),
+        slot_id: SlotId("slot-1".into()),
+        base_rev: Revision("0123456789abcdef0123456789abcdef01234567".into()),
+        expected_head: Revision("fedcba9876543210fedcba9876543210fedcba98".into()),
+        transfer: grant,
+    };
+    let hf_val = serde_json::to_value(&hub_frame).unwrap();
+    let hf_back: WsNodeHubFrame = serde_json::from_value(hf_val.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&hf_back).unwrap(), hf_val);
+
+    let cli_frame = WsNodeClientFrame::SessionEvent {
+        assignment_id: "asgn-1".into(),
+        lease_epoch: 3,
+        event_seq: 42,
+        turn_seq: 1,
+        event: RemoteSessionEvent::Activity {
+            call_id: Some("c1".into()),
+            kind: "shell".into(),
+            summary: "cargo test".into(),
+            code: None,
+            language: None,
+            output: Some("ok".into()),
+            is_error: false,
+        },
+    };
+    let cf_val = serde_json::to_value(&cli_frame).unwrap();
+    let cf_back: WsNodeClientFrame = serde_json::from_value(cf_val.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&cf_back).unwrap(), cf_val);
+
+    // Backwards compatibility: legacy PoolSnapshot without nodes, repoKey, nodeId, etc.
+    let legacy_snap: PoolSnapshot = serde_json::from_value(json!({
+        "epoch": "ep-legacy",
+        "rev": 2,
+        "repos": [{
+            "id": "r1",
+            "repo": "/workspace/demo",
+            "vcs": "git",
+            "limit": 2,
+            "baseRef": null,
+            "sccache": null,
+            "overlay": [],
+            "runCmd": null,
+            "slots": [{
+                "id": "s1",
+                "path": "/workspace/demo/slot-1",
+                "version": 1,
+                "state": { "kind": "idle" },
+                "baseRev": null,
+                "headRev": null,
+                "ahead": null,
+                "observedAtMs": null,
+                "busy": false,
+                "sccache": "off"
+            }]
+        }]
+    }))
+    .unwrap();
+    assert!(legacy_snap.nodes.is_empty());
+    assert!(legacy_snap.repos[0].repo_key.is_none());
+    assert!(legacy_snap.repos[0].slots[0].node_id.is_none());
+
+    // DirtyReason::Fenced serializes as "fenced".
+    assert_eq!(
+        serde_json::to_value(DirtyReason::Fenced).unwrap(),
+        json!("fenced")
+    );
 }

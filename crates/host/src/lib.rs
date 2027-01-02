@@ -10,6 +10,7 @@ pub mod executor;
 pub mod jobs;
 pub mod language;
 pub mod mcp;
+pub mod node;
 pub mod pool;
 pub(crate) mod quota;
 pub mod repl;

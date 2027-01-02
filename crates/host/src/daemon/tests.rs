@@ -2033,6 +2033,8 @@ pub(super) fn restored_session_with(
                 active_checkpoint_id: None,
                 auto_rotate_percent: None,
                 last_checkpoint_stats: None,
+                node_id: None,
+                node_name: None,
             },
             daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
             driver_handle_json: None,

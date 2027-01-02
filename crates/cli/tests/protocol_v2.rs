@@ -896,6 +896,8 @@ async fn sessions_set_cwd_cli_and_protocol_v2_roundtrip_persists_across_restart(
                     active_checkpoint_id: None,
                     auto_rotate_percent: None,
                     last_checkpoint_stats: None,
+                    node_id: None,
+                    node_name: None,
                 },
                 daemon_epoch_id: Some("old-epoch".into()),
                 driver_handle_json: Some(r#"{"kind":"agy","session_id":"old-acp"}"#.into()),
