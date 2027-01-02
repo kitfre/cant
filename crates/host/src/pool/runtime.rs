@@ -32,24 +32,28 @@ pub(crate) struct PoolRuntime {
     releases: TaskTracker,
     repl: OnceLock<Weak<ReplManager>>,
     boot_lock: tokio::sync::Mutex<()>,
+    local_tx: watch::Sender<Arc<PoolSnapshot>>,
     snapshot_tx: watch::Sender<Arc<PoolSnapshot>>,
 }
 
 impl Default for PoolRuntime {
     fn default() -> Self {
-        let (snapshot_tx, _) = watch::channel(Arc::new(PoolSnapshot {
+        let initial = Arc::new(PoolSnapshot {
             epoch: uuid::Uuid::new_v4().to_string(),
             rev: 0,
             repos: Vec::new(),
             unavailable_repos: Vec::new(),
             nodes: Vec::new(),
-        }));
+        });
+        let (local_tx, _) = watch::channel(Arc::clone(&initial));
+        let (snapshot_tx, _) = watch::channel(initial);
         Self {
             state: Mutex::new(State::default()),
             requests: TaskTracker::new(),
             releases: TaskTracker::new(),
             repl: OnceLock::new(),
             boot_lock: tokio::sync::Mutex::new(()),
+            local_tx,
             snapshot_tx,
         }
     }
@@ -77,6 +81,9 @@ struct State {
     close_epochs: HashMap<String, u64>,
     pending_rebinds: HashMap<u64, PendingRebind>,
     aliases: HashMap<SlotId, (String, LeaseId, LeaseId)>,
+    remote_overlay: crate::node::hub::RemotePoolOverlay,
+    merge_rev_bump: u64,
+    merge_forwarder_started: bool,
     #[cfg(test)]
     after_reacquire_hook: Option<AfterReacquireHook>,
 }
@@ -313,7 +320,7 @@ impl PoolRuntime {
                 store.clone(),
                 settings,
                 backend,
-                Some(self.snapshot_tx.clone()),
+                Some(self.local_tx.clone()),
             )
             .await
             .map(Some)
@@ -321,7 +328,31 @@ impl PoolRuntime {
         .await;
         match start {
             Ok(manager) => {
-                self.state.lock().unwrap().manager = manager;
+                let start_forwarder = {
+                    let mut st = self.state.lock().unwrap();
+                    st.manager = manager;
+                    if !st.merge_forwarder_started {
+                        st.merge_forwarder_started = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                self.publish_merged_snapshot();
+                if start_forwarder {
+                    let mut rx = self.local_tx.subscribe();
+                    let snapshot_tx = self.snapshot_tx.clone();
+                    let pool = self.repl.get().and_then(Weak::upgrade);
+                    if let Some(repl) = pool {
+                        let runtime = Arc::clone(repl.sessions().pool());
+                        tokio::spawn(async move {
+                            while rx.changed().await.is_ok() {
+                                runtime.publish_merged_snapshot();
+                            }
+                            let _ = snapshot_tx;
+                        });
+                    }
+                }
             }
             Err(e) => {
                 self.state.lock().unwrap().error = Some(e);
@@ -389,7 +420,7 @@ impl PoolRuntime {
             store,
             settings,
             backend,
-            Some(self.snapshot_tx.clone()),
+            Some(self.local_tx.clone()),
         )
         .await?;
         let installed = {
@@ -407,10 +438,45 @@ impl PoolRuntime {
             let _ = manager.shutdown().await;
             return Err(PoolError::Busy);
         }
+        self.publish_merged_snapshot();
         Ok(Admission {
             manager,
             _request: req_token,
         })
+    }
+
+    pub(crate) fn update_remote_overlay(&self, overlay: crate::node::hub::RemotePoolOverlay) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.remote_overlay = overlay;
+            st.merge_rev_bump = st.merge_rev_bump.saturating_add(1);
+        }
+        self.publish_merged_snapshot();
+    }
+
+    pub(crate) fn publish_merged_snapshot(&self) {
+        let merged = {
+            let st = self.state.lock().unwrap();
+            let base = st
+                .manager
+                .as_ref()
+                .map(|m| (*m.snapshot()).clone())
+                .unwrap_or_else(|| (**self.local_tx.borrow()).clone());
+            let mut m = crate::node::hub::merge_pool_snapshot(base, &st.remote_overlay);
+            m.rev = m.rev.saturating_add(st.merge_rev_bump);
+            Arc::new(m)
+        };
+        self.snapshot_tx.send_replace(merged);
+    }
+
+    pub(crate) fn merged_snapshot(&self, manager: &WorkspacePoolManager) -> Arc<PoolSnapshot> {
+        let st = self.state.lock().unwrap();
+        let mut merged = crate::node::hub::merge_pool_snapshot(
+            (*manager.snapshot()).clone(),
+            &st.remote_overlay,
+        );
+        merged.rev = merged.rev.saturating_add(st.merge_rev_bump);
+        Arc::new(merged)
     }
 
     pub(crate) fn subscribe(&self) -> Result<Latest> {
@@ -421,7 +487,10 @@ impl PoolRuntime {
         if let Some(err) = state.error {
             return Err(err);
         }
-        if state.manager.is_some() || state.boot_cfg.is_some() {
+        if state.manager.is_some()
+            || state.boot_cfg.is_some()
+            || !state.remote_overlay.nodes.is_empty()
+        {
             Ok(self.snapshot_tx.subscribe())
         } else {
             Err(PoolError::NotFound)
@@ -437,8 +506,13 @@ impl PoolRuntime {
             return Err(err);
         }
         if let Some(manager) = state.manager.as_ref() {
-            Ok((*manager.snapshot()).clone())
-        } else if state.boot_cfg.is_some() {
+            let mut merged = crate::node::hub::merge_pool_snapshot(
+                (*manager.snapshot()).clone(),
+                &state.remote_overlay,
+            );
+            merged.rev = merged.rev.saturating_add(state.merge_rev_bump);
+            Ok(merged)
+        } else if state.boot_cfg.is_some() || !state.remote_overlay.nodes.is_empty() {
             Ok((**self.snapshot_tx.borrow()).clone())
         } else {
             Err(PoolError::NotFound)

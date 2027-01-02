@@ -675,8 +675,8 @@ impl Actor {
         let r = &self.repo;
         RepoSummary {
             id: r.id.clone(),
-            repo_key: None,
-            root_commit: None,
+            repo_key: r.repo_key.clone(),
+            root_commit: r.root_commit.clone(),
             repo: r.source.clone(),
             vcs: r.vcs,
             limit: r.limit,

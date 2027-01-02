@@ -2980,6 +2980,42 @@
         },
         {
           "properties": {
+            "allow_private_rooms": {
+              "default": false,
+              "type": "boolean"
+            },
+            "allowed_repos": {
+              "items": {
+                "$ref": "#/$defs/RepoKey"
+              },
+              "type": "array"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ttl_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "node_create_token",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "prompt": {
               "type": "string"
             },
@@ -4070,6 +4106,28 @@
           "required": [
             "type",
             "nodes"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "expires_at_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "join_token": {
+              "type": "string"
+            },
+            "type": {
+              "const": "node_token",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "join_token",
+            "expires_at_ms"
           ],
           "type": "object"
         },
@@ -9321,6 +9379,18 @@
       "additionalProperties": false,
       "properties": {
         "baseRef": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "node": {
           "type": [
             "string",
             "null"

@@ -301,16 +301,21 @@ pub(crate) async fn dispatch(
         }
         other => {
             let manager = runtime.manager()?;
-            let snapshot = manager.snapshot();
-            let find = |slot: &SlotId| {
+            let snapshot = runtime.merged_snapshot(&manager);
+            let find_with_repo = |slot: &SlotId| {
                 snapshot
                     .repos
                     .iter()
                     .filter(|r| caller.mounted(&r.repo))
-                    .flat_map(|r| &r.slots)
-                    .find(|s| s.id == *slot && caller.visible(s))
+                    .find_map(|r| {
+                        r.slots
+                            .iter()
+                            .find(|s| s.id == *slot && caller.visible(s))
+                            .map(|s| (r, s))
+                    })
                     .ok_or(PoolError::NotFound)
             };
+            let find = |slot: &SlotId| find_with_repo(slot).map(|(_, s)| s);
             let slot = match other {
                 PoolRequest::List { .. }
                 | PoolRequest::Acquire { .. }
@@ -366,6 +371,15 @@ pub(crate) async fn dispatch(
                     if !caller.cleanup(slot) {
                         return Err(PoolFailure::new(PoolError::Unsafe));
                     }
+                    if let Some(node_id) = slot.node_id.clone() {
+                        let hub = sessions
+                            .node_hub()
+                            .ok_or_else(|| PoolFailure::new(PoolError::Unsupported))?;
+                        drop(manager);
+                        return hub
+                            .remote_slot_reset(&node_id, slot_id, expected_version, confirmed)
+                            .await;
+                    }
                     drop(manager);
                     runtime
                         .reset_detailed(sessions, slot_id, expected_version, confirmed)
@@ -377,6 +391,13 @@ pub(crate) async fn dispatch(
                         && !matches!((&caller,slot.state.owner()),(Caller::Member{sid,..},Some(LeaseOwner::Session{session_id,..})) if session_id==sid)
                     {
                         return Err(PoolFailure::new(PoolError::Unsafe));
+                    }
+                    if let Some(node_id) = slot.node_id.clone() {
+                        let hub = sessions
+                            .node_hub()
+                            .ok_or_else(|| PoolFailure::new(PoolError::Unsupported))?;
+                        drop(manager);
+                        return hub.remote_slot_refresh(&node_id, slot_id).await;
                     }
                     manager.refresh_at_detailed(slot_id, slot.version).await?
                 }
@@ -411,7 +432,17 @@ pub(crate) async fn dispatch(
                     });
                 }
                 PoolRequest::Diff { slot_id, max_bytes } => {
-                    let _ = find(&slot_id)?;
+                    let slot = find(&slot_id)?;
+                    if let Some(node_id) = slot.node_id.clone() {
+                        let slot_cloned = slot.clone();
+                        let hub = sessions
+                            .node_hub()
+                            .ok_or_else(|| PoolFailure::new(PoolError::Unsupported))?;
+                        drop(manager);
+                        return hub
+                            .remote_slot_diff(&node_id, &slot_cloned, max_bytes)
+                            .await;
+                    }
                     let diff = manager.diff_slot_detailed(slot_id, max_bytes).await?;
                     return Ok(PoolReply::Diff {
                         slot_id: diff.slot_id,
@@ -429,7 +460,16 @@ pub(crate) async fn dispatch(
                     offset,
                     limit,
                 } => {
-                    let _ = find(&slot_id)?;
+                    let slot = find(&slot_id)?;
+                    if let Some(node_id) = slot.node_id.clone() {
+                        let hub = sessions
+                            .node_hub()
+                            .ok_or_else(|| PoolFailure::new(PoolError::Unsupported))?;
+                        drop(manager);
+                        return hub
+                            .remote_slot_read_file(&node_id, slot_id, rel_path, offset, limit)
+                            .await;
+                    }
                     let file = manager
                         .read_file_detailed(slot_id, rel_path, offset, limit)
                         .await?;
@@ -449,7 +489,21 @@ pub(crate) async fn dispatch(
                     expected_version: version,
                     target_ref,
                 } => {
-                    let slot = find(&slot_id)?;
+                    let (hub_repo, slot) = find_with_repo(&slot_id)?;
+                    if slot.node_id.is_some() {
+                        if !caller.cleanup(slot) {
+                            return Err(PoolFailure::new(PoolError::Unsafe));
+                        }
+                        let hub_repo_cloned = hub_repo.clone();
+                        let slot_cloned = slot.clone();
+                        let hub = sessions
+                            .node_hub()
+                            .ok_or_else(|| PoolFailure::new(PoolError::Unsupported))?;
+                        drop(manager);
+                        return hub
+                            .remote_slot_land(&hub_repo_cloned, &slot_cloned, version, target_ref)
+                            .await;
+                    }
                     match (lease_id, session_id) {
                         (Some(id), None) => {
                             let head = slot
@@ -863,7 +917,35 @@ fn slot_summary_schema() -> Value {
             "ahead": { "type": ["integer", "null"] },
             "observedAtMs": { "type": ["integer", "null"] },
             "busy": { "type": "boolean" },
-            "sccache": { "type": "string", "enum": ["active", "off", "unavailable"] }
+            "sccache": { "type": "string", "enum": ["active", "off", "unavailable"] },
+            "nodeId": { "type": "string" },
+            "nodeName": { "type": "string" },
+            "nodeLabels": { "type": "array", "items": { "type": "string" } },
+            "nodeStatus": { "type": "string", "enum": ["online", "degraded", "offline", "revoked"] }
+        }
+    })
+}
+
+fn node_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["id", "name", "status", "os", "arch", "cpuCores", "memoryGib", "allowPrivateRooms", "activeSessions", "lastSeenMs"],
+        "properties": {
+            "id": { "type": "string" },
+            "name": { "type": "string" },
+            "status": { "type": "string", "enum": ["online", "degraded", "offline", "revoked"] },
+            "os": { "type": "string" },
+            "arch": { "type": "string" },
+            "cpuCores": { "type": "integer", "minimum": 0 },
+            "memoryGib": { "type": "integer", "minimum": 0 },
+            "gpu": { "type": "string" },
+            "drivers": { "type": "array", "items": { "type": "string" } },
+            "backends": { "type": "array", "items": { "type": "string", "enum": ["janet", "psychoscript", "monty", "lua", "native"] } },
+            "toolchains": { "type": "array", "items": { "type": "string" } },
+            "labels": { "type": "array", "items": { "type": "string" } },
+            "allowPrivateRooms": { "type": "boolean" },
+            "activeSessions": { "type": "integer", "minimum": 0 },
+            "lastSeenMs": { "type": "integer", "minimum": 0 }
         }
     })
 }
@@ -882,6 +964,8 @@ fn pool_snapshot_schema() -> Value {
                     "required": ["id", "repo", "vcs", "limit", "baseRef", "sccache", "overlay", "runCmd", "slots"],
                     "properties": {
                         "id": { "type": "string" },
+                        "repoKey": { "type": "string" },
+                        "rootCommit": { "type": "string" },
                         "repo": { "type": "string" },
                         "vcs": { "type": "string", "enum": ["jj", "git"] },
                         "limit": { "type": "integer" },
@@ -914,6 +998,10 @@ fn pool_snapshot_schema() -> Value {
                         "reason": { "type": "string" }
                     }
                 }
+            },
+            "nodes": {
+                "type": "array",
+                "items": node_summary_schema()
             }
         }
     })

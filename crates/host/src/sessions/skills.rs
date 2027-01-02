@@ -2566,17 +2566,34 @@ impl SessionManager {
                 .map(SkillScope::Workspace)
                 .ok_or("Expected an absolute workspace directory"),
         };
+        let notify_remote = |scope: &SkillScope| {
+            if let Some(hub) = self.node_hub() {
+                let ch = match scope {
+                    SkillScope::Room(id) => Some(id.clone()),
+                    SkillScope::Workspace(_) => None,
+                };
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        hub.broadcast_skills_updated(ch.as_deref(), Vec::new())
+                            .await;
+                    });
+                }
+            }
+        };
         match request {
             SkillRequest::Add { scope, markdown } => {
                 let scope = check_scope(scope)?;
                 let parsed = parse_skill_document(&markdown).ok_or(
                     "Invalid SKILL.md: expected valid YAML frontmatter name and nonempty body",
                 )?;
-                store.add_skill(scope, parsed.name, markdown)?;
+                store.add_skill(scope.clone(), parsed.name, markdown)?;
+                notify_remote(&scope);
                 Ok(SkillManageReply::Ok)
             }
             SkillRequest::Remove { scope, name } => {
-                store.remove_skill(check_scope(scope)?, name)?;
+                let scope = check_scope(scope)?;
+                store.remove_skill(scope.clone(), name)?;
+                notify_remote(&scope);
                 Ok(SkillManageReply::Ok)
             }
             SkillRequest::SetEnabled {
@@ -2588,7 +2605,8 @@ impl SessionManager {
                     return Err(format!("Invalid skill name '{name}'"));
                 }
                 let scope = check_scope(scope)?;
-                store.set_skill_enabled(scope, name, enabled)?;
+                store.set_skill_enabled(scope.clone(), name, enabled)?;
+                notify_remote(&scope);
                 Ok(SkillManageReply::Ok)
             }
             SkillRequest::List { scope, cwd } => {
@@ -4835,6 +4853,8 @@ done
                 WorkspaceOptions {
                     task: Some("verify pooled overrides".into()),
                     base_ref: None,
+                    node: None,
+                    labels: Vec::new(),
                 },
                 SessionAdmission::LocalAdmin,
             )
@@ -5231,6 +5251,8 @@ done
                 WorkspaceOptions {
                     task: Some("pooled codex bridge".into()),
                     base_ref: None,
+                    node: None,
+                    labels: Vec::new(),
                 },
                 SessionAdmission::LocalAdmin,
             )
@@ -6585,6 +6607,8 @@ done
                 WorkspaceOptions {
                     task: Some("verify read cwd mount isolation".into()),
                     base_ref: None,
+                    node: None,
+                    labels: Vec::new(),
                 },
                 SessionAdmission::LocalAdmin,
             )

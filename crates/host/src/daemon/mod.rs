@@ -507,6 +507,60 @@ async fn serve_epoch(
             }
         });
     }
+    let _node_server = if let Some(node_addr) = manager
+        .pool_config
+        .http
+        .resolved_node_listen()
+        .map_err(|e| format!("Invalid http.nodeListen: {e}"))?
+    {
+        let data_dir = manager
+            .store()
+            .data_dir()
+            .ok_or_else(|| "http.nodeListen requires persistent daemon storage".to_owned())?;
+        let key_path = data_dir.join("node-identity.key");
+        let hub_kp = Arc::new(
+            crate::node::crypto::HybridKeypair::load_or_generate(&key_path)
+                .map_err(|e| format!("Failed loading Hub node identity: {e}"))?,
+        );
+        let tls_material = match (
+            manager.pool_config.http.node_tls_cert.as_deref(),
+            manager.pool_config.http.node_tls_key.as_deref(),
+        ) {
+            (Some(cert), Some(key)) => crate::node::tls::load_custom_hub_cert(cert, key)
+                .map_err(|e| format!("Failed loading custom nodeTlsCert/Key: {e}"))?,
+            _ => crate::node::tls::load_or_generate_hub_cert(
+                &data_dir.join("node-tls"),
+                &["localhost".into(), "127.0.0.1".into(), "::1".into()],
+            )
+            .map_err(|e| format!("Failed initializing Hub node TLS cert: {e}"))?,
+        };
+        let hub = crate::node::hub::NodeHub::new(
+            hub_kp,
+            tls_material.fingerprint_sha256,
+            Arc::clone(manager.store()),
+            Arc::clone(manager.sessions()),
+            Arc::clone(manager.catalog()),
+            crate::node::hub::NodeHubTimings::default(),
+        );
+        manager.sessions().set_node_hub(Arc::clone(&hub));
+        hub.start_boot_grace(shutdown.clone()).await;
+        let handle = crate::node::server::spawn_node_server(
+            node_addr,
+            &tls_material,
+            manager.pool_config.http.require_pq_kx(),
+            Arc::clone(&hub),
+            shutdown.clone(),
+        )
+        .await?;
+        eprintln!(
+            "[cantd] Node PQ-TLS listening on wss://{}/v2/node (hub_id={})",
+            handle.local_addr,
+            hub.hub_id()
+        );
+        Some(handle)
+    } else {
+        None
+    };
     let tcp_listener = if let Some(addr) = http_listen {
         if !addr.ip().is_loopback() {
             return Err(format!(

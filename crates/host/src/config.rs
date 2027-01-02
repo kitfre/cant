@@ -197,11 +197,28 @@ pub struct HttpConfig {
     /// Non-loopback bind addresses are rejected until scoped capability tokens ship.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen: Option<String>,
+    /// Opt-in PQ-TLS listener address for `/v2/node` and `/v2/node/transfers/*`
+    /// (may bind non-loopback addresses because it requires PQ-TLS + hybrid node auth).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_listen: Option<String>,
+    /// Optional custom PEM certificate chain path for `nodeListen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_tls_cert: Option<PathBuf>,
+    /// Optional custom PEM private key path for `nodeListen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_tls_key: Option<PathBuf>,
+    /// Require `X25519MLKEM768` key exchange on `nodeListen` (defaults to `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_require_pq_kx: Option<bool>,
 }
 
 impl HttpConfig {
     pub fn is_empty(&self) -> bool {
         self.listen.is_none()
+            && self.node_listen.is_none()
+            && self.node_tls_cert.is_none()
+            && self.node_tls_key.is_none()
+            && self.node_require_pq_kx.is_none()
     }
 
     pub fn parse_loopback_addr(raw: &str) -> Result<std::net::SocketAddr, String> {
@@ -217,9 +234,38 @@ impl HttpConfig {
         Ok(addr)
     }
 
+    pub fn parse_node_listen_addr(raw: &str) -> Result<std::net::SocketAddr, String> {
+        let trimmed = raw.trim();
+        trimmed.parse().map_err(|e| {
+            format!("Invalid nodeListen address '{trimmed}' (expected host:port like 0.0.0.0:7443): {e}")
+        })
+    }
+
+    pub fn require_pq_kx(&self) -> bool {
+        self.node_require_pq_kx.unwrap_or(true)
+    }
+
+    pub fn resolved_node_listen(&self) -> Result<Option<std::net::SocketAddr>, String> {
+        match self
+            .node_listen
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Self::parse_node_listen_addr(raw).map(Some),
+            None => Ok(None),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref raw) = self.listen {
             Self::parse_loopback_addr(raw)?;
+        }
+        if let Some(ref raw) = self.node_listen {
+            Self::parse_node_listen_addr(raw)?;
+        }
+        if self.node_tls_cert.is_some() != self.node_tls_key.is_some() {
+            return Err("nodeTlsCert and nodeTlsKey must both be set or both be omitted".into());
         }
         Ok(())
     }
@@ -413,6 +459,8 @@ impl ExternalGitPoolConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct RepoPoolConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<cant_protocol::daemon::RepoKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slots: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -445,6 +493,41 @@ impl Default for PoolConfig {
             repos: BTreeMap::new(),
         }
     }
+}
+
+/// Resolve a repository's logical `RepoKey` from an explicit config key or a sanitized
+/// lowercase slug derived from the repository directory basename.
+pub fn derive_repo_key(
+    repo: &Path,
+    explicit: Option<&cant_protocol::daemon::RepoKey>,
+) -> Result<cant_protocol::daemon::RepoKey, String> {
+    if let Some(key) = explicit {
+        return Ok(key.clone());
+    }
+    let name = repo
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "repository path has no UTF-8 basename for RepoKey".to_owned())?;
+    let mut slug = String::new();
+    for ch in name.chars() {
+        let lower = ch.to_ascii_lowercase();
+        let mapped = if lower.is_ascii_lowercase()
+            || lower.is_ascii_digit()
+            || matches!(lower, '.' | '_' | '-')
+        {
+            lower
+        } else {
+            '-'
+        };
+        if slug.is_empty() && !mapped.is_ascii_alphanumeric() {
+            continue;
+        }
+        if slug.len() < 64 {
+            slug.push(mapped);
+        }
+    }
+    cant_protocol::daemon::RepoKey::parse(slug)
+        .map_err(|e| format!("cannot derive valid RepoKey from basename '{name}': {e}"))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -736,8 +819,17 @@ impl PoolConfig {
     /// Operator diagnostics only. Keep local paths out of daemon errors.
     pub fn validate_detailed(&self) -> Result<(), String> {
         self.validate_global()?;
+        let mut seen_keys = std::collections::BTreeSet::new();
         for (repo, cfg) in &self.repos {
             Self::validate_repo_config(repo, cfg, self.slots)?;
+            let key = derive_repo_key(repo, cfg.key.as_ref())
+                .map_err(|msg| format!("{}: {msg}", repo.display()))?;
+            if !seen_keys.insert(key.clone()) {
+                return Err(format!(
+                    "{}: duplicate repository key '{key}' (set an explicit unique 'key' in workspaces.repos)",
+                    repo.display()
+                ));
+            }
         }
         Ok(())
     }
@@ -757,9 +849,16 @@ impl PoolConfig {
         }
         let mut valid = BTreeMap::new();
         let mut unavailable = Vec::new();
+        let mut seen_keys = std::collections::BTreeSet::new();
         let mut total_slots: u64 = 0;
         for (repo, cfg) in &self.repos {
-            match Self::validate_repo_config(repo, cfg, self.slots) {
+            match Self::validate_repo_config(repo, cfg, self.slots).and_then(|()| {
+                let key = derive_repo_key(repo, cfg.key.as_ref())?;
+                if !seen_keys.insert(key.clone()) {
+                    return Err(format!("duplicate repository key '{key}'"));
+                }
+                Ok(())
+            }) {
                 Ok(()) => {
                     let count = cfg.slots.unwrap_or(self.slots) as u64;
                     if total_slots + count > MAX_POOL_SLOTS as u64 {
@@ -2398,5 +2497,45 @@ mod tests {
             assert!(cfg.validated_llm().is_ok(), "{bad_sessions}");
             assert!(cfg.save_to(&path).is_err(), "{bad_sessions}");
         }
+    }
+
+    #[test]
+    fn http_node_listen_and_pool_repo_key_validation() {
+        let mut http = HttpConfig::default();
+        assert!(http.require_pq_kx());
+        http.node_listen = Some("0.0.0.0:9443".into());
+        assert!(http.validate().is_ok());
+        assert_eq!(
+            http.resolved_node_listen().unwrap(),
+            Some("0.0.0.0:9443".parse().unwrap())
+        );
+
+        // Cert without key (and vice versa) must fail validation.
+        http.node_tls_cert = Some(PathBuf::from("/workspace/demo/cert.pem"));
+        assert!(http.validate().is_err());
+        http.node_tls_key = Some(PathBuf::from("/workspace/demo/key.pem"));
+        assert!(http.validate().is_ok());
+
+        // Pool RepoKey defaults from basename and rejects duplicates.
+        let tmp = tempfile::tempdir().unwrap();
+        let alpha_a = tmp.path().join("a/alpha");
+        let alpha_b = tmp.path().join("b/alpha");
+        std::fs::create_dir_all(&alpha_a).unwrap();
+        std::fs::create_dir_all(&alpha_b).unwrap();
+        let alpha_a = alpha_a.canonicalize().unwrap();
+        let alpha_b = alpha_b.canonicalize().unwrap();
+        let mut repos = BTreeMap::new();
+        repos.insert(alpha_a, RepoPoolConfig::default());
+        repos.insert(alpha_b.clone(), RepoPoolConfig::default());
+        let pool = PoolConfig {
+            repos,
+            ..Default::default()
+        };
+        assert!(pool.validate_detailed().is_err());
+
+        let mut distinct = pool;
+        distinct.repos.get_mut(&alpha_b).unwrap().key =
+            Some(cant_protocol::daemon::RepoKey::parse("alpha-alt").unwrap());
+        assert!(distinct.validate_detailed().is_ok());
     }
 }

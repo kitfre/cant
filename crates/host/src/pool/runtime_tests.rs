@@ -2329,6 +2329,8 @@ async fn workspaces_reset_and_target_ref_land_repl_surface() {
             WorkspaceOptions {
                 task: Some("n23-repl-reset".into()),
                 base_ref: None,
+                node: None,
+                labels: Vec::new(),
             },
             SessionAdmission::LocalAdmin,
         )
@@ -2440,6 +2442,8 @@ async fn workspaces_reset_and_target_ref_land_repl_surface() {
             WorkspaceOptions {
                 task: Some("n23-repl-land".into()),
                 base_ref: None,
+                node: None,
+                labels: Vec::new(),
             },
             SessionAdmission::LocalAdmin,
         )
@@ -2537,6 +2541,8 @@ async fn set_cwd_rejects_bound_pooled_slot_and_standalone_workspace_lease() {
             WorkspaceOptions {
                 task: Some("bound cwd test".into()),
                 base_ref: None,
+                node: None,
+                labels: Vec::new(),
             },
             SessionAdmission::LocalAdmin,
         )
@@ -2713,6 +2719,8 @@ async fn auto_enroll_and_land_auto_hibernates_idle_bound_session_with_steward_ru
             WorkspaceOptions {
                 task: Some("auto-enrolled feature".into()),
                 base_ref: None,
+                node: None,
+                labels: Vec::new(),
             },
             SessionAdmission::Agent,
         )

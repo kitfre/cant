@@ -237,8 +237,18 @@ impl WorkspacePoolManager {
                 return Err(PoolError::Unsafe);
             }
             let source_str = source.to_str().ok_or(PoolError::InvalidConfig)?.to_owned();
+            let repo_key = crate::config::derive_repo_key(&source, config.key.as_ref()).ok();
+            let root_commit = match resolve_repo_git_dir(&source, vcs) {
+                Ok(gd) => root_commit_oids(&gd)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().next()),
+                Err(_) => None,
+            };
             let repo = Repository {
                 id: id.clone(),
+                repo_key,
+                root_commit,
                 source: source.clone(),
                 vcs,
                 limit: config.slots.unwrap_or(default_slots),
@@ -890,8 +900,18 @@ impl WorkspacePoolManager {
             {
                 return Err(PoolFailure::new(PoolError::InvalidConfig));
             }
+            let repo_key = crate::config::derive_repo_key(&canonical, merged.key.as_ref()).ok();
+            let root_commit = match resolve_repo_git_dir(&canonical, vcs) {
+                Ok(gd) => root_commit_oids(&gd)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().next()),
+                Err(_) => None,
+            };
             let repo = Repository {
                 id: id.clone(),
+                repo_key,
+                root_commit,
                 source: canonical.clone(),
                 vcs,
                 limit: effective_limit,

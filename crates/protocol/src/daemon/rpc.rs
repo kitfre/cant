@@ -423,6 +423,16 @@ pub enum DaemonRequest {
         #[serde(default)]
         revoke: bool,
     },
+    NodeCreateToken {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_repos: Vec<RepoKey>,
+        #[serde(default)]
+        allow_private_rooms: bool,
+    },
     SessionPrompt {
         session_id: String,
         prompt: String,
@@ -825,6 +835,10 @@ pub enum DaemonResponse {
     },
     Nodes {
         nodes: Vec<NodeSummary>,
+    },
+    NodeToken {
+        join_token: String,
+        expires_at_ms: u64,
     },
     ChannelDeleted {
         channel_id: String,

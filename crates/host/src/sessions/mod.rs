@@ -5,6 +5,7 @@ mod bounce;
 mod ceilings;
 mod failover;
 mod primer;
+mod remote;
 mod rotation;
 mod runtime;
 mod set_cwd;
@@ -509,6 +510,7 @@ struct SessionEntry {
     pending_rotation: Option<PendingRotation>,
     checkpoint_seed_pending: bool,
     sample_origin: Option<SampleOrigin>,
+    remote: Option<remote::RemoteSessionBinding>,
 }
 
 impl SessionEntry {
@@ -948,6 +950,7 @@ impl PinRegistration {
 
 pub struct SessionManager {
     pub(crate) daemon_socket: OnceLock<PathBuf>,
+    node_hub: OnceLock<Arc<crate::node::hub::NodeHub>>,
     janet_launches: OnceLock<crate::repl::ManagedWorkspaces>,
     pub(crate) language: Language,
     additional_guests: Vec<Language>,
@@ -1246,6 +1249,7 @@ impl SessionManager {
                                 pending_rotation: None,
                                 checkpoint_seed_pending: seed_pending,
                                 sample_origin: None,
+                                remote: None,
                             },
                         );
                     }
@@ -1260,6 +1264,7 @@ impl SessionManager {
             language,
             additional_guests,
             daemon_socket: OnceLock::new(),
+            node_hub: OnceLock::new(),
             janet_launches: OnceLock::new(),
             preludes,
             pool: Default::default(),
@@ -1809,6 +1814,38 @@ impl SessionManager {
             let _gate = self.admit()?;
             let backend = self.comms.new_session_backend(opts.channel.as_deref())?;
             self.new_session_guest(&opts, driver, backend, explicit_guest)?;
+        }
+        let targets_remote =
+            workspace.node.as_deref().is_some_and(|n| n != "local") || !workspace.labels.is_empty();
+        if targets_remote {
+            let hub = self.node_hub().ok_or_else(|| {
+                "Remote node placement is not enabled on this Hub (configure http.nodeListen)"
+                    .to_owned()
+            })?;
+            let base_ref = workspace
+                .base_ref
+                .clone()
+                .or_else(|| repo.base_ref.clone())
+                .unwrap_or_else(|| "trunk".to_owned());
+            let target_node = workspace.node.clone().filter(|n| n != "local");
+            drop(manager);
+            return hub
+                .start_remote_session(crate::node::hub::StartRemoteSessionRequest {
+                    repo_summary: repo,
+                    base_ref,
+                    driver: opts.driver,
+                    model: opts.model,
+                    guest: opts.guest,
+                    role: opts.role,
+                    channel_id: opts.channel,
+                    handle: opts.handle,
+                    parent_session_id: opts.parent_session_id,
+                    system_prompt: opts.system_prompt,
+                    skills_snapshot: opts.workbench_skills.unwrap_or_default(),
+                    target_node,
+                    required_labels: workspace.labels,
+                })
+                .await;
         }
         let sid = format!("sess_{}", Uuid::new_v4().simple());
         if opts.channel.is_some() {
@@ -2629,6 +2666,7 @@ impl SessionManager {
                             pending_rotation: None,
                             checkpoint_seed_pending: summary.active_checkpoint_id.is_some(),
                             sample_origin: None,
+                            remote: None,
                         },
                     );
                     (None, None)
@@ -2863,20 +2901,72 @@ impl SessionManager {
             return Err("Prompt cannot be empty.".into());
         }
         let _gate = self.admit()?;
+        let remote_dispatch = {
+            let mut inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            if matches!(
+                entry.summary.status,
+                SessionStatus::Stopped | SessionStatus::Error
+            ) || (entry.remote.is_some() && entry.summary.status == SessionStatus::Interrupted)
+            {
+                return Err(format!(
+                    "Session '{session_id}' is not active (status: {:?}).",
+                    entry.summary.status
+                ));
+            }
+            if let Some((nid, aid, epoch, turn_seq)) = entry.remote.as_mut().map(|remote| {
+                let turn_seq = entry.next_turn_seq.saturating_add(1);
+                entry.next_turn_seq = turn_seq;
+                remote.active_turn_seq = turn_seq;
+                remote.turn_started_ms = Some(now_ms());
+                (
+                    remote.node_id.clone(),
+                    remote.assignment_id.clone(),
+                    remote.lease_epoch,
+                    turn_seq,
+                )
+            }) {
+                entry.summary.status = SessionStatus::Running;
+                let user_turn = SessionTurn {
+                    seq: turn_seq,
+                    role: "user".into(),
+                    text: prompt.clone(),
+                    timestamp_ms: now_ms(),
+                    metrics: None,
+                };
+                entry.turns.push(user_turn.clone());
+                if let Some(ref store) = self.store {
+                    store.send(StoreOp::InsertTurn {
+                        session_id: session_id.to_owned(),
+                        next_turn_seq: entry.next_turn_seq,
+                        turn: user_turn,
+                        audience: TurnAudience::Direct,
+                    });
+                }
+                let summary = self.visible_summary(entry);
+                Some((nid, aid, epoch, turn_seq, summary))
+            } else {
+                None
+            }
+        };
+        if let Some((node_id, assignment_id, lease_epoch, turn_seq, summary)) = remote_dispatch {
+            drop(_gate);
+            let hub = self
+                .node_hub()
+                .ok_or_else(|| "Hub node coordinator unavailable".to_owned())?;
+            self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+            return hub
+                .prompt_remote_session(&node_id, assignment_id, lease_epoch, turn_seq, prompt)
+                .await;
+        }
         let mut inner = self.inner.lock().unwrap();
         let entry = inner
             .sessions
             .get(session_id)
             .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
-        if matches!(
-            entry.summary.status,
-            SessionStatus::Stopped | SessionStatus::Error
-        ) {
-            return Err(format!(
-                "Session '{session_id}' is not active (status: {:?}).",
-                entry.summary.status
-            ));
-        }
         entry.runtime.ensure_available()?;
         self.check_janet_entry(entry, None)?;
         let key =
@@ -2916,6 +3006,33 @@ impl SessionManager {
             } else {
                 None
             };
+            if let Some(ref remote) = entry.remote {
+                let nid = remote.node_id.clone();
+                let aid = remote.assignment_id.clone();
+                let epoch = remote.lease_epoch;
+                let allow = option_id.is_some();
+                drop(inner);
+                self.emit(
+                    session_id,
+                    DaemonEvent::SessionPermissionResolved {
+                        session_id: session_id.to_string(),
+                        request_id: request_id.to_string(),
+                    },
+                );
+                if let Some(summary) = updated {
+                    self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+                }
+                let hub = self
+                    .node_hub()
+                    .ok_or_else(|| "Hub node coordinator unavailable".to_owned())?;
+                let req_id_owned = request_id.to_owned();
+                tokio::spawn(async move {
+                    let _ = hub
+                        .send_permission_decision(&nid, aid, epoch, req_id_owned, allow)
+                        .await;
+                });
+                return Ok(());
+            }
             let perm_reply_tx = entry
                 .runtime
                 .live
@@ -2961,6 +3078,23 @@ impl SessionManager {
             } else {
                 None
             };
+            if let Some(ref remote) = entry.remote {
+                let nid = remote.node_id.clone();
+                let aid = remote.assignment_id.clone();
+                let epoch = remote.lease_epoch;
+                let cancelled_ids: Vec<String> = cancelled.into_iter().map(|(id, _)| id).collect();
+                drop(inner);
+                self.emit_resolved(session_id, cancelled_ids);
+                if let Some(summary) = updated {
+                    self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+                }
+                if let Some(hub) = self.node_hub() {
+                    tokio::spawn(async move {
+                        let _ = hub.cancel_remote_session(&nid, aid, epoch).await;
+                    });
+                }
+                return Ok(());
+            }
             let live = entry
                 .runtime
                 .live
@@ -3231,7 +3365,7 @@ impl SessionManager {
     fn stop_session_inner(&self, session_id: &str) -> Result<Vec<SettlementRx>, String> {
         // Do not let a concurrent wake republish this session after revocation.
         let _wake = self.gate();
-        let (stop, pool_waiters, resolved_perms, updated_summary) = {
+        let (stop, pool_waiters, resolved_perms, updated_summary, remote_fence) = {
             let mut inner = self.inner.lock().unwrap();
             if !inner.sessions.contains_key(session_id) {
                 return Err(format!("Unknown session '{session_id}'."));
@@ -3258,10 +3392,23 @@ impl SessionManager {
                     checkpoint_id: None,
                 });
             }
+            let remote_fence = entry.remote.as_mut().map(|r| {
+                let old_epoch = r.lease_epoch;
+                r.lease_epoch = r.lease_epoch.saturating_add(1);
+                (r.node_id.clone(), r.assignment_id.clone(), old_epoch)
+            });
             let pool_waiters = self.pool.close_session_waiters(session_id);
             let stop = entry.runtime.take_live().map(|live| live.stop);
-            (stop, pool_waiters, resolved, updated)
+            (stop, pool_waiters, resolved, updated, remote_fence)
         };
+        if let Some((nid, aid, epoch)) = remote_fence {
+            if let Some(hub) = self.node_hub() {
+                tokio::spawn(async move {
+                    hub.fence_and_stop_remote_session(&nid, &aid, epoch, "session stopped", false)
+                        .await;
+                });
+            }
+        }
 
         if let Some(stop) = stop {
             stop.cancel();
@@ -3868,6 +4015,20 @@ impl SessionManager {
         self.strict_imports.lock().unwrap().remove(session_id);
         if let Some(live) = entry.runtime.live {
             live.stop.cancel();
+        }
+        if let Some(remote) = entry.remote {
+            if let Some(hub) = self.node_hub() {
+                tokio::spawn(async move {
+                    hub.fence_and_stop_remote_session(
+                        &remote.node_id,
+                        &remote.assignment_id,
+                        remote.lease_epoch,
+                        "session removed",
+                        true,
+                    )
+                    .await;
+                });
+            }
         }
         let resolved_perms = entry.pending_permissions.into_keys();
         if let Some(channel_id) = entry.summary.channel_id.as_deref() {

@@ -991,6 +991,8 @@ fn guest_override_and_guest_policy_v1_round_trip() {
         workspace: WorkspaceOptions {
             task: Some("demo".into()),
             base_ref: None,
+            node: None,
+            labels: Vec::new(),
         },
         node: None,
         labels: Vec::new(),

@@ -488,7 +488,9 @@ fn session_summary_schema() -> Value {
                     "compactionCeiling": { "type": "integer", "minimum": 1 },
                     "compactionCeilingSource": { "type": "string", "enum": ["wire", "config", "observed"] }
                 }
-            }
+            },
+            "nodeId": { "type": "string" },
+            "nodeName": { "type": "string" }
         }
     })
 }
@@ -567,7 +569,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "required": ["driver", "cwd"],
                 "properties": {
                     "driver": { "type": "string", "description": "Interactive protocol driver ('agy', 'pi', or 'codex')." },
-                    "workspace":{"type":"object","properties":{"baseRef":{"type":"string"},"task":{"type":"string"}},"additionalProperties":false},
+                    "workspace":{"type":"object","properties":{"baseRef":{"type":"string"},"task":{"type":"string"},"node":{"type":"string"},"labels":{"type":"array","items":{"type":"string"}}},"additionalProperties":false},
                     "cwd": { "type": "string", "description": "Working directory for the session." },
                     "model": { "type": "string", "description": "Optional model override." },
                     "channel": { "type": "string", "description": "Optional channel ID or #room name to bind this session to (omit for headless worker)." },
@@ -884,6 +886,10 @@ fn session_summary_schema_tracks_serialized_fields() {
         brief_source: cant_protocol::daemon::CheckpointBriefSource::AutoBrief,
         digest_inlined: true,
     });
+    summary.node_id = Some(cant_protocol::daemon::NodeId(
+        "node_0123456789abcdef".into(),
+    ));
+    summary.node_name = Some("mac-build".into());
     let full = json!(summary);
     let schema = session_summary_schema();
     let context = &schema["properties"]["contextUsage"];

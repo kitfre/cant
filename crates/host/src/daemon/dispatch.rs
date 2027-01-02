@@ -833,7 +833,7 @@ pub(crate) async fn dispatch_rpc<'a>(
             Err(message) => DaemonResponse::Error { message },
         },
         DaemonRequest::SessionStartPooled {
-            workspace,
+            mut workspace,
             driver,
             cwd,
             model,
@@ -847,45 +847,54 @@ pub(crate) async fn dispatch_rpc<'a>(
             node,
             labels,
         } => {
-            if node.as_deref().is_some_and(|n| n != "local") || !labels.is_empty() {
-                DaemonResponse::Error {
-                    message: "Remote node placement is not connected on this Hub yet".into(),
+            if workspace.node.is_none() {
+                workspace.node = node;
+            }
+            for label in labels {
+                if !workspace.labels.contains(&label) {
+                    workspace.labels.push(label);
                 }
-            } else {
-                match manager
-                    .sessions()
-                    .start_pooled(
-                        crate::sessions::StartSessionOpts {
-                            workbench_skills,
-                            driver,
-                            cwd,
-                            model,
-                            channel,
-                            handle,
-                            parent_session_id,
-                            system_prompt,
-                            role,
-                            guest,
-                        },
-                        workspace,
-                        crate::comms::SessionAdmission::LocalAdmin,
-                    )
-                    .await
-                {
-                    Ok(session) => DaemonResponse::SessionStarted { session },
-                    Err(message) => DaemonResponse::Error { message },
-                }
+            }
+            match manager
+                .sessions()
+                .start_pooled(
+                    crate::sessions::StartSessionOpts {
+                        workbench_skills,
+                        driver,
+                        cwd,
+                        model,
+                        channel,
+                        handle,
+                        parent_session_id,
+                        system_prompt,
+                        role,
+                        guest,
+                    },
+                    workspace,
+                    crate::comms::SessionAdmission::LocalAdmin,
+                )
+                .await
+            {
+                Ok(session) => DaemonResponse::SessionStarted { session },
+                Err(message) => DaemonResponse::Error { message },
             }
         }
         DaemonRequest::ListNodes => {
-            let st = Arc::clone(manager.store());
-            match st.node_list().await {
-                Ok(records) => DaemonResponse::Nodes {
-                    nodes: records.iter().map(|r| r.to_summary(None, 0)).collect(),
-                },
-                Err(e) => DaemonResponse::Error {
-                    message: e.to_string(),
-                },
+            if let Some(hub) = manager.sessions().node_hub() {
+                match hub.list_nodes().await {
+                    Ok(nodes) => DaemonResponse::Nodes { nodes },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            } else {
+                let st = Arc::clone(manager.store());
+                match st.node_list().await {
+                    Ok(records) => DaemonResponse::Nodes {
+                        nodes: records.iter().map(|r| r.to_summary(None, 0)).collect(),
+                    },
+                    Err(e) => DaemonResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
             }
         }
         DaemonRequest::NodePolicyUpdate {
@@ -894,18 +903,54 @@ pub(crate) async fn dispatch_rpc<'a>(
             allowed_repos,
             revoke,
         } => {
-            let st = Arc::clone(manager.store());
-            let revoke_at = revoke.then(crate::now_ms);
-            match st
-                .node_update_policy(node_id, allow_private_rooms, allowed_repos, revoke_at)
-                .await
-            {
-                Ok(rec) => DaemonResponse::Nodes {
-                    nodes: vec![rec.to_summary(None, 0)],
-                },
-                Err(e) => DaemonResponse::Error {
-                    message: e.to_string(),
-                },
+            if let Some(hub) = manager.sessions().node_hub() {
+                match hub
+                    .update_node_policy(node_id, allow_private_rooms, allowed_repos, revoke)
+                    .await
+                {
+                    Ok(summary) => DaemonResponse::Nodes {
+                        nodes: vec![summary],
+                    },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            } else {
+                let st = Arc::clone(manager.store());
+                let revoke_at = revoke.then(crate::now_ms);
+                match st
+                    .node_update_policy(node_id, allow_private_rooms, allowed_repos, revoke_at)
+                    .await
+                {
+                    Ok(rec) => DaemonResponse::Nodes {
+                        nodes: vec![rec.to_summary(None, 0)],
+                    },
+                    Err(e) => DaemonResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+        }
+        DaemonRequest::NodeCreateToken {
+            name,
+            ttl_secs,
+            allowed_repos,
+            allow_private_rooms,
+        } => {
+            if let Some(hub) = manager.sessions().node_hub() {
+                match hub
+                    .create_enrollment_token(name, ttl_secs, allowed_repos, allow_private_rooms)
+                    .await
+                {
+                    Ok((join_token, expires_at_ms)) => DaemonResponse::NodeToken {
+                        join_token,
+                        expires_at_ms,
+                    },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            } else {
+                DaemonResponse::Error {
+                    message: "Hub nodeListen is not configured; set http.nodeListen in config.json"
+                        .into(),
+                }
             }
         }
         DaemonRequest::WorkspacePool { request } => {

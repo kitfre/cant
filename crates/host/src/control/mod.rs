@@ -110,6 +110,18 @@ impl ControlTools {
     ) -> Result<Self, String> {
         let (ctx, role) =
             sessions.control_context(catalog, session_id, launch.clone(), cwd, disabled)?;
+        Ok(Self::resolve_for_context(
+            sessions, catalog, ctx, role, launch,
+        ))
+    }
+
+    pub(crate) fn resolve_for_context(
+        sessions: &Arc<SessionManager>,
+        catalog: &Arc<CapabilityCatalog>,
+        ctx: CallContext,
+        role: Option<AgentRole>,
+        launch: Option<ReplLaunchId>,
+    ) -> Self {
         let mut groups: BTreeMap<String, Actions> = BTreeMap::new();
         for cap in catalog.list() {
             let path = &cap.meta().api_path;
@@ -143,11 +155,11 @@ impl ControlTools {
             .into_iter()
             .filter_map(|cap| Some((adapter_name(&cap, &ctx.disabled_namespaces)?, cap)))
             .collect();
-        Ok(Self {
+        Self {
             ctx,
             groups,
             adapters,
-        })
+        }
     }
 
     pub(crate) fn specs(&self) -> Vec<ControlToolSpec> {

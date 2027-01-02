@@ -100,6 +100,8 @@ type ExternalClaims = Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>
 #[derive(Clone)]
 pub struct Repository {
     pub id: RepoId,
+    pub repo_key: Option<cant_protocol::daemon::RepoKey>,
+    pub root_commit: Option<Revision>,
     pub source: PathBuf,
     pub vcs: Vcs,
     pub config: RepoPoolConfig,
