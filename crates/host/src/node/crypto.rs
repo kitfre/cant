@@ -33,6 +33,8 @@ pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 pub const ED25519_SIGNATURE_LEN: usize = 64;
 pub const ENROLLMENT_SECRET_LEN: usize = 32;
 pub const NONCE_LEN: usize = 32;
+pub const MAX_JOIN_TOKEN_BYTES: usize = 8192;
+pub const MAX_JOIN_URL_BYTES: usize = 512;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
@@ -457,7 +459,7 @@ pub fn encode_hex_32(bytes: &[u8; 32]) -> String {
 
 /// Parse a 64-char hex digest into `[u8; 32]`.
 pub fn decode_hex_32(raw: &str) -> Result<[u8; 32], CryptoError> {
-    if raw.len() != 64 || !raw.is_ascii() {
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(CryptoError::InvalidToken(
             "expected 64-character hex digest".into(),
         ));
@@ -519,6 +521,11 @@ impl JoinToken {
     }
 
     pub fn validate(&self) -> Result<(), CryptoError> {
+        if self.url.len() > MAX_JOIN_URL_BYTES {
+            return Err(CryptoError::InvalidToken(format!(
+                "hub url exceeds maximum length ({MAX_JOIN_URL_BYTES} bytes)"
+            )));
+        }
         let parsed = url::Url::parse(&self.url)
             .map_err(|e| CryptoError::InvalidToken(format!("invalid hub url: {e}")))?;
         if !matches!(parsed.scheme(), "wss" | "https") {
@@ -528,6 +535,16 @@ impl JoinToken {
         }
         if parsed.host_str().is_none() {
             return Err(CryptoError::InvalidToken("hub url missing host".into()));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(CryptoError::InvalidToken(
+                "hub url must not contain userinfo".into(),
+            ));
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(CryptoError::InvalidToken(
+                "hub url must not contain query parameters or fragments".into(),
+            ));
         }
         let _ = self.hub_tls_sha256_bytes()?;
         let pk = self.hub_public_key()?;
@@ -583,6 +600,11 @@ impl JoinToken {
     /// Decode and validate `cant-join-v1:<base64url(json)>`.
     pub fn decode(raw: &str) -> Result<Self, CryptoError> {
         let trimmed = raw.trim();
+        if trimmed.len() > MAX_JOIN_TOKEN_BYTES {
+            return Err(CryptoError::InvalidToken(format!(
+                "enrollment token exceeds maximum length ({MAX_JOIN_TOKEN_BYTES} bytes)"
+            )));
+        }
         let encoded = trimmed.strip_prefix(JOIN_TOKEN_PREFIX).ok_or_else(|| {
             CryptoError::InvalidToken(format!("missing {JOIN_TOKEN_PREFIX} prefix"))
         })?;
@@ -601,12 +623,40 @@ pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<
         context: "resolve parent directory",
         source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent"),
     })?;
-    fs::create_dir_all(parent).map_err(|source| CryptoError::Io {
-        context: "create parent directory",
-        source,
-    })?;
+    let created_parent = match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CryptoError::InvalidKey(
+                    "parent path must be a real directory, not a symlink".into(),
+                ));
+            }
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent).map_err(|source| CryptoError::Io {
+                context: "create parent directory",
+                source,
+            })?;
+            let meta = fs::symlink_metadata(parent).map_err(|source| CryptoError::Io {
+                context: "stat created parent directory",
+                source,
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CryptoError::InvalidKey(
+                    "parent path must be a real directory, not a symlink".into(),
+                ));
+            }
+            true
+        }
+        Err(source) => {
+            return Err(CryptoError::Io {
+                context: "stat parent directory",
+                source,
+            })
+        }
+    };
     #[cfg(unix)]
-    {
+    if created_parent {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
@@ -629,7 +679,20 @@ pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<
         context: "create temp file",
         source,
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(source) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(CryptoError::Io {
+                context: "fchmod temp file",
+                source,
+            });
+        }
+    }
     if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = fs::remove_file(&tmp);
         return Err(CryptoError::Io {
             context: "write and fsync temp file",
@@ -637,18 +700,6 @@ pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<
         });
     }
     drop(file);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(source) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(CryptoError::Io {
-                context: "chmod temp file",
-                source,
-            });
-        }
-    }
 
     if let Err(source) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -670,7 +721,7 @@ pub(crate) fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path).map_err(|source| CryptoError::Io {
         context: "open secret/cert file",
@@ -906,13 +957,41 @@ mod tests {
         bad.hub_id = HubId("hub_0000000000000000".into());
         assert!(bad.validate().is_err());
 
-        // Plain ws:// scheme rejected.
-        let bad_url = JoinToken::from_parts(
+        // Plain ws:// scheme, userinfo, query, fragment, oversized URL/token rejected.
+        for bad_u in [
             "ws://hub.example.com:7443/v2/node",
-            hub.public_key(),
-            &tls_fp,
-            &secret,
-        );
-        assert!(bad_url.is_err());
+            "wss://user:pass@hub.example.com:7443/v2/node",
+            "wss://hub.example.com:7443/v2/node?x=1",
+            "wss://hub.example.com:7443/v2/node#frag",
+            &format!(
+                "wss://hub.example.com:7443/{}",
+                "a".repeat(MAX_JOIN_URL_BYTES)
+            ),
+        ] {
+            assert!(
+                JoinToken::from_parts(bad_u, hub.public_key(), &tls_fp, &secret).is_err(),
+                "expected rejection for url {bad_u:?}"
+            );
+        }
+
+        let huge_token = format!("{JOIN_TOKEN_PREFIX}{}", "A".repeat(MAX_JOIN_TOKEN_BYTES));
+        assert!(JoinToken::decode(&huge_token).is_err());
+
+        // decode_hex_32 rejects '+' signs that Rust's from_str_radix would otherwise accept.
+        let plus_hex = format!("+a{}", "0".repeat(62));
+        assert!(decode_hex_32(&plus_hex).is_err());
+        let minus_hex = format!("-a{}", "0".repeat(62));
+        assert!(decode_hex_32(&minus_hex).is_err());
+
+        // write_atomic_file refuses symlinked parent directory.
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let real_dir = tmp.path().join("real");
+            let sym_dir = tmp.path().join("sym");
+            fs::create_dir(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(write_atomic_file(&sym_dir.join("id.key"), b"test", 0o600).is_err());
+        }
     }
 }

@@ -1198,6 +1198,22 @@ fn node_wire_types_repo_key_validation_and_backwards_compat() {
     let cf_back: WsNodeClientFrame = serde_json::from_value(cf_val.clone()).unwrap();
     assert_eq!(serde_json::to_value(&cf_back).unwrap(), cf_val);
 
+    // WsNodeClientFrame::Enroll must redact token_secret in Debug output.
+    let enroll_frame = WsNodeClientFrame::Enroll {
+        protocol: 2,
+        auth_alg: "ed25519+ml-dsa-65-v1".into(),
+        token_secret: "very-secret-enrollment-material".into(),
+        node_name: "mac-studio".into(),
+        ed25519_pk: "pk1".into(),
+        mldsa65_pk: "pk2".into(),
+        client_nonce: "nonce".into(),
+        ed25519_sig: "sig1".into(),
+        mldsa65_sig: "sig2".into(),
+    };
+    let enroll_dbg = format!("{enroll_frame:?}");
+    assert!(enroll_dbg.contains("[redacted]"));
+    assert!(!enroll_dbg.contains("very-secret-enrollment-material"));
+
     // Backwards compatibility: legacy PoolSnapshot without nodes, repoKey, nodeId, etc.
     let legacy_snap: PoolSnapshot = serde_json::from_value(json!({
         "epoch": "ep-legacy",

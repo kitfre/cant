@@ -430,7 +430,7 @@ pub enum WsNodeHubFrame {
 }
 
 /// Node -> Hub control-plane WebSocket frame on `wss://<hub>/v2/node`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsNodeClientFrame {
@@ -518,4 +518,152 @@ pub enum WsNodeClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+}
+
+impl fmt::Debug for WsNodeClientFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hello {
+                protocol,
+                auth_alg,
+                node_id,
+                client_nonce,
+            } => f
+                .debug_struct("Hello")
+                .field("protocol", protocol)
+                .field("auth_alg", auth_alg)
+                .field("node_id", node_id)
+                .field("client_nonce", client_nonce)
+                .finish(),
+            Self::Enroll {
+                protocol,
+                auth_alg,
+                token_secret: _,
+                node_name,
+                ed25519_pk,
+                mldsa65_pk,
+                client_nonce,
+                ed25519_sig,
+                mldsa65_sig,
+            } => f
+                .debug_struct("Enroll")
+                .field("protocol", protocol)
+                .field("auth_alg", auth_alg)
+                .field("token_secret", &"[redacted]")
+                .field("node_name", node_name)
+                .field("ed25519_pk", ed25519_pk)
+                .field("mldsa65_pk", mldsa65_pk)
+                .field("client_nonce", client_nonce)
+                .field("ed25519_sig", ed25519_sig)
+                .field("mldsa65_sig", mldsa65_sig)
+                .finish(),
+            Self::Authenticate {
+                ed25519_sig,
+                mldsa65_sig,
+                capabilities,
+                repos,
+                active_assignments,
+            } => f
+                .debug_struct("Authenticate")
+                .field("ed25519_sig", ed25519_sig)
+                .field("mldsa65_sig", mldsa65_sig)
+                .field("capabilities", capabilities)
+                .field("repos", repos)
+                .field("active_assignments", active_assignments)
+                .finish(),
+            Self::RotateKey {
+                new_ed25519_pk,
+                new_mldsa65_pk,
+                challenge_nonce,
+                old_ed25519_sig,
+                old_mldsa65_sig,
+                new_ed25519_sig,
+                new_mldsa65_sig,
+            } => f
+                .debug_struct("RotateKey")
+                .field("new_ed25519_pk", new_ed25519_pk)
+                .field("new_mldsa65_pk", new_mldsa65_pk)
+                .field("challenge_nonce", challenge_nonce)
+                .field("old_ed25519_sig", old_ed25519_sig)
+                .field("old_mldsa65_sig", old_mldsa65_sig)
+                .field("new_ed25519_sig", new_ed25519_sig)
+                .field("new_mldsa65_sig", new_mldsa65_sig)
+                .finish(),
+            Self::Pong { ts_ms } => f.debug_struct("Pong").field("ts_ms", ts_ms).finish(),
+            Self::InventoryUpdated { repos } => f
+                .debug_struct("InventoryUpdated")
+                .field("repos", repos)
+                .finish(),
+            Self::AssignmentAck {
+                assignment_id,
+                lease_epoch,
+                slot_id,
+                ok,
+                error,
+                missing_base,
+            } => f
+                .debug_struct("AssignmentAck")
+                .field("assignment_id", assignment_id)
+                .field("lease_epoch", lease_epoch)
+                .field("slot_id", slot_id)
+                .field("ok", ok)
+                .field("error", error)
+                .field("missing_base", missing_base)
+                .finish(),
+            Self::SessionEvent {
+                assignment_id,
+                lease_epoch,
+                event_seq,
+                turn_seq,
+                event,
+            } => f
+                .debug_struct("SessionEvent")
+                .field("assignment_id", assignment_id)
+                .field("lease_epoch", lease_epoch)
+                .field("event_seq", event_seq)
+                .field("turn_seq", turn_seq)
+                .field("event", event)
+                .finish(),
+            Self::ControlToolsRequest {
+                call_id,
+                assignment_id,
+                lease_epoch,
+                disabled_namespaces,
+            } => f
+                .debug_struct("ControlToolsRequest")
+                .field("call_id", call_id)
+                .field("assignment_id", assignment_id)
+                .field("lease_epoch", lease_epoch)
+                .field("disabled_namespaces", disabled_namespaces)
+                .finish(),
+            Self::ControlCallRequest {
+                call_id,
+                assignment_id,
+                lease_epoch,
+                disabled_namespaces,
+                tool,
+                arguments,
+            } => f
+                .debug_struct("ControlCallRequest")
+                .field("call_id", call_id)
+                .field("assignment_id", assignment_id)
+                .field("lease_epoch", lease_epoch)
+                .field("disabled_namespaces", disabled_namespaces)
+                .field("tool", tool)
+                .field("arguments", arguments)
+                .finish(),
+            Self::RpcResult {
+                req_id,
+                ok,
+                value,
+                error,
+            } => f
+                .debug_struct("RpcResult")
+                .field("req_id", req_id)
+                .field("ok", ok)
+                .field("value", value)
+                .field("error", error)
+                .finish(),
+        }
+    }
 }

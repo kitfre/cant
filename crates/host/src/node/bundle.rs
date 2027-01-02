@@ -1,15 +1,22 @@
 //! Quarantined Git + colocated/non-colocated `jj` bundle creation, verification, and import.
 //!
 //! Security invariants:
-//! - Every `git` invocation passes `-c core.hooksPath=/dev/null` and explicit `--git-dir` with
-//!   sanitized config environment (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`).
+//! - Every `git` invocation passes `-c core.hooksPath=/dev/null`, `-c protocol.ext.allow=never`,
+//!   `-c core.fsmonitor=false`, `-c submodule.recurse=false`, `-c gc.auto=0`, explicit `--git-dir`,
+//!   sanitized config/protocol environment (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+//!   `GIT_NO_LAZY_FETCH=1`, `GIT_NO_REPLACE_OBJECTS=1`, `GIT_ALLOW_PROTOCOL=""` or `"file"` for
+//!   local quarantine fetches), and a bounded 60s subprocess timeout with process-group kill.
 //! - Untrusted bundles are verified in a private `0700` temporary bare quarantine repository
-//!   borrowing target objects read-only via `GIT_ALTERNATE_OBJECT_DIRECTORIES`. Hostile bundles
-//!   are rejected without writing a single byte into the target repository's `objects/`.
-//! - Landing bundles require: `byte_len <= max_bytes`, exact SHA-256, `bundle verify` with
-//!   `transfer.fsckObjects=true`, **exact single `HEAD` ref** equal to `expected_head` (zero tags
-//!   or extra refs), `git fsck --strict --no-dangling`, linear ancestry (`base_rev` ancestor of
-//!   `expected_head`, zero merges, `1..=MAX_LANDING_COMMITS`), and zero `.git`/`.jj`/unsafe paths.
+//!   (`--template=`) borrowing target objects read-only via `objects/info/alternates`. Hostile
+//!   bundles are rejected without writing a single byte into the target repository's `objects/`.
+//! - Object verification is strictly O(bundle): `bundle unbundle` runs `index-pack --strict` via
+//!   `transfer.fsckObjects=true` + `fetch.fsckObjects=true` + `receive.fsckObjects=true`, followed
+//!   by `verify-pack` on quarantine packs only (never scanning Hub's entire alternate object store).
+//! - Both landing and reverse bundles enforce `git cat-file -t <oid> == "commit"` (rejecting
+//!   annotated tags, trees, or blobs advertised as `HEAD`).
+//! - Landing bundles inspect `git diff-tree -r --root --no-commit-id --raw --no-abbrev --no-renames -z`
+//!   for every commit, rejecting gitlinks (`160000`), `.gitmodules`, `.git`, `.jj`, HFS+ ignorable
+//!   codepoint lookalikes, and unsafe paths.
 //! - Reverse delta bundles import ONLY into `refs/cant/bases/<base_rev>` and never mutate any
 //!   branch (`trunk`/`main`/`HEAD`) on the worker node.
 
@@ -17,10 +24,13 @@ use crate::pool::resolve_repo_git_dir;
 use aws_lc_rs::constant_time;
 use cant_protocol::pool::{Revision, Vcs};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, Command};
 
 /// Default hard cap on bundle size (64 MiB).
 pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
@@ -30,6 +40,15 @@ pub const MAX_LANDING_COMMITS: usize = 256;
 
 /// Maximum `have_tips` considered when creating a Hub -> Node reverse delta bundle.
 pub const MAX_NODE_TIPS: usize = 16;
+
+/// Bounded execution timeout for `git` / `jj` subprocesses.
+pub const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum stdout/stderr bytes drained from a single `git` / `jj` command (16 MiB).
+const MAX_SUBPROCESS_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+const ZERO_OID_SHA1: &str = "0000000000000000000000000000000000000000";
+const ZERO_OID_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 #[derive(Debug, thiserror::Error)]
 pub enum BundleError {
@@ -43,6 +62,8 @@ pub enum BundleError {
     Rejected(String),
     #[error("repository resolution failed: {0}")]
     Repo(String),
+    #[error("git/jj command timed out ({step})")]
+    Timeout { step: &'static str },
     #[error("git/jj command failed ({step}): {detail}")]
     Command { step: &'static str, detail: String },
     #[error("I/O error ({context}): {source}")]
@@ -78,6 +99,30 @@ fn validate_oid(rev: &Revision) -> Result<&str, BundleError> {
     }
 }
 
+fn zero_oid_for(oid: &str) -> &'static str {
+    if oid.len() == 64 {
+        ZERO_OID_SHA256
+    } else {
+        ZERO_OID_SHA1
+    }
+}
+
+/// Ensure a filesystem path passed as a positional CLI argument can never be parsed as a flag
+/// (never starts with `-`, valid UTF-8, no NUL).
+fn safe_path_arg(path: &Path) -> Result<String, BundleError> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| BundleError::Rejected("non-UTF-8 filesystem path".into()))?;
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(BundleError::Rejected("empty or NUL filesystem path".into()));
+    }
+    if raw.starts_with('-') {
+        Ok(format!("./{raw}"))
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
 fn make_private_tempdir(prefix: &str) -> Result<tempfile::TempDir, BundleError> {
     let dir = tempfile::Builder::new()
         .prefix(prefix)
@@ -99,26 +144,162 @@ fn make_private_tempdir(prefix: &str) -> Result<tempfile::TempDir, BundleError> 
     Ok(dir)
 }
 
-fn sanitized_git(git_dir: &Path, alternates: Option<&Path>) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_TERMINAL_PROMPT", "0")
+struct ChildGroup(Option<Child>);
+
+impl ChildGroup {
+    fn terminate(&mut self) -> Option<Child> {
+        let mut child = self.0.take()?;
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            // SAFETY: child was spawned as its own process group leader (`process_group(0)`).
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = child.start_kill();
+        let _ = &mut child;
+        Some(child)
+    }
+}
+
+impl Drop for ChildGroup {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.terminate() {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+    }
+}
+
+struct BoundedOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+async fn drain_bounded<R: tokio::io::AsyncRead + Unpin>(
+    pipe: R,
+    cap: u64,
+    step: &'static str,
+) -> Result<Vec<u8>, BundleError> {
+    let mut buf = Vec::new();
+    pipe.take(cap + 1)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|source| BundleError::Io {
+            context: step,
+            source,
+        })?;
+    if buf.len() as u64 > cap {
+        return Err(BundleError::Rejected(format!(
+            "subprocess output exceeded cap ({cap} bytes) during {step}"
+        )));
+    }
+    Ok(buf)
+}
+
+async fn run_bounded(
+    step: &'static str,
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<BoundedOutput, BundleError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().map_err(|source| BundleError::Io {
+        context: step,
+        source,
+    })?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let mut group = ChildGroup(Some(child));
+
+    let res = tokio::time::timeout(timeout, async {
+        let (out, err) = tokio::try_join!(
+            drain_bounded(stdout, MAX_SUBPROCESS_OUTPUT_BYTES, step),
+            drain_bounded(stderr, MAX_SUBPROCESS_OUTPUT_BYTES, step)
+        )?;
+        let status = group
+            .0
+            .as_mut()
+            .expect("child present")
+            .wait()
+            .await
+            .map_err(|source| BundleError::Io {
+                context: step,
+                source,
+            })?;
+        group.0 = None;
+        Ok::<BoundedOutput, BundleError>(BoundedOutput {
+            success: status.success(),
+            stdout: out,
+            stderr: err,
+        })
+    })
+    .await;
+
+    match res {
+        Ok(inner) => inner,
+        Err(_) => {
+            if let Some(mut child) = group.terminate() {
+                let _ = child.wait().await;
+            }
+            Err(BundleError::Timeout { step })
+        }
+    }
+}
+
+fn strip_git_env(cmd: &mut Command) {
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_TEMPLATE_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C");
+}
+
+fn sanitized_git(git_dir: &Path, alternates: Option<&Path>, allow_protocol: &str) -> Command {
+    let mut cmd = Command::new("git");
+    strip_git_env(&mut cmd);
+    cmd.env("GIT_ALLOW_PROTOCOL", allow_protocol);
     if let Some(alt) = alternates {
         cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt);
     }
-    cmd.arg("--git-dir")
-        .arg(git_dir)
-        .arg("-c")
-        .arg("core.hooksPath=/dev/null");
+    cmd.arg("--git-dir").arg(git_dir).args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "submodule.recurse=false",
+        "-c",
+        "gc.auto=0",
+    ]);
     cmd
 }
 
@@ -128,15 +309,10 @@ async fn run_git_checked(
     alternates: Option<&Path>,
     args: &[&str],
 ) -> Result<Vec<u8>, BundleError> {
-    let out = sanitized_git(git_dir, alternates)
-        .args(args)
-        .output()
-        .await
-        .map_err(|source| BundleError::Io {
-            context: step,
-            source,
-        })?;
-    if !out.status.success() {
+    let mut cmd = sanitized_git(git_dir, alternates, "");
+    cmd.args(args);
+    let out = run_bounded(step, &mut cmd, SUBPROCESS_TIMEOUT).await?;
+    if !out.success {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
@@ -145,44 +321,76 @@ async fn run_git_checked(
     Ok(out.stdout)
 }
 
+async fn run_git_file_fetch(
+    step: &'static str,
+    git_dir: &Path,
+    source_repo: &Path,
+    refspec: &str,
+) -> Result<(), BundleError> {
+    let source_canon = source_repo
+        .canonicalize()
+        .map_err(|source| BundleError::Io {
+            context: "canonicalize quarantine repo",
+            source,
+        })?;
+    let source_arg = safe_path_arg(&source_canon)?;
+    let mut cmd = sanitized_git(git_dir, None, "file");
+    cmd.args([
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.file.allow=always",
+        "-c",
+        "transfer.fsckObjects=true",
+        "-c",
+        "fetch.fsckObjects=true",
+        "fetch",
+        "--no-tags",
+        "--",
+        &source_arg,
+        refspec,
+    ]);
+    let out = run_bounded(step, &mut cmd, SUBPROCESS_TIMEOUT).await?;
+    if !out.success {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(BundleError::Command { step, detail });
+    }
+    Ok(())
+}
+
 async fn run_git_status(
     step: &'static str,
     git_dir: &Path,
     alternates: Option<&Path>,
     args: &[&str],
 ) -> Result<bool, BundleError> {
-    let out = sanitized_git(git_dir, alternates)
-        .args(args)
-        .output()
-        .await
-        .map_err(|source| BundleError::Io {
-            context: step,
-            source,
-        })?;
-    Ok(out.status.success())
+    let mut cmd = sanitized_git(git_dir, alternates, "");
+    cmd.args(args);
+    let out = run_bounded(step, &mut cmd, SUBPROCESS_TIMEOUT).await?;
+    Ok(out.success)
 }
 
 async fn init_quarantine_bare(
     quarantine_dir: &Path,
     borrow_git_dir: &Path,
 ) -> Result<PathBuf, BundleError> {
-    let out = Command::new("git")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("LC_ALL", "C")
-        .args(["init", "--bare", "-q"])
-        .arg(quarantine_dir)
-        .output()
-        .await
-        .map_err(|source| BundleError::Io {
-            context: "git init --bare quarantine",
-            source,
-        })?;
-    if !out.status.success() {
+    let q_arg = safe_path_arg(quarantine_dir)?;
+    let mut cmd = Command::new("git");
+    strip_git_env(&mut cmd);
+    cmd.env("GIT_ALLOW_PROTOCOL", "").args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "init",
+        "--bare",
+        "--template=",
+        "-q",
+        "--",
+        &q_arg,
+    ]);
+    let out = run_bounded("git init --bare quarantine", &mut cmd, SUBPROCESS_TIMEOUT).await?;
+    if !out.success {
         return Err(BundleError::Command {
             step: "git init --bare quarantine",
             detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
@@ -200,8 +408,7 @@ async fn init_quarantine_bare(
     // prerequisite parent commits without ever writing into the target repository's objects/.
     let alt_path = quarantine_dir.join("objects/info/alternates");
     let alt_line = format!(
-        "{}
-",
+        "{}\n",
         alternates
             .to_str()
             .ok_or_else(|| BundleError::Repo("non-UTF-8 objects directory path".into()))?
@@ -213,12 +420,25 @@ async fn init_quarantine_bare(
     Ok(alternates)
 }
 
+/// Open `path` without following symlinks or blocking on FIFOs, `fstat` the open fd to confirm it
+/// is a regular file within `max_bytes`, and compute its exact byte length and SHA-256 digest.
 fn hash_and_measure_file(path: &Path, max_bytes: u64) -> Result<(u64, [u8; 32]), BundleError> {
-    let meta = fs::symlink_metadata(path).map_err(|source| BundleError::Io {
-        context: "stat bundle file",
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path).map_err(|source| BundleError::Io {
+        context: "open bundle file",
         source,
     })?;
-    if !meta.file_type().is_file() {
+    let meta = file.metadata().map_err(|source| BundleError::Io {
+        context: "fstat bundle file",
+        source,
+    })?;
+    if !meta.is_file() {
         return Err(BundleError::Rejected(
             "bundle path is not a regular file".into(),
         ));
@@ -230,10 +450,6 @@ fn hash_and_measure_file(path: &Path, max_bytes: u64) -> Result<(u64, [u8; 32]),
             max_bytes
         )));
     }
-    let mut file = File::open(path).map_err(|source| BundleError::Io {
-        context: "open bundle file",
-        source,
-    })?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
@@ -294,7 +510,82 @@ fn parse_single_head_bundle_list(raw: &[u8], expected_head: &str) -> Result<(), 
     Ok(())
 }
 
-/// Reject `.git`, `.jj`, dot/dotdot, leading `/`, NUL bytes, or Windows/HFS+ `.git` lookalikes.
+/// Verify only the newly unpacked pack(s) inside `quarantine_dir/objects/pack` in O(bundle) time
+/// (never scanning Hub's alternate object store).
+async fn verify_quarantine_packs(
+    quarantine_dir: &Path,
+    alternates: &Path,
+) -> Result<(), BundleError> {
+    let pack_dir = quarantine_dir.join("objects/pack");
+    if !pack_dir.is_dir() {
+        return Ok(());
+    }
+    let mut pack_paths = Vec::new();
+    let entries = fs::read_dir(&pack_dir).map_err(|source| BundleError::Io {
+        context: "read quarantine pack dir",
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| BundleError::Io {
+            context: "read quarantine pack entry",
+            source,
+        })?;
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("pack") {
+            pack_paths.push(p);
+        }
+    }
+    for pack in pack_paths {
+        let arg = safe_path_arg(&pack)?;
+        run_git_checked(
+            "git verify-pack",
+            quarantine_dir,
+            Some(alternates),
+            &["verify-pack", "--", &arg],
+        )
+        .await
+        .map_err(|e| BundleError::Rejected(format!("quarantine pack verification failed: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Ensure `oid` resolves specifically to a `"commit"` object (never an annotated tag, tree, or blob).
+async fn ensure_object_is_commit(
+    quarantine_dir: &Path,
+    alternates: &Path,
+    oid: &str,
+) -> Result<(), BundleError> {
+    let out = run_git_checked(
+        "git cat-file -t",
+        quarantine_dir,
+        Some(alternates),
+        &["cat-file", "-t", "--", oid],
+    )
+    .await
+    .map_err(|e| BundleError::Rejected(format!("unable to inspect target object {oid}: {e}")))?;
+    let kind = String::from_utf8_lossy(&out).trim().to_owned();
+    if kind != "commit" {
+        return Err(BundleError::Rejected(format!(
+            "bundle HEAD object {oid} has type '{kind}', expected 'commit'"
+        )));
+    }
+    Ok(())
+}
+
+fn is_hfs_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Reject `.git`, `.jj`, `.gitmodules`, dot/dotdot, leading `/`, NUL bytes, or Windows/HFS+ lookalikes.
 fn validate_tree_path(raw_path: &[u8]) -> Result<(), BundleError> {
     if raw_path.is_empty() || raw_path.contains(&0) {
         return Err(BundleError::Rejected("empty or NUL path in commit".into()));
@@ -312,20 +603,71 @@ fn validate_tree_path(raw_path: &[u8]) -> Result<(), BundleError> {
                 "unsafe path component '{comp}' in '{s}'"
             )));
         }
-        // Strip trailing dots/spaces (Windows normalization) and zero-width HFS+ ignorable chars.
-        let cleaned: String = comp
-            .chars()
-            .filter(|c| !matches!(c, '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}'))
-            .collect();
+        let cleaned: String = comp.chars().filter(|&c| !is_hfs_ignorable(c)).collect();
         let trimmed = cleaned.trim_end_matches(['.', ' ']);
         if trimmed.eq_ignore_ascii_case(".git")
             || trimmed.eq_ignore_ascii_case(".jj")
+            || trimmed.eq_ignore_ascii_case(".gitmodules")
             || trimmed.to_ascii_lowercase().starts_with("git~")
         {
             return Err(BundleError::Rejected(format!(
                 "forbidden VCS metadata path component '{comp}' in '{s}'"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Parse `git diff-tree -r --root --no-commit-id --raw --no-abbrev --no-renames -z <commit>`
+/// output, rejecting `160000` gitlink modes (old or new) as well as forbidden/unsafe paths.
+fn validate_diff_tree_raw_z(raw: &[u8]) -> Result<(), BundleError> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let mut fields = raw.split(|&b| b == 0);
+    while let Some(meta_bytes) = fields.next() {
+        if meta_bytes.is_empty() {
+            // Trailing NUL at end of output.
+            if fields.next().is_none() {
+                break;
+            }
+            return Err(BundleError::Rejected(
+                "unexpected empty entry in diff-tree --raw -z output".into(),
+            ));
+        }
+        let meta = std::str::from_utf8(meta_bytes)
+            .map_err(|_| BundleError::Rejected("non-UTF-8 diff-tree metadata".into()))?;
+        let rest = meta.strip_prefix(':').ok_or_else(|| {
+            BundleError::Rejected(format!("malformed diff-tree --raw header '{meta}'"))
+        })?;
+        let mut parts = rest.split_ascii_whitespace();
+        let old_mode = parts
+            .next()
+            .ok_or_else(|| BundleError::Rejected("missing old mode in diff-tree".into()))?;
+        let new_mode = parts
+            .next()
+            .ok_or_else(|| BundleError::Rejected("missing new mode in diff-tree".into()))?;
+        let _old_oid = parts
+            .next()
+            .ok_or_else(|| BundleError::Rejected("missing old oid in diff-tree".into()))?;
+        let _new_oid = parts
+            .next()
+            .ok_or_else(|| BundleError::Rejected("missing new oid in diff-tree".into()))?;
+        let _status = parts
+            .next()
+            .ok_or_else(|| BundleError::Rejected("missing status in diff-tree".into()))?;
+
+        if old_mode == "160000" || new_mode == "160000" {
+            return Err(BundleError::Rejected(
+                "gitlink/submodule entries (mode 160000) are not permitted in landing bundles"
+                    .into(),
+            ));
+        }
+
+        let path_bytes = fields.next().ok_or_else(|| {
+            BundleError::Rejected("truncated path entry in diff-tree --raw -z output".into())
+        })?;
+        validate_tree_path(path_bytes)?;
     }
     Ok(())
 }
@@ -375,7 +717,7 @@ async fn check_commit_chain_paths(
         ));
     }
 
-    // Inspect EVERY commit's diff-tree for forbidden `.git`/`.jj`/unsafe paths.
+    // Inspect EVERY commit's raw diff-tree (modes + paths) for gitlinks, .gitmodules, .git, .jj.
     for commit in &commits {
         let diff_out = run_git_checked(
             "git diff-tree",
@@ -386,56 +728,70 @@ async fn check_commit_chain_paths(
                 "-r",
                 "--root",
                 "--no-commit-id",
-                "--name-only",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
                 "-z",
                 commit,
             ],
         )
         .await?;
-        for path_bytes in diff_out.split(|&b| b == 0).filter(|p| !p.is_empty()) {
-            validate_tree_path(path_bytes)?;
-        }
+        validate_diff_tree_raw_z(&diff_out)?;
     }
 
     Ok(commits.len() as u32)
 }
 
+fn sanitized_jj(repo_path: &Path, jj_home: &Path) -> Command {
+    let mut cmd = Command::new("jj");
+    strip_git_env(&mut cmd);
+    cmd.current_dir(repo_path)
+        .env("JJ_CONFIG", "/dev/null")
+        .env("HOME", jj_home)
+        .env("XDG_CONFIG_HOME", jj_home.join("config"))
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args([
+            "--no-pager",
+            "--color=never",
+            "--config",
+            "signing.behavior='drop'",
+            "--ignore-working-copy",
+        ]);
+    cmd
+}
+
 async fn import_into_jj(repo_path: &Path, git_dir: &Path, oid: &str) -> Result<(), BundleError> {
     // `jj git import` discovers commits reachable from refs/heads/* or refs/remotes/* (not refs/cant/*).
-    // Point a short-lived temporary branch ref, run `jj --ignore-working-copy git import`, then clean
-    // up the temporary ref + bookmark so `jj` retains the commit cleanly without polluting branches.
-    let tmp_branch = format!("cant-import-{}", &oid[..12]);
+    // Use a unique per-invocation ref created with zero-OID CAS so concurrent imports never collide
+    // or clobber an existing branch, and isolate `jj` config/HOME mirroring `pool/vcs.rs`.
+    let tmp_branch = format!("cant-import-{}", uuid::Uuid::new_v4().simple());
     let tmp_ref = format!("refs/heads/{tmp_branch}");
+    let zero_oid = zero_oid_for(oid);
+    let jj_home = make_private_tempdir("cant-jj-home-")?;
 
     run_git_checked(
         "git update-ref temp jj import",
         git_dir,
         None,
-        &["update-ref", &tmp_ref, oid],
+        &["update-ref", &tmp_ref, oid, zero_oid],
     )
     .await?;
 
-    let import_out = Command::new("jj")
-        .current_dir(repo_path)
-        .env("LC_ALL", "C")
-        .args(["--ignore-working-copy", "git", "import"])
-        .output()
-        .await;
+    let mut import_cmd = sanitized_jj(repo_path, jj_home.path());
+    import_cmd.args(["git", "import"]);
+    let import_res = run_bounded("jj git import", &mut import_cmd, SUBPROCESS_TIMEOUT).await;
 
-    // Always clean up the temporary ref even if `jj git import` failed.
+    // Always clean up the temporary ref with expected-old CAS even if `jj git import` failed.
     let _ = run_git_checked(
         "git update-ref -d temp jj import",
         git_dir,
         None,
-        &["update-ref", "-d", &tmp_ref],
+        &["update-ref", "-d", &tmp_ref, oid],
     )
     .await;
 
-    let import_out = import_out.map_err(|source| BundleError::Io {
-        context: "jj git import",
-        source,
-    })?;
-    if !import_out.status.success() {
+    let import_out = import_res?;
+    if !import_out.success {
         return Err(BundleError::Command {
             step: "jj git import",
             detail: String::from_utf8_lossy(&import_out.stderr)
@@ -445,12 +801,9 @@ async fn import_into_jj(repo_path: &Path, git_dir: &Path, oid: &str) -> Result<(
     }
 
     // Forget the temporary bookmark inside jj so it leaves zero bookmark clutter while keeping the commit.
-    let _ = Command::new("jj")
-        .current_dir(repo_path)
-        .env("LC_ALL", "C")
-        .args(["--ignore-working-copy", "bookmark", "forget", &tmp_branch])
-        .output()
-        .await;
+    let mut forget_cmd = sanitized_jj(repo_path, jj_home.path());
+    forget_cmd.args(["bookmark", "forget", &tmp_branch]);
+    let _ = run_bounded("jj bookmark forget", &mut forget_cmd, SUBPROCESS_TIMEOUT).await;
 
     Ok(())
 }
@@ -532,14 +885,12 @@ pub async fn create_landing_bundle(
     .await?;
 
     let exclude = format!("^{base_oid}");
-    let out_str = out_path
-        .to_str()
-        .ok_or_else(|| BundleError::Rejected("non-UTF-8 output bundle path".into()))?;
+    let out_str = safe_path_arg(out_path)?;
     run_git_checked(
         "git bundle create",
         stage.path(),
         Some(&alternates),
-        &["bundle", "create", out_str, "HEAD", &exclude],
+        &["bundle", "create", &out_str, "HEAD", &exclude],
     )
     .await?;
 
@@ -573,15 +924,19 @@ pub async fn verify_and_import_landing_bundle(
     let hub_git_dir = resolve_repo_git_dir(hub_repo_path, hub_vcs)
         .map_err(|e| BundleError::Repo(e.to_string()))?;
 
-    // 1. Check file size cap and exact SHA-256 before handing bytes to Git.
+    // 1. Check file size cap and exact SHA-256 (O_NOFOLLOW | O_NONBLOCK + fstat) before Git touches it.
     let (_byte_len, actual_sha256) = hash_and_measure_file(bundle_path, max_bytes)?;
     if constant_time::verify_slices_are_equal(&actual_sha256, expected_sha256).is_err() {
         return Err(BundleError::Sha256Mismatch);
     }
 
-    let bundle_str = bundle_path
-        .to_str()
-        .ok_or_else(|| BundleError::Rejected("non-UTF-8 bundle path".into()))?;
+    let bundle_canon = bundle_path
+        .canonicalize()
+        .map_err(|source| BundleError::Io {
+            context: "canonicalize bundle path",
+            source,
+        })?;
+    let bundle_str = safe_path_arg(&bundle_canon)?;
 
     // 2. Create private 0700 quarantine bare repo borrowing Hub objects read-only.
     let quarantine = make_private_tempdir("cant-bundle-quarantine-")?;
@@ -595,9 +950,12 @@ pub async fn verify_and_import_landing_bundle(
         &[
             "-c",
             "transfer.fsckObjects=true",
+            "-c",
+            "fetch.fsckObjects=true",
             "bundle",
             "verify",
-            bundle_str,
+            "--",
+            &bundle_str,
         ],
     )
     .await
@@ -608,12 +966,13 @@ pub async fn verify_and_import_landing_bundle(
         "git bundle list-heads",
         quarantine.path(),
         Some(&alternates),
-        &["bundle", "list-heads", bundle_str],
+        &["bundle", "list-heads", &bundle_str],
     )
     .await?;
     parse_single_head_bundle_list(&heads_out, head_oid)?;
 
-    // 5. Unbundle into quarantine with strict fsck, verify ancestry/linearity/count/paths.
+    // 5. Unbundle into quarantine with strict O(bundle) fsck (`index-pack --strict` via fsckObjects),
+    // verify quarantine packs, verify HEAD is a commit (not tag/tree/blob), and inspect ancestry/paths.
     run_git_checked(
         "git bundle unbundle",
         quarantine.path(),
@@ -622,14 +981,19 @@ pub async fn verify_and_import_landing_bundle(
             "-c",
             "transfer.fsckObjects=true",
             "-c",
+            "fetch.fsckObjects=true",
+            "-c",
             "receive.fsckObjects=true",
             "bundle",
             "unbundle",
-            bundle_str,
+            &bundle_str,
         ],
     )
     .await
     .map_err(|e| BundleError::Rejected(format!("bundle unbundle failed: {e}")))?;
+
+    verify_quarantine_packs(quarantine.path(), &alternates).await?;
+    ensure_object_is_commit(quarantine.path(), &alternates, head_oid).await?;
 
     run_git_checked(
         "git update-ref quarantine HEAD",
@@ -638,15 +1002,6 @@ pub async fn verify_and_import_landing_bundle(
         &["update-ref", "--no-deref", "HEAD", head_oid],
     )
     .await?;
-
-    run_git_checked(
-        "git fsck --strict",
-        quarantine.path(),
-        Some(&alternates),
-        &["fsck", "--strict", "--no-dangling"],
-    )
-    .await
-    .map_err(|e| BundleError::Rejected(format!("git fsck failed: {e}")))?;
 
     if !run_git_status(
         "git merge-base --is-ancestor",
@@ -666,23 +1021,12 @@ pub async fn verify_and_import_landing_bundle(
 
     // 6. All quarantine checks passed! Import verified chain from quarantine into Hub's git_dir.
     let imported_ref = format!("refs/cant/landing/{head_oid}");
-    let quarantine_str = quarantine
-        .path()
-        .to_str()
-        .ok_or_else(|| BundleError::Rejected("non-UTF-8 quarantine path".into()))?;
     let refspec = format!("HEAD:{imported_ref}");
-    run_git_checked(
+    run_git_file_fetch(
         "git fetch from quarantine",
         &hub_git_dir,
-        None,
-        &[
-            "-c",
-            "transfer.fsckObjects=true",
-            "fetch",
-            "--no-tags",
-            quarantine_str,
-            &refspec,
-        ],
+        quarantine.path(),
+        &refspec,
     )
     .await?;
 
@@ -766,10 +1110,8 @@ pub async fn create_reverse_delta_bundle(
     )
     .await?;
 
-    let out_str = out_path
-        .to_str()
-        .ok_or_else(|| BundleError::Rejected("non-UTF-8 output bundle path".into()))?;
-    let mut args: Vec<&str> = vec!["bundle", "create", out_str, "HEAD"];
+    let out_str = safe_path_arg(out_path)?;
+    let mut args: Vec<&str> = vec!["bundle", "create", &out_str, "HEAD"];
     for ex in &known_excludes {
         args.push(ex.as_str());
     }
@@ -813,9 +1155,13 @@ pub async fn verify_and_import_reverse_bundle(
         return Err(BundleError::Sha256Mismatch);
     }
 
-    let bundle_str = bundle_path
-        .to_str()
-        .ok_or_else(|| BundleError::Rejected("non-UTF-8 bundle path".into()))?;
+    let bundle_canon = bundle_path
+        .canonicalize()
+        .map_err(|source| BundleError::Io {
+            context: "canonicalize reverse bundle path",
+            source,
+        })?;
+    let bundle_str = safe_path_arg(&bundle_canon)?;
 
     let quarantine = make_private_tempdir("cant-reverse-quarantine-")?;
     let alternates = init_quarantine_bare(quarantine.path(), &node_git_dir).await?;
@@ -827,9 +1173,12 @@ pub async fn verify_and_import_reverse_bundle(
         &[
             "-c",
             "transfer.fsckObjects=true",
+            "-c",
+            "fetch.fsckObjects=true",
             "bundle",
             "verify",
-            bundle_str,
+            "--",
+            &bundle_str,
         ],
     )
     .await
@@ -839,7 +1188,7 @@ pub async fn verify_and_import_reverse_bundle(
         "git bundle list-heads reverse",
         quarantine.path(),
         Some(&alternates),
-        &["bundle", "list-heads", bundle_str],
+        &["bundle", "list-heads", &bundle_str],
     )
     .await?;
     parse_single_head_bundle_list(&heads_out, base_oid)?;
@@ -852,14 +1201,19 @@ pub async fn verify_and_import_reverse_bundle(
             "-c",
             "transfer.fsckObjects=true",
             "-c",
+            "fetch.fsckObjects=true",
+            "-c",
             "receive.fsckObjects=true",
             "bundle",
             "unbundle",
-            bundle_str,
+            &bundle_str,
         ],
     )
     .await
     .map_err(|e| BundleError::Rejected(format!("reverse bundle unbundle failed: {e}")))?;
+
+    verify_quarantine_packs(quarantine.path(), &alternates).await?;
+    ensure_object_is_commit(quarantine.path(), &alternates, base_oid).await?;
 
     run_git_checked(
         "git update-ref quarantine HEAD reverse",
@@ -869,33 +1223,13 @@ pub async fn verify_and_import_reverse_bundle(
     )
     .await?;
 
-    run_git_checked(
-        "git fsck --strict reverse",
-        quarantine.path(),
-        Some(&alternates),
-        &["fsck", "--strict", "--no-dangling"],
-    )
-    .await
-    .map_err(|e| BundleError::Rejected(format!("reverse bundle fsck failed: {e}")))?;
-
     let isolated_ref = format!("refs/cant/bases/{base_oid}");
-    let quarantine_str = quarantine
-        .path()
-        .to_str()
-        .ok_or_else(|| BundleError::Rejected("non-UTF-8 quarantine path".into()))?;
     let refspec = format!("HEAD:{isolated_ref}");
-    run_git_checked(
+    run_git_file_fetch(
         "git fetch reverse into isolated ref",
         &node_git_dir,
-        None,
-        &[
-            "-c",
-            "transfer.fsckObjects=true",
-            "fetch",
-            "--no-tags",
-            quarantine_str,
-            &refspec,
-        ],
+        quarantine.path(),
+        &refspec,
     )
     .await?;
 
@@ -910,6 +1244,7 @@ pub async fn verify_and_import_reverse_bundle(
 mod tests {
     use super::*;
     use crate::pool::root_commit_oids;
+    use std::io::Write as _;
     use std::process::Command as StdCommand;
 
     fn git_sync(dir: &Path, args: &[&str]) -> String {
@@ -960,12 +1295,6 @@ mod tests {
     }
 
     fn object_count(git_dir: &Path) -> usize {
-        let out = StdCommand::new("git")
-            .arg("--git-dir")
-            .arg(git_dir)
-            .args(["rev-list", "--all", "--objects"])
-            .output()
-            .unwrap();
         let loose_and_packed = StdCommand::new("git")
             .arg("--git-dir")
             .arg(git_dir)
@@ -982,8 +1311,71 @@ mod tests {
                 total += v.trim().parse::<usize>().unwrap_or(0);
             }
         }
-        let _ = out;
         total
+    }
+
+    fn mktree_with_line(dir: &Path, line: &str) -> String {
+        let mut child = StdCommand::new("git")
+            .current_dir(dir)
+            .args(["mktree"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.as_mut().unwrap(), "{line}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Craft a synthetic git bundle v2 whose header advertises a single `HEAD` pointing at
+    /// `target_oid` (which may be a tag, blob, or tree!) packed via `git pack-objects`.
+    fn craft_raw_object_bundle(
+        repo_dir: &Path,
+        target_oid: &str,
+        prereq_oid: Option<&str>,
+        out_path: &Path,
+    ) {
+        let mut pack_child = StdCommand::new("git")
+            .current_dir(repo_dir)
+            .args(["pack-objects", "--stdout", "-q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(pack_child.stdin.as_mut().unwrap(), "{target_oid}").unwrap();
+        let pack_out = pack_child.wait_with_output().unwrap();
+        assert!(pack_out.status.success());
+
+        let mut bundle = Vec::new();
+        bundle.extend_from_slice(b"# v2 git bundle\n");
+        if let Some(pre) = prereq_oid {
+            bundle.extend_from_slice(format!("-{pre} prereq\n").as_bytes());
+        }
+        bundle.extend_from_slice(format!("{target_oid} HEAD\n\n").as_bytes());
+        bundle.extend_from_slice(&pack_out.stdout);
+        fs::write(out_path, bundle).unwrap();
+    }
+
+    #[test]
+    fn hfs_ignorable_codepoints_and_gitmodules_are_rejected() {
+        for bad in [
+            ".git/config",
+            ".GIT/hooks/post-checkout",
+            ".\u{200B}git/config",
+            ".\u{2060}jj/config",
+            ".\u{00AD}jj/repo",
+            ".\u{034F}git/HEAD",
+            ".gitmodules",
+            "sub/.GITMODULES",
+            "sub/.\u{200B}gitmodules",
+        ] {
+            assert!(
+                validate_tree_path(bad.as_bytes()).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(validate_tree_path(b"src/lib.rs").is_ok());
     }
 
     #[tokio::test]
@@ -1073,7 +1465,30 @@ mod tests {
         ));
         assert_eq!(object_count(&hub_git), before_objs);
 
-        // Hostile 4: extra ref / tag in bundle -> rejected, Hub objects untouched.
+        // Hostile 4: corrupt pack object inside bundle (with matching bundle SHA-256!) -> rejected.
+        let corrupt_bundle = tmp.path().join("corrupt.bundle");
+        let mut corrupt_bytes = fs::read(&art.path).unwrap();
+        let idx = corrupt_bytes.len() - 25;
+        corrupt_bytes[idx] ^= 0xff;
+        fs::write(&corrupt_bundle, &corrupt_bytes).unwrap();
+        let (_, corrupt_sha) =
+            hash_and_measure_file(&corrupt_bundle, DEFAULT_MAX_BUNDLE_BYTES).unwrap();
+        assert!(matches!(
+            verify_and_import_landing_bundle(
+                &hub,
+                Vcs::Git,
+                &corrupt_bundle,
+                &corrupt_sha,
+                &base_rev,
+                &head_rev,
+                DEFAULT_MAX_BUNDLE_BYTES,
+            )
+            .await,
+            Err(BundleError::Rejected(_))
+        ));
+        assert_eq!(object_count(&hub_git), before_objs);
+
+        // Hostile 5: extra ref / tag in bundle -> rejected, Hub objects untouched.
         git_sync(&node, &["tag", "sneaky-tag", "HEAD"]);
         let tag_bundle = tmp.path().join("extra-ref.bundle");
         git_sync(
@@ -1103,7 +1518,28 @@ mod tests {
         ));
         assert_eq!(object_count(&hub_git), before_objs);
 
-        // Hostile 5: merge commit bundle -> rejected, Hub objects untouched.
+        // Hostile 6: annotated tag advertised as HEAD -> rejected by cat-file -t == "commit".
+        git_sync(&node, &["tag", "-a", "ann-tag", "-m", "annotated", "HEAD"]);
+        let ann_tag_oid = Revision(git_sync(&node, &["rev-parse", "refs/tags/ann-tag"]));
+        let ann_bundle = tmp.path().join("ann-tag-head.bundle");
+        craft_raw_object_bundle(&node, &ann_tag_oid.0, Some(&base_rev.0), &ann_bundle);
+        let (_, ann_sha) = hash_and_measure_file(&ann_bundle, DEFAULT_MAX_BUNDLE_BYTES).unwrap();
+        assert!(matches!(
+            verify_and_import_landing_bundle(
+                &hub,
+                Vcs::Git,
+                &ann_bundle,
+                &ann_sha,
+                &base_rev,
+                &ann_tag_oid,
+                DEFAULT_MAX_BUNDLE_BYTES,
+            )
+            .await,
+            Err(BundleError::Rejected(_))
+        ));
+        assert_eq!(object_count(&hub_git), before_objs);
+
+        // Hostile 7: merge commit bundle -> rejected, Hub objects untouched.
         let merge_node = tmp.path().join("merge-node");
         git_sync(
             tmp.path(),
@@ -1155,7 +1591,7 @@ mod tests {
         ));
         assert_eq!(object_count(&hub_git), before_objs);
 
-        // Hostile 6: `.git` path injection in tree -> rejected, Hub objects untouched.
+        // Hostile 8: `.git` path injection in tree -> rejected, Hub objects untouched.
         let evil_node = tmp.path().join("evil-node");
         git_sync(
             tmp.path(),
@@ -1167,42 +1603,8 @@ mod tests {
             ],
         );
         let blob_oid = git_sync(&evil_node, &["hash-object", "-w", "--stdin"]);
-        let inner_tree = {
-            let mut child = StdCommand::new("git")
-                .current_dir(&evil_node)
-                .args(["mktree"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            use std::io::Write as _;
-            writeln!(
-                child.stdin.as_mut().unwrap(),
-                "100644 blob {blob_oid}\tconfig"
-            )
-            .unwrap();
-            let out = child.wait_with_output().unwrap();
-            assert!(out.status.success());
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-        let outer_tree = {
-            let mut child = StdCommand::new("git")
-                .current_dir(&evil_node)
-                .args(["mktree"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            use std::io::Write as _;
-            writeln!(
-                child.stdin.as_mut().unwrap(),
-                "040000 tree {inner_tree}\t.GIT"
-            )
-            .unwrap();
-            let out = child.wait_with_output().unwrap();
-            assert!(out.status.success());
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
+        let inner_tree = mktree_with_line(&evil_node, &format!("100644 blob {blob_oid}\tconfig"));
+        let outer_tree = mktree_with_line(&evil_node, &format!("040000 tree {inner_tree}\t.GIT"));
         let evil_commit = Revision(git_sync(
             &evil_node,
             &[
@@ -1238,6 +1640,96 @@ mod tests {
                 &evil_sha,
                 &base_rev,
                 &evil_commit,
+                DEFAULT_MAX_BUNDLE_BYTES,
+            )
+            .await,
+            Err(BundleError::Rejected(_))
+        ));
+        assert_eq!(object_count(&hub_git), before_objs);
+
+        // Hostile 9: `160000` gitlink/submodule entry -> rejected, Hub objects untouched.
+        let gitlink_tree =
+            mktree_with_line(&evil_node, &format!("160000 commit {}\tsubmod", base_rev.0));
+        let gitlink_commit = Revision(git_sync(
+            &evil_node,
+            &[
+                "commit-tree",
+                &gitlink_tree,
+                "-p",
+                &base_rev.0,
+                "-m",
+                "sneaky gitlink",
+            ],
+        ));
+        git_sync(
+            &evil_node,
+            &["update-ref", "--no-deref", "HEAD", &gitlink_commit.0],
+        );
+        let gitlink_bundle = tmp.path().join("gitlink.bundle");
+        git_sync(
+            &evil_node,
+            &[
+                "bundle",
+                "create",
+                gitlink_bundle.to_str().unwrap(),
+                "HEAD",
+                &format!("^{}", base_rev.0),
+            ],
+        );
+        let (_, gitlink_sha) =
+            hash_and_measure_file(&gitlink_bundle, DEFAULT_MAX_BUNDLE_BYTES).unwrap();
+        assert!(matches!(
+            verify_and_import_landing_bundle(
+                &hub,
+                Vcs::Git,
+                &gitlink_bundle,
+                &gitlink_sha,
+                &base_rev,
+                &gitlink_commit,
+                DEFAULT_MAX_BUNDLE_BYTES,
+            )
+            .await,
+            Err(BundleError::Rejected(_))
+        ));
+        assert_eq!(object_count(&hub_git), before_objs);
+
+        // Hostile 10: `.gitmodules` file -> rejected, Hub objects untouched.
+        let gm_tree = mktree_with_line(&evil_node, &format!("100644 blob {blob_oid}\t.gitmodules"));
+        let gm_commit = Revision(git_sync(
+            &evil_node,
+            &[
+                "commit-tree",
+                &gm_tree,
+                "-p",
+                &base_rev.0,
+                "-m",
+                "sneaky gitmodules",
+            ],
+        ));
+        git_sync(
+            &evil_node,
+            &["update-ref", "--no-deref", "HEAD", &gm_commit.0],
+        );
+        let gm_bundle = tmp.path().join("gitmodules.bundle");
+        git_sync(
+            &evil_node,
+            &[
+                "bundle",
+                "create",
+                gm_bundle.to_str().unwrap(),
+                "HEAD",
+                &format!("^{}", base_rev.0),
+            ],
+        );
+        let (_, gm_sha) = hash_and_measure_file(&gm_bundle, DEFAULT_MAX_BUNDLE_BYTES).unwrap();
+        assert!(matches!(
+            verify_and_import_landing_bundle(
+                &hub,
+                Vcs::Git,
+                &gm_bundle,
+                &gm_sha,
+                &base_rev,
+                &gm_commit,
                 DEFAULT_MAX_BUNDLE_BYTES,
             )
             .await,
@@ -1419,7 +1911,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reverse_delta_bundle_plain_git_preserves_node_trunk() {
+    async fn reverse_delta_bundle_plain_git_preserves_node_trunk_and_rejects_non_commit_head() {
         let tmp = tempfile::tempdir().unwrap();
         let hub = tmp.path().join("hub");
         let node = tmp.path().join("node");
@@ -1429,8 +1921,41 @@ mod tests {
             tmp.path(),
             &["clone", "-q", hub.to_str().unwrap(), node.to_str().unwrap()],
         );
+        let node_git = resolve_repo_git_dir(&node, Vcs::Git).unwrap();
+        let node_objs_before = object_count(&node_git);
 
-        // Hub creates an unpushed local commit.
+        // Hostile reverse bundle advertising a raw blob OID as HEAD -> rejected, Node objects untouched.
+        let raw_blob_oid = {
+            let mut child = StdCommand::new("git")
+                .current_dir(&hub)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(child.stdin.as_mut().unwrap(), "not a commit").unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            Revision(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let blob_bundle = tmp.path().join("blob-head.bundle");
+        craft_raw_object_bundle(&hub, &raw_blob_oid.0, None, &blob_bundle);
+        let (_, blob_sha) = hash_and_measure_file(&blob_bundle, DEFAULT_MAX_BUNDLE_BYTES).unwrap();
+        assert!(matches!(
+            verify_and_import_reverse_bundle(
+                &node,
+                Vcs::Git,
+                &blob_bundle,
+                &blob_sha,
+                &raw_blob_oid,
+                DEFAULT_MAX_BUNDLE_BYTES,
+            )
+            .await,
+            Err(BundleError::Rejected(_))
+        ));
+        assert_eq!(object_count(&node_git), node_objs_before);
+
+        // Valid reverse delta bundle: Hub creates an unpushed local commit.
         fs::write(hub.join("hub_local.txt"), "unpushed on hub\n").unwrap();
         git_sync(&hub, &["add", "hub_local.txt"]);
         git_sync(&hub, &["commit", "-q", "-m", "hub unpushed"]);

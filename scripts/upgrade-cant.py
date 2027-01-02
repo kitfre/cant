@@ -166,7 +166,7 @@ def admit(work):
     uri = (data / "cant.db").as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         version, = db.execute("PRAGMA user_version").fetchone()
-        require(29 <= version <= 31, f"unexpected schema version {version}")
+        require(29 <= version <= 33, f"unexpected schema version {version}")
         require(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "database quick_check failed")
         require(not db.execute("PRAGMA foreign_key_check").fetchall(), "database foreign_key_check failed")
         for phase, n in db.execute("SELECT phase, count(*) FROM repl_checkpoints GROUP BY phase"):

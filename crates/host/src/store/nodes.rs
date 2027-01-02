@@ -144,7 +144,9 @@ fn decode_node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRecord> {
     let last_seen_ms: i64 = row.get(10)?;
     let revoked_at_ms: Option<i64> = row.get(11)?;
 
-    let allowed_repos: Vec<RepoKey> = serde_json::from_str(&allowed_repos_json).unwrap_or_default();
+    let allowed_repos: Vec<RepoKey> = serde_json::from_str(&allowed_repos_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     let labels: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
     let capabilities: NodeCapabilities =
         serde_json::from_str(&capabilities_json).unwrap_or_default();
@@ -408,7 +410,7 @@ impl StateStore {
 
             let new_private = allow_private_rooms.unwrap_or(current.allow_private_rooms);
             let new_repos = allowed_repos.unwrap_or(current.allowed_repos);
-            let new_revoked = revoke_at_ms.or(current.revoked_at_ms);
+            let new_revoked = current.revoked_at_ms.or(revoke_at_ms);
             let allowed_repos_json = serde_json::to_string(&new_repos)
                 .map_err(|e| NodeStoreError::Database(e.to_string()))?;
 
@@ -494,7 +496,8 @@ impl StateStore {
                     lease_epoch = excluded.lease_epoch,
                     base_rev = excluded.base_rev,
                     state = excluded.state,
-                    updated_at_ms = excluded.updated_at_ms",
+                    updated_at_ms = excluded.updated_at_ms
+                 WHERE excluded.lease_epoch >= node_assignments.lease_epoch",
                 params![
                     row.assignment_id,
                     row.node_id.as_str(),
@@ -752,6 +755,12 @@ mod tests {
             .unwrap();
         assert!(revoked.is_revoked());
         assert_eq!(revoked.revoked_at_ms, Some(7_000));
+        // Repeated revoke preserves original revocation timestamp.
+        let revoked_again = store
+            .node_update_policy(kp1.node_id(), None, None, Some(9_999))
+            .await
+            .unwrap();
+        assert_eq!(revoked_again.revoked_at_ms, Some(7_000));
         assert_eq!(
             revoked.to_summary(Some(NodeHealth::Online), 0).status,
             NodeHealth::Revoked
@@ -802,6 +811,66 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, "revoked");
+
+        // Advance lease_epoch to 3, then ensure stale upsert at lease_epoch 2 cannot regress it.
+        store
+            .node_upsert_assignment(NodeAssignmentRow {
+                assignment_id: "asgn-1".into(),
+                node_id: kp1.node_id(),
+                session_id: "sess-1".into(),
+                slot_id: SlotId("slot-1".into()),
+                repo_key: repo_key.clone(),
+                lease_epoch: 3,
+                base_rev: Revision("0123456789abcdef0123456789abcdef01234567".into()),
+                state: "active".into(),
+                created_at_ms: 5_500,
+                updated_at_ms: 6_500,
+            })
+            .await
+            .unwrap();
+        store
+            .node_upsert_assignment(NodeAssignmentRow {
+                assignment_id: "asgn-1".into(),
+                node_id: kp1.node_id(),
+                session_id: "sess-1".into(),
+                slot_id: SlotId("slot-1".into()),
+                repo_key: repo_key.clone(),
+                lease_epoch: 2,
+                base_rev: Revision("0123456789abcdef0123456789abcdef01234567".into()),
+                state: "stale".into(),
+                created_at_ms: 5_500,
+                updated_at_ms: 7_000,
+            })
+            .await
+            .unwrap();
+        let rows2 = store
+            .node_list_assignments(Some(kp1.node_id()))
+            .await
+            .unwrap();
+        assert_eq!(rows2[0].lease_epoch, 3);
+        assert_eq!(rows2[0].state, "active");
+
+        // Corrupt allowed_repos_json MUST fail closed (never silently fall back to []).
+        let bad_node_id = kp1.node_id();
+        store
+            .nodes_op(move |conn| {
+                conn.execute(
+                    "UPDATE nodes SET allowed_repos_json = '{not-valid-json' WHERE node_id = ?1",
+                    params![bad_node_id.as_str()],
+                )
+                .map_err(db_err)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.node_get(kp1.node_id()).await,
+            Err(NodeStoreError::Database(_))
+        ));
+        assert!(matches!(
+            store.node_list().await,
+            Err(NodeStoreError::Database(_))
+        ));
     }
 
     #[test]

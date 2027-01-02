@@ -4,6 +4,7 @@ from argparse import Namespace
 from contextlib import closing
 import importlib.util
 import json
+import shutil
 import os
 from pathlib import Path
 import sqlite3
@@ -117,7 +118,15 @@ class UpgradeTest(unittest.TestCase):
         (self.new / "cant").write_text(SMOKE)
         self.pin()
         with closing(sqlite3.connect(self.data / "cant.db")) as db:
-            db.execute("PRAGMA user_version = 32")
+            db.execute("PRAGMA user_version = 33")
+            db.commit()
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            shutil.copytree(self.new, work / "bin")
+            shutil.copytree(self.data, work / "data")
+            self.assertEqual(up.admit(work), dict(verified=2, inFlight=1, unavailable=1, evicted=1))
+        with closing(sqlite3.connect(self.data / "cant.db")) as db:
+            db.execute("PRAGMA user_version = 34")
             db.commit()
         with self.assertRaisesRegex(ValueError, "schema"):
             up.upgrade(self.args)
