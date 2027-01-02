@@ -950,7 +950,7 @@ impl PinRegistration {
 
 pub struct SessionManager {
     pub(crate) daemon_socket: OnceLock<PathBuf>,
-    node_hub: OnceLock<Arc<crate::node::hub::NodeHub>>,
+    node_hub: OnceLock<std::sync::Weak<crate::node::hub::NodeHub>>,
     janet_launches: OnceLock<crate::repl::ManagedWorkspaces>,
     pub(crate) language: Language,
     additional_guests: Vec<Language>,
@@ -1837,6 +1837,7 @@ impl SessionManager {
                     model: opts.model,
                     guest: opts.guest,
                     role: opts.role,
+                    admission,
                     channel_id: opts.channel,
                     handle: opts.handle,
                     parent_session_id: opts.parent_session_id,

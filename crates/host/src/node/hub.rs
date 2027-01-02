@@ -28,6 +28,7 @@ use crate::pool::{resolve_repo_git_dir, PoolFailure};
 use crate::sessions::SessionManager;
 use crate::store::nodes::{EnrollNodeInput, EnrollmentTokenRow, NodeAssignmentRow, NodeRecord};
 use crate::store::StateStore;
+use aws_lc_rs::constant_time;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cant_protocol::daemon::{
     AgentRole, Backend, HubId, NodeActiveAssignment, NodeCapabilities, NodeHealth, NodeId,
@@ -40,18 +41,27 @@ use cant_protocol::pool::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 
 /// Bounded per-node outbound control-plane queue capacity.
 pub const NODE_OUTBOUND_CHANNEL_CAP: usize = 256;
+
+/// Bounded per-node concurrent `ControlToolsRequest` / `ControlCallRequest` tasks.
+const MAX_CONCURRENT_CONTROL_CALLS: usize = 16;
+
+/// Bounded per-frame WebSocket write timeout so a stalled TCP peer cannot freeze revocation.
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Bounded outbound enqueue timeout for Hub -> Node frames.
+const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configurable timing parameters (production defaults + fast test overrides).
 #[derive(Debug, Clone, Copy)]
@@ -100,6 +110,12 @@ pub struct RemoteNodeInventoryView {
 /// `root_commit`, and Hub `allowed_repos` authorization rules.
 pub fn merge_pool_snapshot(mut local: PoolSnapshot, overlay: &RemotePoolOverlay) -> PoolSnapshot {
     local.nodes = overlay.nodes.clone();
+    // Prevent remote nodes from spoofing or shadowing local Hub SlotIds or another node's SlotIds.
+    let mut seen_slot_ids: HashSet<SlotId> = local
+        .repos
+        .iter()
+        .flat_map(|r| r.slots.iter().map(|s| s.id.clone()))
+        .collect();
 
     for node in &overlay.node_repos {
         if node.status == NodeHealth::Revoked {
@@ -130,6 +146,14 @@ pub fn merge_pool_snapshot(mut local: PoolSnapshot, overlay: &RemotePoolOverlay)
                 continue;
             }
             for raw_slot in &inv.slots {
+                if !seen_slot_ids.insert(raw_slot.id.clone()) {
+                    tracing::warn!(
+                        node_id = %node.node_id,
+                        slot_id = %raw_slot.id.0,
+                        "dropping colliding remote SlotId"
+                    );
+                    continue;
+                }
                 let mut slot = raw_slot.clone();
                 slot.node_id = Some(node.node_id.clone());
                 slot.node_name = Some(node.node_name.clone());
@@ -153,6 +177,8 @@ struct LiveNode {
     conn_id: String,
     name: String,
     status: NodeHealth,
+    key_version: u64,
+    rotation_nonce: [u8; NONCE_LEN],
     capabilities: NodeCapabilities,
     labels: Vec<String>,
     allow_private_rooms: bool,
@@ -160,6 +186,7 @@ struct LiveNode {
     repos: Vec<NodeRepoInventory>,
     tx: mpsc::Sender<WsNodeHubFrame>,
     cancel: CancellationToken,
+    control_sem: Arc<Semaphore>,
     last_seen_ms: u64,
 }
 
@@ -183,24 +210,28 @@ struct AssignmentAckOutcome {
 }
 
 type PendingRpcEntry = (NodeId, oneshot::Sender<Result<Option<Value>, String>>);
+type PendingAckEntry = (NodeId, oneshot::Sender<AssignmentAckOutcome>);
 
 #[derive(Default)]
 struct HubState {
     live: HashMap<NodeId, LiveNode>,
     offline_inventory: HashMap<NodeId, Vec<NodeRepoInventory>>,
     assignments: HashMap<String, ActiveAssignment>,
-    pending_acks: HashMap<(String, u64), oneshot::Sender<AssignmentAckOutcome>>,
+    pending_acks: HashMap<(String, u64), PendingAckEntry>,
     pending_rpcs: HashMap<String, PendingRpcEntry>,
+    revoked_nodes: HashSet<NodeId>,
+    key_versions: HashMap<NodeId, u64>,
 }
 
 /// Request parameters for starting a remote pooled session on a worker node.
-pub struct StartRemoteSessionRequest {
+pub(crate) struct StartRemoteSessionRequest {
     pub repo_summary: RepoSummary,
     pub base_ref: String,
     pub driver: String,
     pub model: Option<String>,
     pub guest: Option<Backend>,
     pub role: AgentRole,
+    pub admission: crate::comms::SessionAdmission,
     pub channel_id: Option<String>,
     pub handle: Option<String>,
     pub parent_session_id: Option<String>,
@@ -216,6 +247,7 @@ pub struct NodeHub {
     store: Arc<StateStore>,
     sessions: Arc<SessionManager>,
     catalog: Arc<CapabilityCatalog>,
+    hub_disabled_namespaces: Vec<String>,
     transfers: Arc<TransferStore>,
     timings: NodeHubTimings,
     bound_addr: Mutex<Option<SocketAddr>>,
@@ -230,6 +262,7 @@ impl NodeHub {
         store: Arc<StateStore>,
         sessions: Arc<SessionManager>,
         catalog: Arc<CapabilityCatalog>,
+        hub_disabled_namespaces: Vec<String>,
         timings: NodeHubTimings,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -238,6 +271,7 @@ impl NodeHub {
             store,
             sessions,
             catalog,
+            hub_disabled_namespaces,
             transfers: Arc::new(TransferStore::new()),
             timings,
             bound_addr: Mutex::new(None),
@@ -327,31 +361,68 @@ impl NodeHub {
         Ok((encoded, expires_at_ms))
     }
 
-    /// Load persisted active `node_assignments` on Hub startup and enforce the boot grace window.
+    /// Load persisted active `node_assignments` on Hub startup, rehydrate `RemoteSessionBinding`
+    /// onto persisted `SessionEntry` rows, and enforce the boot grace window.
     pub async fn start_boot_grace(self: &Arc<Self>, shutdown: CancellationToken) {
         let Ok(rows) = self.store.node_list_assignments(None).await else {
             return;
         };
+        let node_names: HashMap<NodeId, String> = self
+            .store
+            .node_list()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.node_id, r.name))
+            .collect();
         let mut pending_ids = Vec::new();
-        {
-            let mut st = self.state.lock().unwrap();
-            for row in rows {
-                if row.state == "active" {
-                    pending_ids.push(row.assignment_id.clone());
-                    st.assignments.insert(
-                        row.assignment_id.clone(),
-                        ActiveAssignment {
-                            assignment_id: row.assignment_id,
-                            node_id: row.node_id,
-                            session_id: row.session_id,
-                            slot_id: Some(row.slot_id),
-                            lease_epoch: row.lease_epoch,
-                            channel_id: None,
-                            pending_boot_grace: true,
-                        },
-                    );
-                }
+        let mut stale_rows = Vec::new();
+        for row in rows {
+            if row.state != "active" {
+                continue;
             }
+            let node_name = node_names
+                .get(&row.node_id)
+                .cloned()
+                .unwrap_or_else(|| row.node_id.0.clone());
+            let slot_opt = (!row.slot_id.0.is_empty()).then(|| row.slot_id.clone());
+            let Some(channel_id) = self.sessions.rehydrate_remote_session(
+                &row.session_id,
+                row.node_id.clone(),
+                node_name,
+                row.assignment_id.clone(),
+                row.lease_epoch,
+                slot_opt.clone(),
+            ) else {
+                stale_rows.push(row);
+                continue;
+            };
+            pending_ids.push(row.assignment_id.clone());
+            let mut st = self.state.lock().unwrap();
+            st.assignments.insert(
+                row.assignment_id.clone(),
+                ActiveAssignment {
+                    assignment_id: row.assignment_id,
+                    node_id: row.node_id,
+                    session_id: row.session_id,
+                    slot_id: slot_opt,
+                    lease_epoch: row.lease_epoch,
+                    channel_id,
+                    pending_boot_grace: true,
+                },
+            );
+        }
+        let now = now_ms();
+        for row in stale_rows {
+            let _ = self
+                .store
+                .node_update_assignment_state(
+                    row.assignment_id,
+                    row.lease_epoch,
+                    "interrupted".into(),
+                    now,
+                )
+                .await;
         }
         if pending_ids.is_empty() {
             return;
@@ -426,10 +497,58 @@ impl NodeHub {
         if revoke {
             self.enforce_revocation(&node_id).await;
         } else {
-            let mut st = self.state.lock().unwrap();
-            if let Some(live) = st.live.get_mut(&node_id) {
-                live.allow_private_rooms = updated.allow_private_rooms;
-                live.allowed_repos = updated.allowed_repos.clone();
+            let mut private_fenced = Vec::new();
+            {
+                let mut st = self.state.lock().unwrap();
+                if let Some(live) = st.live.get_mut(&node_id) {
+                    live.allow_private_rooms = updated.allow_private_rooms;
+                    live.allowed_repos = updated.allowed_repos.clone();
+                }
+                if !updated.allow_private_rooms {
+                    st.assignments.retain(|_, a| {
+                        if a.node_id != node_id {
+                            return true;
+                        }
+                        let is_private = a
+                            .channel_id
+                            .as_deref()
+                            .is_some_and(|ch| self.sessions.comms().channel_is_member_only(ch))
+                            || self
+                                .sessions
+                                .comms()
+                                .with_private_membership(&a.session_id, |p| p);
+                        if is_private {
+                            private_fenced.push(a.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+            let now = now_ms();
+            for a in private_fenced {
+                let _ = self
+                    .store
+                    .node_update_assignment_state(
+                        a.assignment_id.clone(),
+                        a.lease_epoch,
+                        "revoked".into(),
+                        now,
+                    )
+                    .await;
+                self.sessions
+                    .interrupt_remote_session(&a.session_id, "private room access revoked");
+                let _ = self
+                    .send_to_node(
+                        &node_id,
+                        WsNodeHubFrame::RevokeAssignment {
+                            assignment_id: a.assignment_id,
+                            lease_epoch: a.lease_epoch,
+                            reason: "private room access revoked".into(),
+                        },
+                    )
+                    .await;
             }
         }
         self.publish_pool_overlay().await;
@@ -444,6 +563,7 @@ impl NodeHub {
         self.transfers.invalidate_for_node(node_id);
         let (cancel, revoked_assignments) = {
             let mut st = self.state.lock().unwrap();
+            st.revoked_nodes.insert(node_id.clone());
             let cancel = st.live.remove(node_id).map(|l| l.cancel);
             st.offline_inventory.remove(node_id);
 
@@ -457,18 +577,25 @@ impl NodeHub {
                 }
             });
             st.pending_rpcs.retain(|_, (nid, _)| nid != node_id);
-            for a in &revoked {
-                if let Some(tx) = st
-                    .pending_acks
-                    .remove(&(a.assignment_id.clone(), a.lease_epoch))
-                {
-                    let _ = tx.send(AssignmentAckOutcome {
-                        slot_id: None,
-                        ok: false,
-                        error: Some("node revoked".into()),
-                        missing_base: None,
-                    });
+            let mut ack_waiters = Vec::new();
+            let ack_keys: Vec<(String, u64)> = st
+                .pending_acks
+                .iter()
+                .filter(|(_, (nid, _))| nid == node_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in ack_keys {
+                if let Some((_, tx)) = st.pending_acks.remove(&k) {
+                    ack_waiters.push(tx);
                 }
+            }
+            for tx in ack_waiters {
+                let _ = tx.send(AssignmentAckOutcome {
+                    slot_id: None,
+                    ok: false,
+                    error: Some("node revoked".into()),
+                    missing_base: None,
+                });
             }
             (cancel, revoked)
         };
@@ -547,76 +674,196 @@ impl NodeHub {
         let conn_cancel = shutdown.child_token();
         let (out_tx, mut out_rx) = mpsc::channel::<WsNodeHubFrame>(NODE_OUTBOUND_CHANNEL_CAP);
 
+        // Re-verify revocation and key_version immediately before registering live connection
+        // to close TOCTOU races with concurrent revocation or key rotation during handshake.
+        let Ok(Some(fresh_rec)) = self.store.node_get(node_id.clone()).await else {
+            let _ = ws.close(None).await;
+            return;
+        };
+        if fresh_rec.is_revoked() || fresh_rec.key_version != authed.record.key_version {
+            let _ = ws.close(None).await;
+            return;
+        }
+
         // Compute assignment reconciliation and register live connection (replacing any prior live conn).
-        let (reconcile, replaced_cancel) = {
+        let Some((reconcile, replaced_cancel, missing_assignments)) = ({
             let mut st = self.state.lock().unwrap();
-            let replaced = st.live.remove(&node_id).map(|old| old.cancel);
-            st.offline_inventory.remove(&node_id);
-
-            let mut actions = Vec::new();
-            let mut seen_reported = std::collections::HashSet::new();
-            for rep in &authed.active_assignments {
-                seen_reported.insert(rep.assignment_id.clone());
-                if let Some(a) = st.assignments.get_mut(&rep.assignment_id) {
-                    if a.node_id == node_id && a.lease_epoch == rep.lease_epoch {
-                        a.pending_boot_grace = false;
-                        actions.push(ReconcileAction::Keep {
-                            assignment_id: rep.assignment_id.clone(),
-                            lease_epoch: rep.lease_epoch,
-                        });
-                        continue;
-                    }
-                }
-                actions.push(ReconcileAction::Revoke {
-                    assignment_id: rep.assignment_id.clone(),
-                    lease_epoch: rep.lease_epoch,
-                    reason: "assignment unknown or lease_epoch fenced".into(),
-                });
-            }
-
-            let labels = if authed.capabilities.labels.is_empty() {
-                authed.record.labels.clone()
+            if st.revoked_nodes.contains(&node_id)
+                || st
+                    .key_versions
+                    .get(&node_id)
+                    .is_some_and(|&v| v != authed.record.key_version)
+            {
+                None
             } else {
-                authed.capabilities.labels.clone()
-            };
-            st.live.insert(
-                node_id.clone(),
-                LiveNode {
-                    conn_id: conn_id.clone(),
-                    name: authed.record.name.clone(),
-                    status: NodeHealth::Online,
-                    capabilities: authed.capabilities.clone(),
-                    labels,
-                    allow_private_rooms: authed.record.allow_private_rooms,
-                    allowed_repos: authed.record.allowed_repos.clone(),
-                    repos: authed.repos.clone(),
-                    tx: out_tx.clone(),
-                    cancel: conn_cancel.clone(),
-                    last_seen_ms: now_ms(),
-                },
-            );
-            (actions, replaced)
+                st.key_versions
+                    .insert(node_id.clone(), authed.record.key_version);
+                let replaced = st.live.remove(&node_id).map(|old| old.cancel);
+                st.offline_inventory.remove(&node_id);
+
+                let mut actions = Vec::new();
+                let mut seen_reported = HashSet::new();
+                for rep in &authed.active_assignments {
+                    seen_reported.insert(rep.assignment_id.clone());
+                    let matched = st.assignments.get(&rep.assignment_id).and_then(|a| {
+                        (a.node_id == node_id && a.lease_epoch == rep.lease_epoch)
+                            .then(|| (a.session_id.clone(), a.pending_boot_grace))
+                    });
+                    if let Some((session_id, was_boot_grace)) = matched {
+                        if self.sessions.resume_reconciled_remote_session(
+                            &session_id,
+                            &node_id,
+                            &rep.assignment_id,
+                            rep.lease_epoch,
+                            was_boot_grace,
+                        ) {
+                            if let Some(a) = st.assignments.get_mut(&rep.assignment_id) {
+                                a.pending_boot_grace = false;
+                            }
+                            actions.push(ReconcileAction::Keep {
+                                assignment_id: rep.assignment_id.clone(),
+                                lease_epoch: rep.lease_epoch,
+                            });
+                            continue;
+                        }
+                        // Session is already Interrupted (not from boot grace) or terminal: remove & revoke.
+                        st.assignments.remove(&rep.assignment_id);
+                    }
+                    actions.push(ReconcileAction::Revoke {
+                        assignment_id: rep.assignment_id.clone(),
+                        lease_epoch: rep.lease_epoch,
+                        reason: "assignment unknown or lease_epoch fenced".into(),
+                    });
+                }
+
+                // Interrupt & fence any Hub assignments for this node that the reconnected node did
+                // NOT report as still running (e.g. after a worker reboot).
+                let mut missing = Vec::new();
+                st.assignments.retain(|id, a| {
+                    if a.node_id == node_id && !seen_reported.contains(id) {
+                        missing.push(a.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+
+                let labels = if authed.capabilities.labels.is_empty() {
+                    fresh_rec.labels.clone()
+                } else {
+                    authed.capabilities.labels.clone()
+                };
+                st.live.insert(
+                    node_id.clone(),
+                    LiveNode {
+                        conn_id: conn_id.clone(),
+                        name: fresh_rec.name.clone(),
+                        status: NodeHealth::Online,
+                        key_version: fresh_rec.key_version,
+                        rotation_nonce: authed.hub_nonce,
+                        capabilities: authed.capabilities.clone(),
+                        labels,
+                        allow_private_rooms: fresh_rec.allow_private_rooms,
+                        allowed_repos: fresh_rec.allowed_repos.clone(),
+                        repos: authed.repos.clone(),
+                        tx: out_tx.clone(),
+                        cancel: conn_cancel.clone(),
+                        control_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_CALLS)),
+                        last_seen_ms: now_ms(),
+                    },
+                );
+                Some((actions, replaced, missing))
+            }
+        }) else {
+            let _ = ws.close(None).await;
+            return;
         };
 
         if let Some(old_cancel) = replaced_cancel {
             old_cancel.cancel();
+        }
+        if !missing_assignments.is_empty() {
+            let now = now_ms();
+            for a in missing_assignments {
+                let _ = self
+                    .store
+                    .node_update_assignment_state(
+                        a.assignment_id,
+                        a.lease_epoch,
+                        "interrupted".into(),
+                        now,
+                    )
+                    .await;
+                self.sessions.interrupt_remote_session(
+                    &a.session_id,
+                    "assignment missing after node reconnect",
+                );
+            }
         }
 
         let ready_frame = WsNodeHubFrame::Ready {
             epoch: self.store.daemon_epoch_id().to_owned(),
             hub_time_ms: now_ms(),
             policy: NodePolicySummary {
-                allow_private_rooms: authed.record.allow_private_rooms,
-                allowed_repos: authed.record.allowed_repos.clone(),
+                allow_private_rooms: fresh_rec.allow_private_rooms,
+                allowed_repos: fresh_rec.allowed_repos.clone(),
                 max_concurrent_sessions: None,
             },
             reconcile,
         };
-        if send_ws_frame(&mut ws, &ready_frame).await.is_err() {
-            self.handle_disconnect(&node_id, &conn_id).await;
+        if out_tx.try_send(ready_frame).is_err() {
+            self.handle_disconnect(&node_id, &conn_id, shutdown.is_cancelled())
+                .await;
             return;
         }
         self.publish_pool_overlay().await;
+
+        // Split WS into dedicated writer + reader tasks so a stalled TCP reader can never
+        // freeze revocation, heartbeats, or cause single-task self-deadlock on outbound frames.
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let (pong_tx, mut pong_rx) = mpsc::channel::<bytes::Bytes>(16);
+        let writer_cancel = conn_cancel.clone();
+        let writer_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = writer_cancel.cancelled() => {
+                        let _ = tokio::time::timeout(Duration::from_millis(500), ws_sink.close()).await;
+                        break;
+                    }
+                    maybe_pong = pong_rx.recv() => {
+                        let Some(payload) = maybe_pong else { break };
+                        let send_fut = ws_sink.send(Message::Pong(payload));
+                        let ok = tokio::select! {
+                            biased;
+                            _ = writer_cancel.cancelled() => false,
+                            res = tokio::time::timeout(WS_WRITE_TIMEOUT, send_fut) => matches!(res, Ok(Ok(()))),
+                        };
+                        if !ok {
+                            writer_cancel.cancel();
+                            break;
+                        }
+                    }
+                    maybe_out = out_rx.recv() => {
+                        let Some(frame) = maybe_out else { break };
+                        let Ok(text) = serde_json::to_string(&frame) else {
+                            writer_cancel.cancel();
+                            break;
+                        };
+                        let send_fut = ws_sink.send(Message::Text(text.into()));
+                        let ok = tokio::select! {
+                            biased;
+                            _ = writer_cancel.cancelled() => false,
+                            res = tokio::time::timeout(WS_WRITE_TIMEOUT, send_fut) => matches!(res, Ok(Ok(()))),
+                        };
+                        if !ok {
+                            writer_cancel.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
 
         let mut ping_tick = tokio::time::interval(self.timings.ping_interval);
         ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -626,20 +873,11 @@ impl NodeHub {
         loop {
             tokio::select! {
                 biased;
-                _ = conn_cancel.cancelled() => {
-                    let _ = ws.close(None).await;
-                    break;
-                }
-                maybe_out = out_rx.recv() => {
-                    let Some(frame) = maybe_out else { break };
-                    if send_ws_frame(&mut ws, &frame).await.is_err() {
-                        break;
-                    }
-                }
+                _ = conn_cancel.cancelled() => break,
                 _ = ping_tick.tick() => {
                     let elapsed = last_pong.elapsed();
                     if elapsed >= self.timings.offline_after {
-                        let _ = ws.close(None).await;
+                        conn_cancel.cancel();
                         break;
                     }
                     if elapsed >= self.timings.degraded_after {
@@ -660,11 +898,12 @@ impl NodeHub {
                             self.publish_pool_overlay().await;
                         }
                     }
-                    if send_ws_frame(&mut ws, &WsNodeHubFrame::Ping { ts_ms: now_ms() }).await.is_err() {
+                    if out_tx.try_send(WsNodeHubFrame::Ping { ts_ms: now_ms() }).is_err() {
+                        conn_cancel.cancel();
                         break;
                     }
                 }
-                maybe_in = ws.next() => {
+                maybe_in = ws_stream.next() => {
                     let Some(msg_res) = maybe_in else { break };
                     let Ok(msg) = msg_res else { break };
                     match msg {
@@ -702,7 +941,7 @@ impl NodeHub {
                             }
                         }
                         Message::Ping(payload) => {
-                            if ws.send(Message::Pong(payload)).await.is_err() {
+                            if pong_tx.try_send(payload).is_err() {
                                 break;
                             }
                         }
@@ -716,7 +955,10 @@ impl NodeHub {
             }
         }
 
-        self.handle_disconnect(&node_id, &conn_id).await;
+        conn_cancel.cancel();
+        let _ = writer_task.await;
+        self.handle_disconnect(&node_id, &conn_id, shutdown.is_cancelled())
+            .await;
     }
 
     async fn perform_handshake<S>(
@@ -874,6 +1116,7 @@ impl NodeHub {
         Ok(AuthenticatedHandshake {
             record: updated_record,
             conn_id,
+            hub_nonce,
             capabilities,
             repos,
             active_assignments,
@@ -905,6 +1148,7 @@ impl NodeHub {
                 let res = self
                     .handle_rotate_key(
                         node_id,
+                        conn_id,
                         &new_ed25519_pk,
                         &new_mldsa65_pk,
                         &challenge_nonce,
@@ -918,15 +1162,14 @@ impl NodeHub {
                     Ok(()) => (true, None),
                     Err(e) => (false, Some(e)),
                 };
-                let _ = out_tx
-                    .send(WsNodeHubFrame::ControlResponse {
+                out_tx
+                    .try_send(WsNodeHubFrame::ControlResponse {
                         call_id: "rotate_key".into(),
                         ok,
                         value: None,
                         error,
                     })
-                    .await;
-                true
+                    .is_ok()
             }
             WsNodeClientFrame::InventoryUpdated { repos } => {
                 {
@@ -963,7 +1206,9 @@ impl NodeHub {
                             a.slot_id = slot_id.clone();
                         }
                     }
-                    st.pending_acks.remove(&(assignment_id, lease_epoch))
+                    st.pending_acks
+                        .remove(&(assignment_id, lease_epoch))
+                        .map(|(_, tx)| tx)
                 };
                 if let Some(tx) = tx {
                     let _ = tx.send(AssignmentAckOutcome {
@@ -1010,19 +1255,25 @@ impl NodeHub {
                 turn_seq,
                 event,
             } => {
-                let allowed = {
+                let allow_private = {
                     let st = self.state.lock().unwrap();
-                    st.assignments
+                    let allowed = st
+                        .assignments
                         .get(&assignment_id)
-                        .is_some_and(|a| &a.node_id == node_id && a.lease_epoch == lease_epoch)
+                        .is_some_and(|a| &a.node_id == node_id && a.lease_epoch == lease_epoch);
+                    if !allowed {
+                        return true;
+                    }
+                    st.live
+                        .get(node_id)
+                        .map(|l| l.allow_private_rooms)
+                        .unwrap_or(false)
                 };
-                if !allowed {
-                    return true;
-                }
                 let _ = self.sessions.apply_remote_session_event(
                     &assignment_id,
                     lease_epoch,
                     node_id,
+                    allow_private,
                     event_seq,
                     turn_seq,
                     event,
@@ -1035,10 +1286,28 @@ impl NodeHub {
                 lease_epoch,
                 disabled_namespaces,
             } => {
+                let permit = {
+                    let st = self.state.lock().unwrap();
+                    st.live
+                        .get(node_id)
+                        .filter(|l| l.conn_id == conn_id)
+                        .and_then(|l| Arc::clone(&l.control_sem).try_acquire_owned().ok())
+                };
+                let Some(permit) = permit else {
+                    return out_tx
+                        .try_send(WsNodeHubFrame::ControlResponse {
+                            call_id,
+                            ok: false,
+                            value: None,
+                            error: Some("too many concurrent control requests".into()),
+                        })
+                        .is_ok();
+                };
                 let hub = Arc::clone(self);
                 let nid = node_id.clone();
                 let tx = out_tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let resp = hub
                         .handle_control_tools(
                             &nid,
@@ -1061,7 +1330,7 @@ impl NodeHub {
                             error: Some(err),
                         },
                     };
-                    let _ = tx.send(frame).await;
+                    let _ = tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, tx.send(frame)).await;
                 });
                 true
             }
@@ -1073,10 +1342,28 @@ impl NodeHub {
                 tool,
                 arguments,
             } => {
+                let permit = {
+                    let st = self.state.lock().unwrap();
+                    st.live
+                        .get(node_id)
+                        .filter(|l| l.conn_id == conn_id)
+                        .and_then(|l| Arc::clone(&l.control_sem).try_acquire_owned().ok())
+                };
+                let Some(permit) = permit else {
+                    return out_tx
+                        .try_send(WsNodeHubFrame::ControlResponse {
+                            call_id,
+                            ok: false,
+                            value: None,
+                            error: Some("too many concurrent control requests".into()),
+                        })
+                        .is_ok();
+                };
                 let hub = Arc::clone(self);
                 let nid = node_id.clone();
                 let tx = out_tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let resp = hub
                         .handle_control_call(
                             &nid,
@@ -1101,7 +1388,7 @@ impl NodeHub {
                             error: Some(err),
                         },
                     };
-                    let _ = tx.send(frame).await;
+                    let _ = tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, tx.send(frame)).await;
                 });
                 true
             }
@@ -1112,6 +1399,7 @@ impl NodeHub {
     async fn handle_rotate_key(
         &self,
         node_id: &NodeId,
+        conn_id: &str,
         new_ed25519_pk: &str,
         new_mldsa65_pk: &str,
         challenge_nonce: &str,
@@ -1120,6 +1408,19 @@ impl NodeHub {
         new_ed25519_sig: &str,
         new_mldsa65_sig: &str,
     ) -> Result<(), String> {
+        let nonce = decode_b64_32(challenge_nonce)?;
+        let expected_nonce = {
+            let st = self.state.lock().unwrap();
+            st.live
+                .get(node_id)
+                .filter(|l| l.conn_id == conn_id)
+                .map(|l| l.rotation_nonce)
+                .ok_or_else(|| "node connection is not active".to_owned())?
+        };
+        if constant_time::verify_slices_are_equal(&nonce, &expected_nonce).is_err() {
+            return Err("key rotation challenge_nonce does not match live connection".into());
+        }
+
         let current = self
             .store
             .node_get(node_id.clone())
@@ -1138,7 +1439,6 @@ impl NodeHub {
             mldsa65_pk: decode_b64_vec(new_mldsa65_pk)?,
         };
         new_pk.validate().map_err(|e| e.to_string())?;
-        let nonce = decode_b64_32(challenge_nonce)?;
         let proof = KeyRotationProof {
             old_sig: HybridSignature {
                 ed25519_sig: decode_b64_vec(old_ed25519_sig)?,
@@ -1159,7 +1459,8 @@ impl NodeHub {
             &nonce,
         );
         verify_rotation(&old_pk, &new_pk, &t, &proof).map_err(|e| e.to_string())?;
-        self.store
+        let updated = self
+            .store
             .node_rotate_keys(
                 node_id.clone(),
                 current.key_version,
@@ -1169,6 +1470,18 @@ impl NodeHub {
             )
             .await
             .map_err(|e| e.to_string())?;
+
+        // Rotate/invalidate the live connection's challenge nonce and track updated key_version
+        // so the proof can never be replayed on this connection or across concurrent handshakes.
+        let next_nonce = random_bytes_32().map_err(|e| e.to_string())?;
+        let mut st = self.state.lock().unwrap();
+        st.key_versions.insert(node_id.clone(), updated.key_version);
+        if let Some(live) = st.live.get_mut(node_id) {
+            if live.conn_id == conn_id {
+                live.rotation_nonce = next_nonce;
+                live.key_version = updated.key_version;
+            }
+        }
         Ok(())
     }
 
@@ -1204,14 +1517,27 @@ impl NodeHub {
             return Err("Node is revoked".into());
         }
 
+        // Enforce Hub-authoritative disabled_namespaces (add-only union with client request).
+        let mut effective_disabled = self.hub_disabled_namespaces.clone();
+        for ns in disabled_namespaces {
+            if !effective_disabled.contains(&ns) {
+                effective_disabled.push(ns);
+            }
+        }
+
         let (ctx, role, channel_id) = self.sessions.control_context_for_remote_session(
             &self.catalog,
             &session_id,
-            disabled_namespaces,
+            effective_disabled,
         )?;
 
-        if let Some(ref ch) = channel_id {
-            if self.sessions.comms().is_private_room(ch) && !rec.allow_private_rooms {
+        if !rec.allow_private_rooms {
+            let comms = self.sessions.comms();
+            if channel_id
+                .as_deref()
+                .is_some_and(|ch| comms.channel_is_member_only(ch))
+                || comms.with_private_membership(&session_id, |has_priv| has_priv)
+            {
                 return Err("Node is not authorized for private rooms".into());
             }
         }
@@ -1248,16 +1574,29 @@ impl NodeHub {
             .resolve_remote_control(node_id, assignment_id, lease_epoch, disabled_namespaces)
             .await?;
         if !allow_private_rooms {
-            if let Some(arg_ch) = arguments.get("channel").and_then(|v| v.as_str()) {
-                if self.sessions.comms().is_private_room(arg_ch) {
-                    return Err("Node is not authorized for private rooms".into());
+            let comms = self.sessions.comms();
+            for key in ["channel", "channel_id", "channelId"] {
+                if let Some(arg_ch) = arguments.get(key).and_then(|v| v.as_str()) {
+                    if comms.channel_is_member_only(arg_ch) {
+                        return Err("Node is not authorized for private rooms".into());
+                    }
                 }
             }
-            if matches!(tool, "channels/open" | "channels/update")
-                && arguments
-                    .get("visibility")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|v| v.eq_ignore_ascii_case("private"))
+            let action = arguments.get("action").and_then(|v| v.as_str());
+            let requests_private_vis = arguments
+                .get("visibility")
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| v.eq_ignore_ascii_case("private"));
+            let requests_dm = arguments
+                .get("to")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let is_open =
+                tool == "channels/open" || (tool == "cant_channels" && action == Some("open"));
+            let is_update =
+                tool == "channels/update" || (tool == "cant_channels" && action == Some("update"));
+            if (is_open && (requests_private_vis || requests_dm))
+                || (is_update && requests_private_vis)
             {
                 return Err("Node is not authorized for private rooms".into());
             }
@@ -1266,8 +1605,8 @@ impl NodeHub {
         Ok(val)
     }
 
-    async fn handle_disconnect(&self, node_id: &NodeId, conn_id: &str) {
-        let was_current = {
+    async fn handle_disconnect(&self, node_id: &NodeId, conn_id: &str, hub_shutting_down: bool) {
+        let (was_current, interrupted_assignments) = {
             let mut st = self.state.lock().unwrap();
             let is_current = st
                 .live
@@ -1280,16 +1619,55 @@ impl NodeHub {
                 st.offline_inventory.insert(node_id.clone(), old.repos);
             }
             st.pending_rpcs.retain(|_, (nid, _)| nid != node_id);
-            true
+            let ack_keys: Vec<(String, u64)> = st
+                .pending_acks
+                .iter()
+                .filter(|(_, (nid, _))| nid == node_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in ack_keys {
+                if let Some((_, tx)) = st.pending_acks.remove(&k) {
+                    let _ = tx.send(AssignmentAckOutcome {
+                        slot_id: None,
+                        ok: false,
+                        error: Some("node disconnected".into()),
+                        missing_base: None,
+                    });
+                }
+            }
+            let mut interrupted = Vec::new();
+            if !hub_shutting_down {
+                st.assignments.retain(|_, a| {
+                    if &a.node_id == node_id {
+                        interrupted.push(a.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            (true, interrupted)
         };
-        if was_current {
+        if was_current && !hub_shutting_down {
+            let now = now_ms();
+            for a in interrupted_assignments {
+                let _ = self
+                    .store
+                    .node_update_assignment_state(
+                        a.assignment_id,
+                        a.lease_epoch,
+                        "interrupted".into(),
+                        now,
+                    )
+                    .await;
+            }
             self.sessions
                 .interrupt_remote_sessions_for_node(node_id, "node offline");
             self.publish_pool_overlay().await;
         }
     }
 
-    /// Send a control-plane frame to a currently connected node.
+    /// Send a control-plane frame to a currently connected node with a bounded enqueue timeout.
     pub async fn send_to_node(
         &self,
         node_id: &NodeId,
@@ -1302,9 +1680,11 @@ impl NodeHub {
                 .map(|l| l.tx.clone())
                 .ok_or_else(|| format!("Node '{node_id}' is offline"))?
         };
-        tx.send(frame)
-            .await
-            .map_err(|_| format!("Node '{node_id}' disconnected"))
+        match tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, tx.send(frame)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(format!("Node '{node_id}' disconnected")),
+            Err(_) => Err(format!("Node '{node_id}' outbound queue full")),
+        }
     }
 
     /// Execute a request/response RPC (`SlotDiff`, `SlotReadFile`, `SlotReset`, `SlotRefresh`, etc.).
@@ -1327,9 +1707,16 @@ impl NodeHub {
                 .insert(req_id.clone(), (node_id.clone(), tx));
             out
         };
-        if out_tx.send(frame).await.is_err() {
-            self.state.lock().unwrap().pending_rpcs.remove(&req_id);
-            return Err(format!("Node '{node_id}' disconnected"));
+        match tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, out_tx.send(frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.state.lock().unwrap().pending_rpcs.remove(&req_id);
+                return Err(format!("Node '{node_id}' disconnected"));
+            }
+            Err(_) => {
+                self.state.lock().unwrap().pending_rpcs.remove(&req_id);
+                return Err(format!("Node '{node_id}' outbound queue full"));
+            }
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
@@ -1475,8 +1862,9 @@ impl NodeHub {
                 "remote node returned empty slot reset payload",
             ));
         };
-        let slot: SlotSummary = serde_json::from_value(v)
+        let mut slot: SlotSummary = serde_json::from_value(v)
             .map_err(|e| PoolFailure::with_detail(PoolError::RecoveryRequired, e.to_string()))?;
+        self.stamp_authoritative_slot_node(node_id, &mut slot);
         Ok(PoolReply::Updated { slot })
     }
 
@@ -1501,9 +1889,26 @@ impl NodeHub {
                 "remote node returned empty slot refresh payload",
             ));
         };
-        let slot: SlotSummary = serde_json::from_value(v)
+        let mut slot: SlotSummary = serde_json::from_value(v)
             .map_err(|e| PoolFailure::with_detail(PoolError::RecoveryRequired, e.to_string()))?;
+        self.stamp_authoritative_slot_node(node_id, &mut slot);
         Ok(PoolReply::Updated { slot })
+    }
+
+    /// Unconditionally overwrite node-attribution fields on a remote `SlotSummary` with
+    /// Hub-authoritative metadata so a worker can never spoof another node's identity or status.
+    fn stamp_authoritative_slot_node(&self, node_id: &NodeId, slot: &mut SlotSummary) {
+        let st = self.state.lock().unwrap();
+        slot.node_id = Some(node_id.clone());
+        if let Some(live) = st.live.get(node_id) {
+            slot.node_name = Some(live.name.clone());
+            slot.node_labels = live.labels.clone();
+            slot.node_status = Some(live.status);
+        } else {
+            slot.node_name = None;
+            slot.node_labels.clear();
+            slot.node_status = Some(NodeHealth::Offline);
+        }
     }
 
     /// Pull a bounded landing bundle from `node_id` over `/v2/node/transfers/<id>`, verify it
@@ -1567,8 +1972,25 @@ impl NodeHub {
             self.timings.land_timeout,
         );
         let upload_fut = tokio::time::timeout(self.timings.land_timeout, upload_rx);
+        tokio::pin!(rpc_fut);
+        tokio::pin!(upload_fut);
 
-        let (rpc_res, upload_res) = tokio::join!(rpc_fut, upload_fut);
+        // Fast-fail if SlotCreateBundle RPC errors before upload completes so we cancel the
+        // transfer grant immediately instead of waiting for land_timeout.
+        let (rpc_res, upload_res) = tokio::select! {
+            r = &mut rpc_fut => {
+                if let Err(msg) = r {
+                    self.transfers.cancel(&transfer_id);
+                    return Err(PoolFailure::with_detail(PoolError::RecoveryRequired, msg));
+                }
+                let u = upload_fut.await;
+                (r, u)
+            }
+            u = &mut upload_fut => {
+                let r = rpc_fut.await;
+                (r, u)
+            }
+        };
         self.transfers.cancel(&transfer_id);
 
         if let Err(msg) = rpc_res {
@@ -1626,7 +2048,7 @@ impl NodeHub {
     // Remote Session Placement, Reverse Delta Sync & Live Controls
     // -------------------------------------------------------------------------
 
-    pub async fn start_remote_session(
+    pub(crate) async fn start_remote_session(
         self: &Arc<Self>,
         req: StartRemoteSessionRequest,
     ) -> Result<SessionSummary, String> {
@@ -1641,10 +2063,13 @@ impl NodeHub {
             .clone()
             .ok_or_else(|| "Hub repository root_commit could not be resolved".to_owned())?;
 
+        if !crate::config::valid_base_ref(&req.base_ref) {
+            return Err(format!("Invalid baseRef '{}'", req.base_ref));
+        }
         let channel_is_private = req
             .channel_id
             .as_deref()
-            .is_some_and(|ch| self.sessions.comms().is_private_room(ch));
+            .is_some_and(|ch| self.sessions.comms().channel_is_member_only(ch));
 
         // Resolve current base_rev on Hub for `req.base_ref`.
         let base_rev =
@@ -1676,6 +2101,7 @@ impl NodeHub {
             req.parent_session_id.clone(),
             req.role,
             req.guest,
+            req.admission,
             selected.node_id.clone(),
             selected.node_name.clone(),
             assignment_id.clone(),
@@ -1770,38 +2196,46 @@ impl NodeHub {
 
             match artifact {
                 Ok(art) => {
-                    let grant = self.transfers.mint_download(
+                    match self.transfers.mint_download(
                         selected.node_id.clone(),
                         art.path,
                         art.sha256,
                         art.byte_len,
                         tmp_dir,
                         DEFAULT_TRANSFER_TTL,
-                    )?;
-                    ack = self
-                        .send_start_and_wait_ack(
-                            &selected.node_id,
-                            WsNodeHubFrame::StartSession {
-                                assignment_id: assignment_id.clone(),
-                                lease_epoch,
-                                session_id: session_id.clone(),
-                                repo_key: repo_key.clone(),
-                                base_ref: req.base_ref.clone(),
-                                base_rev: base_rev.clone(),
-                                reverse_bundle_transfer: Some(grant),
-                                driver: req.driver.clone(),
-                                model: req.model.clone(),
-                                guest: req.guest,
-                                role: req.role,
-                                channel_id: req.channel_id.clone(),
-                                system_prompt: req.system_prompt.clone(),
-                                skills_snapshot: req.skills_snapshot.clone(),
-                                initial_prompt: None,
-                            },
-                            &assignment_id,
-                            lease_epoch,
-                        )
-                        .await;
+                    ) {
+                        Ok(grant) => {
+                            let dl_id = grant.transfer_id.clone();
+                            ack = self
+                                .send_start_and_wait_ack(
+                                    &selected.node_id,
+                                    WsNodeHubFrame::StartSession {
+                                        assignment_id: assignment_id.clone(),
+                                        lease_epoch,
+                                        session_id: session_id.clone(),
+                                        repo_key: repo_key.clone(),
+                                        base_ref: req.base_ref.clone(),
+                                        base_rev: base_rev.clone(),
+                                        reverse_bundle_transfer: Some(grant),
+                                        driver: req.driver.clone(),
+                                        model: req.model.clone(),
+                                        guest: req.guest,
+                                        role: req.role,
+                                        channel_id: req.channel_id.clone(),
+                                        system_prompt: req.system_prompt.clone(),
+                                        skills_snapshot: req.skills_snapshot.clone(),
+                                        initial_prompt: None,
+                                    },
+                                    &assignment_id,
+                                    lease_epoch,
+                                )
+                                .await;
+                            self.transfers.cancel(&dl_id);
+                        }
+                        Err(msg) => {
+                            ack = Err(msg);
+                        }
+                    }
                 }
                 Err(msg) => {
                     ack = Err(msg);
@@ -1890,11 +2324,16 @@ impl NodeHub {
                 .get(node_id)
                 .map(|l| l.tx.clone())
                 .ok_or_else(|| format!("Node '{node_id}' is offline"))?;
-            st.pending_acks
-                .insert((assignment_id.to_owned(), lease_epoch), tx);
+            st.pending_acks.insert(
+                (assignment_id.to_owned(), lease_epoch),
+                (node_id.clone(), tx),
+            );
             out
         };
-        if out_tx.send(frame).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, out_tx.send(frame)).await,
+            Ok(Ok(()))
+        ) {
             self.state
                 .lock()
                 .unwrap()
@@ -2130,6 +2569,7 @@ struct SelectedNode {
 struct AuthenticatedHandshake {
     record: NodeRecord,
     conn_id: String,
+    hub_nonce: [u8; NONCE_LEN],
     capabilities: NodeCapabilities,
     repos: Vec<NodeRepoInventory>,
     active_assignments: Vec<NodeActiveAssignment>,
@@ -2219,6 +2659,45 @@ pub(crate) async fn resolve_hub_ref_rev(
     vcs: Vcs,
     base_ref: &str,
 ) -> Result<Revision, String> {
+    if !crate::config::valid_base_ref(base_ref) {
+        return Err(format!("Invalid base_ref '{base_ref}'"));
+    }
+    if vcs == Vcs::Jj {
+        let jj_home = tempfile::Builder::new()
+            .prefix("cant-jj-rev-")
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        let revset = format!("bookmarks(exact:\"{base_ref}\")");
+        let out = tokio::process::Command::new("jj")
+            .current_dir(repo_path)
+            .env("JJ_CONFIG", "/dev/null")
+            .env("HOME", jj_home.path())
+            .env("XDG_CONFIG_HOME", jj_home.path().join("config"))
+            .args([
+                "--no-pager",
+                "--color=never",
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-r",
+                &revset,
+                "-T",
+                "commit_id",
+            ])
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(Revision(oid));
+            }
+        }
+        return Err(format!(
+            "Cannot resolve jj bookmark '{base_ref}' in Hub repository"
+        ));
+    }
+
     let git_dir = resolve_repo_git_dir(repo_path, vcs).map_err(|e| e.to_string())?;
     let candidates = [format!("refs/heads/{base_ref}"), base_ref.to_owned()];
     for rev in candidates {
@@ -2228,11 +2707,18 @@ pub(crate) async fn resolve_hub_ref_rev(
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .arg("--git-dir")
             .arg(&git_dir)
             .arg("-c")
             .arg("core.hooksPath=/dev/null")
-            .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
+            .args([
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{rev}^{{commit}}"),
+            ])
             .output()
             .await
             .map_err(|e| e.to_string())?;
@@ -2248,7 +2734,30 @@ pub(crate) async fn resolve_hub_ref_rev(
     ))
 }
 
-/// Advance Hub's canonical `target_ref` from `base_rev` to `head_rev` after quarantined import.
+/// Delete a temporary Git ref best-effort without invoking hooks.
+async fn delete_git_ref(git_dir: &Path, full_ref: &str) {
+    let _ = tokio::process::Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "update-ref",
+            "-d",
+            full_ref,
+        ])
+        .output()
+        .await;
+}
+
+/// Advance Hub's canonical `target_ref` from `base_rev` to `head_rev` after quarantined import,
+/// guaranteeing cleanup of `imported_ref` on both success and error paths.
 async fn advance_hub_target_ref(
     repo_path: &Path,
     vcs: Vcs,
@@ -2258,6 +2767,30 @@ async fn advance_hub_target_ref(
     imported_ref: &str,
 ) -> Result<(), PoolFailure> {
     let git_dir = resolve_repo_git_dir(repo_path, vcs)?;
+    let res = advance_hub_target_ref_inner(
+        repo_path,
+        &git_dir,
+        vcs,
+        target_ref,
+        base_rev,
+        head_rev,
+        imported_ref,
+    )
+    .await;
+    // Guaranteed cleanup on both success and error paths.
+    delete_git_ref(&git_dir, imported_ref).await;
+    res
+}
+
+async fn advance_hub_target_ref_inner(
+    repo_path: &Path,
+    git_dir: &Path,
+    vcs: Vcs,
+    target_ref: &str,
+    base_rev: &Revision,
+    head_rev: &Revision,
+    imported_ref: &str,
+) -> Result<(), PoolFailure> {
     let full_ref = format!("refs/heads/{target_ref}");
 
     match vcs {
@@ -2269,7 +2802,7 @@ async fn advance_hub_target_ref(
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .arg("--git-dir")
-                .arg(&git_dir)
+                .arg(git_dir)
                 .args(["symbolic-ref", "-q", "HEAD"])
                 .output()
                 .await
@@ -2350,7 +2883,7 @@ async fn advance_hub_target_ref(
                     .env("GIT_NO_LAZY_FETCH", "1")
                     .env("GIT_NO_REPLACE_OBJECTS", "1")
                     .arg("--git-dir")
-                    .arg(&git_dir)
+                    .arg(git_dir)
                     .args([
                         "-c",
                         "core.hooksPath=/dev/null",
@@ -2394,7 +2927,8 @@ async fn advance_hub_target_ref(
                     "Hub jj bookmark moved since remote base_rev",
                 ));
             }
-            let set_bm = tokio::process::Command::new("jj")
+            // Strict CAS move: move exact bookmark only when it still points to base_rev.
+            let move_bm = tokio::process::Command::new("jj")
                 .current_dir(repo_path)
                 .env("JJ_CONFIG", "/dev/null")
                 .env("HOME", jj_home.path())
@@ -2404,9 +2938,11 @@ async fn advance_hub_target_ref(
                     "--color=never",
                     "--ignore-working-copy",
                     "bookmark",
-                    "set",
-                    target_ref,
-                    "-r",
+                    "move",
+                    &format!("exact:{target_ref}"),
+                    "--from",
+                    &format!("commit_id({})", base_rev.0),
+                    "--to",
                     &format!("commit_id({})", head_rev.0),
                 ])
                 .output()
@@ -2414,12 +2950,24 @@ async fn advance_hub_target_ref(
                 .map_err(|e| {
                     PoolFailure::with_detail(PoolError::RecoveryRequired, e.to_string())
                 })?;
-            if !set_bm.status.success() {
+            if !move_bm.status.success() {
                 return Err(PoolFailure::with_detail(
                     PoolError::Conflict,
-                    String::from_utf8_lossy(&set_bm.stderr).trim().to_owned(),
+                    String::from_utf8_lossy(&move_bm.stderr).trim().to_owned(),
                 ));
             }
+            // Verify CAS move actually updated target_ref to head_rev (guards against silent 0-match).
+            let after = resolve_hub_ref_rev(repo_path, Vcs::Jj, target_ref)
+                .await
+                .map_err(|m| PoolFailure::with_detail(PoolError::Conflict, m))?;
+            if after != *head_rev {
+                return Err(PoolFailure::with_detail(
+                    PoolError::Conflict,
+                    "Hub jj bookmark did not advance from base_rev to head_rev",
+                ));
+            }
+            // Clean up the temporary quarantine-imported landing ref BEFORE `jj git export`.
+            delete_git_ref(git_dir, imported_ref).await;
             let _ = tokio::process::Command::new("jj")
                 .current_dir(repo_path)
                 .env("JJ_CONFIG", "/dev/null")
@@ -2436,24 +2984,6 @@ async fn advance_hub_target_ref(
                 .await;
         }
     }
-
-    // Best-effort cleanup of the temporary quarantine-imported landing ref.
-    let _ = tokio::process::Command::new("git")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .arg("--git-dir")
-        .arg(&git_dir)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "update-ref",
-            "-d",
-            imported_ref,
-        ])
-        .output()
-        .await;
 
     Ok(())
 }

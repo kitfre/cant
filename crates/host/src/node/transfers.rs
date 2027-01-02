@@ -18,16 +18,23 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use cant_protocol::daemon::{NodeId, TransferDirection, TransferGrant};
 use http::{header, HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+
+/// Boxed HTTP response body used by the dedicated PQ-TLS node server (supports both small
+/// static responses and chunk-streamed bundle downloads without buffering 64 MiB in RAM).
+pub type NodeBody = BoxBody<Bytes, std::io::Error>;
+
+const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Default single-use transfer grant lifetime (5 minutes).
 pub const DEFAULT_TRANSFER_TTL: Duration = Duration::from_secs(5 * 60);
@@ -243,7 +250,7 @@ impl TransferStore {
         transfer_id: &str,
         headers: &HeaderMap,
         mut body: Incoming,
-    ) -> Response<Full<Bytes>> {
+    ) -> Response<NodeBody> {
         let grant =
             match self.take_authenticated_grant(transfer_id, TransferDirection::Upload, headers) {
                 Ok(g) => g,
@@ -299,14 +306,13 @@ impl TransferStore {
             let _ = fs::set_permissions(temp_dir.path(), fs::Permissions::from_mode(0o700));
         }
         let bundle_path = temp_dir.path().join("upload.bundle");
-        let mut opts = OpenOptions::new();
+        let mut opts = tokio::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = match opts.open(&bundle_path) {
+        let mut file = match opts.open(&bundle_path).await {
             Ok(f) => f,
             Err(_) => {
                 return text_response(
@@ -344,7 +350,7 @@ impl TransferStore {
                     );
                 }
                 hasher.update(&data);
-                if file.write_all(&data).is_err() {
+                if file.write_all(&data).await.is_err() {
                     return text_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "failed writing uploaded bundle",
@@ -358,7 +364,7 @@ impl TransferStore {
                 "upload byte count did not match Content-Length",
             );
         }
-        if file.sync_all().is_err() {
+        if file.sync_all().await.is_err() {
             return text_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "failed flushing uploaded bundle",
@@ -388,12 +394,13 @@ impl TransferStore {
         text_response(StatusCode::OK, "ok")
     }
 
-    /// Handle `GET /v2/node/transfers/<transfer_id>`.
+    /// Handle `GET /v2/node/transfers/<transfer_id>` by streaming chunks off disk with a
+    /// bounded 30s per-chunk backpressure timeout (never buffering 64 MiB into RAM).
     pub async fn handle_download(
         &self,
         transfer_id: &str,
         headers: &HeaderMap,
-    ) -> Response<Full<Bytes>> {
+    ) -> Response<NodeBody> {
         let grant = match self.take_authenticated_grant(
             transfer_id,
             TransferDirection::Download,
@@ -413,8 +420,17 @@ impl TransferStore {
             unreachable!("direction validated");
         };
 
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(b) if b.len() as u64 == byte_len => b,
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(f) => f,
+            Err(_) => {
+                return text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "staged reverse bundle unavailable",
+                )
+            }
+        };
+        let meta_len = match file.metadata().await {
+            Ok(m) if m.is_file() => m.len(),
             _ => {
                 return text_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -422,9 +438,64 @@ impl TransferStore {
                 )
             }
         };
-        drop(_temp_dir);
+        if meta_len != byte_len {
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "staged reverse bundle length mismatch",
+            );
+        }
 
-        let mut resp = Response::new(Full::new(Bytes::from(bytes)));
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+        tokio::spawn(async move {
+            // Keep the staged temp directory alive until streaming finishes or aborts.
+            let _keep_dir = _temp_dir;
+            let mut remaining = byte_len;
+            let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                match file.read(&mut buf[..to_read]).await {
+                    Ok(0) => {
+                        let _ = tx
+                            .send(Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "staged reverse bundle truncated",
+                            )))
+                            .await;
+                        return;
+                    }
+                    Ok(n) => {
+                        remaining -= n as u64;
+                        let chunk = Bytes::copy_from_slice(&buf[..n]);
+                        match tokio::time::timeout(
+                            TRANSFER_IDLE_TIMEOUT,
+                            tx.send(Ok(Frame::data(chunk))),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => return,
+                            Err(_) => {
+                                let _ = tx.try_send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "bundle download stalled waiting for peer",
+                                )));
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
+                }
+            }
+        });
+
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let body: NodeBody = StreamBody::new(stream).boxed();
+        let mut resp = Response::new(body);
         *resp.status_mut() = StatusCode::OK;
         let hdrs = resp.headers_mut();
         hdrs.insert(
@@ -439,6 +510,7 @@ impl TransferStore {
             HeaderName::from_static(HEADER_TRANSFER_SHA256),
             HeaderValue::from_str(&encode_hex_32(&sha256)).unwrap(),
         );
+        hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
         resp
     }
 }
@@ -454,10 +526,16 @@ fn parse_bearer_token_32(headers: &HeaderMap) -> Option<[u8; 32]> {
     decoded.try_into().ok()
 }
 
-pub(crate) fn text_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+pub(crate) fn empty_body() -> NodeBody {
+    Full::new(Bytes::new())
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+pub(crate) fn text_response(status: StatusCode, body: &'static str) -> Response<NodeBody> {
     let bytes = Bytes::from_static(body.as_bytes());
     let len = bytes.len();
-    let mut resp = Response::new(Full::new(bytes));
+    let mut resp = Response::new(Full::new(bytes).map_err(|never| match never {}).boxed());
     *resp.status_mut() = status;
     let hdrs = resp.headers_mut();
     hdrs.insert(
@@ -468,5 +546,6 @@ pub(crate) fn text_response(status: StatusCode, body: &'static str) -> Response<
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&len.to_string()).unwrap(),
     );
+    hdrs.insert(header::CONNECTION, HeaderValue::from_static("close"));
     resp
 }

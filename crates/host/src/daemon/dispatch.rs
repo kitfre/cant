@@ -880,9 +880,10 @@ pub(crate) async fn dispatch_rpc<'a>(
             }
         }
         DaemonRequest::ListNodes => {
+            let node_listen = manager.pool_config.http.node_listen.clone();
             if let Some(hub) = manager.sessions().node_hub() {
                 match hub.list_nodes().await {
-                    Ok(nodes) => DaemonResponse::Nodes { nodes },
+                    Ok(nodes) => DaemonResponse::Nodes { nodes, node_listen },
                     Err(message) => DaemonResponse::Error { message },
                 }
             } else {
@@ -890,6 +891,7 @@ pub(crate) async fn dispatch_rpc<'a>(
                 match st.node_list().await {
                     Ok(records) => DaemonResponse::Nodes {
                         nodes: records.iter().map(|r| r.to_summary(None, 0)).collect(),
+                        node_listen,
                     },
                     Err(e) => DaemonResponse::Error {
                         message: e.to_string(),
@@ -903,6 +905,7 @@ pub(crate) async fn dispatch_rpc<'a>(
             allowed_repos,
             revoke,
         } => {
+            let node_listen = manager.pool_config.http.node_listen.clone();
             if let Some(hub) = manager.sessions().node_hub() {
                 match hub
                     .update_node_policy(node_id, allow_private_rooms, allowed_repos, revoke)
@@ -910,6 +913,7 @@ pub(crate) async fn dispatch_rpc<'a>(
                 {
                     Ok(summary) => DaemonResponse::Nodes {
                         nodes: vec![summary],
+                        node_listen,
                     },
                     Err(message) => DaemonResponse::Error { message },
                 }
@@ -922,6 +926,7 @@ pub(crate) async fn dispatch_rpc<'a>(
                 {
                     Ok(rec) => DaemonResponse::Nodes {
                         nodes: vec![rec.to_summary(None, 0)],
+                        node_listen,
                     },
                     Err(e) => DaemonResponse::Error {
                         message: e.to_string(),

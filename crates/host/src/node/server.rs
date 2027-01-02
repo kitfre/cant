@@ -9,14 +9,12 @@
 
 use crate::node::hub::NodeHub;
 use crate::node::tls::{build_server_config, HubTlsMaterial};
-use crate::node::transfers::{text_response, TransferStore};
+use crate::node::transfers::{empty_body, text_response, NodeBody, TransferStore};
 use base64::Engine as _;
-use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode};
-use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use sha1::{Digest as _, Sha1};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,6 +26,12 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Maximum concurrent inbound TCP/TLS connections handled by `nodeListen`.
+const MAX_CONCURRENT_NODE_CONNS: usize = 128;
+
+/// Pre-auth HTTP/1.1 header read deadline to defeat slowloris connections.
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Strict control-plane WebSocket frame size cap (256 KiB).
 pub const MAX_NODE_FRAME_BYTES: usize = 256 * 1024;
@@ -57,6 +61,7 @@ pub async fn spawn_node_server(
         .map_err(|e| format!("Failed querying nodeListen local_addr: {e}"))?;
     hub.set_bound_addr(local_addr);
 
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_NODE_CONNS));
     let task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -65,11 +70,16 @@ pub async fn spawn_node_server(
                 res = listener.accept() => {
                     match res {
                         Ok((tcp, _peer)) => {
+                            let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                                drop(tcp);
+                                continue;
+                            };
                             let _ = tcp.set_nodelay(true);
                             let acc = acceptor.clone();
                             let h = Arc::clone(&hub);
                             let stop = shutdown.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 let tls = match tokio::time::timeout(
                                     Duration::from_secs(15),
                                     acc.accept(tcp),
@@ -104,7 +114,11 @@ where
         async move { Ok::<_, std::convert::Infallible>(route_node_http(req, h, st).await) }
     });
 
+    // keep_alive(true) is required by hyper so 101 Switching Protocols preserves
+    // `Connection: Upgrade`; non-WS responses explicitly set `Connection: close`.
     let conn = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
         .keep_alive(true)
         .serve_connection(TokioIo::new(io), service)
         .with_upgrades();
@@ -123,7 +137,7 @@ async fn route_node_http(
     req: Request<Incoming>,
     hub: Arc<NodeHub>,
     shutdown: CancellationToken,
-) -> Response<Full<Bytes>> {
+) -> Response<NodeBody> {
     let path = req.uri().path().to_owned();
     let method = req.method().clone();
 
@@ -184,7 +198,7 @@ fn handle_node_ws_upgrade(
     req: Request<Incoming>,
     hub: Arc<NodeHub>,
     shutdown: CancellationToken,
-) -> Response<Full<Bytes>> {
+) -> Response<NodeBody> {
     if !header_contains_token(&req, header::UPGRADE, "websocket")
         || !header_contains_token(&req, header::CONNECTION, "upgrade")
     {
@@ -234,6 +248,6 @@ fn handle_node_ws_upgrade(
         .header(header::UPGRADE, "websocket")
         .header(header::CONNECTION, "Upgrade")
         .header("Sec-WebSocket-Accept", accept)
-        .body(Full::new(Bytes::new()))
+        .body(empty_body())
         .expect("valid WS 101 response")
 }

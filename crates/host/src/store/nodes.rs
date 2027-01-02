@@ -83,6 +83,7 @@ impl NodeRecord {
                 self.labels.clone()
             },
             allow_private_rooms: self.allow_private_rooms,
+            allowed_repos: self.allowed_repos.clone(),
             active_sessions,
             last_seen_ms: self.last_seen_ms,
         }

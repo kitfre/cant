@@ -835,6 +835,8 @@ pub enum DaemonResponse {
     },
     Nodes {
         nodes: Vec<NodeSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_listen: Option<String>,
     },
     NodeToken {
         join_token: String,

@@ -1156,6 +1156,33 @@ fn node_wire_types_repo_key_validation_and_backwards_compat() {
     let pol_back: DaemonRequest = serde_json::from_value(pol_val.clone()).unwrap();
     assert_eq!(serde_json::to_value(&pol_back).unwrap(), pol_val);
 
+    let nodes_resp = DaemonResponse::Nodes {
+        nodes: vec![NodeSummary {
+            id: NodeId("node_0123456789abcdef".into()),
+            name: "mac-build".into(),
+            status: NodeHealth::Online,
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            cpu_cores: 12,
+            memory_gib: 32,
+            gpu: None,
+            drivers: vec!["pi".into()],
+            backends: vec![Backend::PsychoScript],
+            toolchains: vec!["cargo".into()],
+            labels: vec!["macos".into()],
+            allow_private_rooms: false,
+            allowed_repos: vec![RepoKey::parse("spindle").unwrap()],
+            active_sessions: 1,
+            last_seen_ms: 12_345,
+        }],
+        node_listen: Some("0.0.0.0:9443".into()),
+    };
+    let nr_val = serde_json::to_value(&nodes_resp).unwrap();
+    assert_eq!(nr_val["node_listen"], "0.0.0.0:9443");
+    assert_eq!(nr_val["nodes"][0]["allowedRepos"], json!(["spindle"]));
+    let nr_back: DaemonResponse = serde_json::from_value(nr_val.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&nr_back).unwrap(), nr_val);
+
     // WsNodeHubFrame & WsNodeClientFrame roundtrip + TransferGrant redacted Debug
     let grant = TransferGrant {
         transfer_id: "tx-1".into(),

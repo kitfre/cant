@@ -1589,6 +1589,7 @@ pub enum DaemonResponse {
         reply: PoolReply,
     },
     Nodes {
+        node_listen: Option<str> = .None,
         nodes: Vec<NodeSummary>,
     },
     NodeToken {
@@ -1825,6 +1826,7 @@ priv enum DaemonResponseChunk0 {
         reply: PoolReply,
     },
     @std.Json(rename: "nodes") Nodes {
+        @std.Json(omit_empty) node_listen: Option<str> = .None,
         nodes: Vec<NodeSummary>,
     },
     @std.Json(rename: "node_token") NodeToken {
@@ -2046,7 +2048,7 @@ impl std.Json for DaemonResponse {
             .Preludes { preludes } => std.Json.to_json(DaemonResponseChunk0.Preludes { preludes }, mut out, mut at),
             .Draining { queued, remaining_ms, sessions, supervised, total } => std.Json.to_json(DaemonResponseChunk0.Draining { queued, remaining_ms, sessions, supervised: if supervised { .Some(true) } else { .None }, total }, mut out, mut at),
             .WorkspacePool { reply } => std.Json.to_json(DaemonResponseChunk0.WorkspacePool { reply }, mut out, mut at),
-            .Nodes { nodes } => std.Json.to_json(DaemonResponseChunk0.Nodes { nodes }, mut out, mut at),
+            .Nodes { node_listen, nodes } => std.Json.to_json(DaemonResponseChunk0.Nodes { node_listen, nodes }, mut out, mut at),
             .NodeToken { expires_at_ms, join_token } => std.Json.to_json(DaemonResponseChunk0.NodeToken { expires_at_ms, join_token }, mut out, mut at),
             .ChannelDeleted { channel_id } => std.Json.to_json(DaemonResponseChunk0.ChannelDeleted { channel_id }, mut out, mut at),
             .ChannelReset { channel, pruned_session_ids, reset_sessions } => std.Json.to_json(DaemonResponseChunk0.ChannelReset { channel, pruned_session_ids, reset_sessions }, mut out, mut at),
@@ -2114,7 +2116,7 @@ impl std.Json for DaemonResponse {
                     .Preludes { preludes } => .Preludes { preludes },
                     .Draining { queued, remaining_ms, sessions, supervised, total } => .Draining { queued, remaining_ms, sessions, supervised: supervised ?? false, total },
                     .WorkspacePool { reply } => .WorkspacePool { reply },
-                    .Nodes { nodes } => .Nodes { nodes },
+                    .Nodes { node_listen, nodes } => .Nodes { node_listen, nodes },
                     .NodeToken { expires_at_ms, join_token } => .NodeToken { expires_at_ms, join_token },
                     .ChannelDeleted { channel_id } => .ChannelDeleted { channel_id },
                     .ChannelReset { channel, pruned_session_ids, reset_sessions } => .ChannelReset { channel, pruned_session_ids, reset_sessions },
@@ -2554,6 +2556,7 @@ pub struct NodeId {
 pub struct NodeSummary {
     @std.Json(rename: "activeSessions") active_sessions: u32 = 0,
     @std.Json(rename: "allowPrivateRooms") allow_private_rooms: bool = false,
+    @std.Json(omit_empty, rename: "allowedRepos") allowed_repos: Vec<RepoKey> = [],
     arch: str,
     @std.Json(omit_empty) backends: Vec<Backend> = [],
     @std.Json(rename: "cpuCores") cpu_cores: u32,

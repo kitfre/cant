@@ -944,6 +944,7 @@ fn node_summary_schema() -> Value {
             "toolchains": { "type": "array", "items": { "type": "string" } },
             "labels": { "type": "array", "items": { "type": "string" } },
             "allowPrivateRooms": { "type": "boolean" },
+            "allowedRepos": { "type": "array", "items": { "type": "string" } },
             "activeSessions": { "type": "integer", "minimum": 0 },
             "lastSeenMs": { "type": "integer", "minimum": 0 }
         }

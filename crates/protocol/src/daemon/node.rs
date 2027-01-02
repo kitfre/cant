@@ -152,6 +152,8 @@ pub struct NodeSummary {
     pub labels: Vec<String>,
     #[serde(default)]
     pub allow_private_rooms: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_repos: Vec<RepoKey>,
     #[serde(default)]
     pub active_sessions: u32,
     pub last_seen_ms: u64,

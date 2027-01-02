@@ -40,11 +40,11 @@ pub(crate) struct RemoteSessionBinding {
 
 impl SessionManager {
     pub fn set_node_hub(&self, hub: Arc<NodeHub>) {
-        let _ = self.node_hub.set(hub);
+        let _ = self.node_hub.set(Arc::downgrade(&hub));
     }
 
     pub fn node_hub(&self) -> Option<Arc<NodeHub>> {
-        self.node_hub.get().cloned()
+        self.node_hub.get().and_then(std::sync::Weak::upgrade)
     }
 
     pub(crate) fn comms(&self) -> &Arc<crate::comms::CommsHub> {
@@ -63,6 +63,7 @@ impl SessionManager {
         parent_session_id: Option<String>,
         role: AgentRole,
         guest: Option<Backend>,
+        admission: SessionAdmission,
         node_id: NodeId,
         node_name: String,
         assignment_id: String,
@@ -76,28 +77,44 @@ impl SessionManager {
                 .parse()
                 .unwrap_or_else(|_| SessionGuest::from(crate::config::GuestId::Janet))
         };
-        let (bound_channel, resolved_handle, bound_guest) =
-            if let Some(ch_ref) = channel_id.as_deref() {
-                let (id, bound_handle, bound_guest) = self
-                    .comms
-                    .bind_new_session_checked(
-                        &session_id,
-                        &cwd_path,
-                        parsed_driver.harness_kind(),
-                        handle.as_deref(),
-                        ch_ref,
-                        SessionAdmission::LocalAdmin,
-                        |_, backend| {
-                            Ok(backend
-                                .map(SessionGuest::from)
-                                .unwrap_or_else(default_guest))
-                        },
-                    )
-                    .inspect_err(|_| self.comms.detach_peer(&session_id))?;
-                (Some(id), Some(bound_handle), Some(bound_guest))
+        let (bound_channel, resolved_handle, bound_guest) = if let Some(ch_ref) =
+            channel_id.as_deref()
+        {
+            let private_invite = admission == SessionAdmission::LocalAdmin
+                && self.comms.channel_is_member_only(ch_ref);
+            if private_invite
+                && role == AgentRole::Steward
+                && self.inner.lock().unwrap().bound_stewards(ch_ref) > 0
+            {
+                return Err(
+                    "Room already has a steward. Stop or remove it before starting another.".into(),
+                );
+            }
+            let effective_admission = if private_invite {
+                SessionAdmission::LocalAdmin
             } else {
-                (None, handle, None)
+                SessionAdmission::Agent
             };
+            let (id, bound_handle, bound_guest) = self
+                .comms
+                .bind_new_session_checked(
+                    &session_id,
+                    &cwd_path,
+                    parsed_driver.harness_kind(),
+                    handle.as_deref(),
+                    ch_ref,
+                    effective_admission,
+                    |_, backend| {
+                        Ok(backend
+                            .map(SessionGuest::from)
+                            .unwrap_or_else(default_guest))
+                    },
+                )
+                .inspect_err(|_| self.comms.detach_peer(&session_id))?;
+            (Some(id), Some(bound_handle), Some(bound_guest))
+        } else {
+            (None, handle, None)
+        };
 
         let repl_guest = Some(
             guest
@@ -250,11 +267,13 @@ impl SessionManager {
 
     /// Ingest a sequenced `SessionEvent` forwarded from `node_id`, enforcing exact
     /// `(node_id, assignment_id, lease_epoch)` ownership and monotonic `event_seq` deduplication.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_remote_session_event(
         &self,
         assignment_id: &str,
         lease_epoch: u64,
         node_id: &NodeId,
+        allow_private_rooms: bool,
         event_seq: u64,
         turn_seq: u64,
         event: RemoteSessionEvent,
@@ -554,7 +573,9 @@ impl SessionManager {
         }
 
         if let Some((sid, cwd_path, ch_id, body)) = channel_post {
-            let _ = self.comms.send_message(&sid, &cwd_path, &ch_id, body);
+            if allow_private_rooms || !self.comms.channel_is_member_only(&ch_id) {
+                let _ = self.comms.send_message(&sid, &cwd_path, &ch_id, body);
+            }
         }
 
         if let Some(rec) = usage_record {
@@ -626,6 +647,95 @@ impl SessionManager {
     }
 
     /// Mark a single remote session as `Interrupted` (e.g. after Hub boot grace expiry).
+    /// Rehydrate a `RemoteSessionBinding` onto a SQLite-hydrated `SessionEntry` during Hub boot
+    /// grace so a reconnecting node resumes events, control calls, and prompts seamlessly.
+    /// Returns `Some(channel_id)` when the session was rehydrated, or `None` if absent/terminal.
+    pub(crate) fn rehydrate_remote_session(
+        &self,
+        session_id: &str,
+        node_id: NodeId,
+        node_name: String,
+        assignment_id: String,
+        lease_epoch: u64,
+        slot_id: Option<SlotId>,
+    ) -> Option<Option<String>> {
+        let mut inner = self.inner.lock().unwrap();
+        let entry = inner.sessions.get_mut(session_id)?;
+        if matches!(
+            entry.summary.status,
+            SessionStatus::Stopped | SessionStatus::Error
+        ) {
+            return None;
+        }
+        let language_id = entry
+            .repl_guest
+            .map(|g| g.as_str().to_owned())
+            .unwrap_or_else(|| self.language.id.to_owned());
+        entry.summary.node_id = Some(node_id.clone());
+        entry.summary.node_name = Some(node_name);
+        entry.remote = Some(RemoteSessionBinding {
+            node_id,
+            assignment_id,
+            lease_epoch,
+            slot_id,
+            last_event_seq: 0,
+            active_turn_seq: entry.next_turn_seq,
+            turn_started_ms: None,
+            turn_tool_calls: 0,
+            turn_tool_errors: 0,
+            turn_usage: TurnTokenUsage::default(),
+            handle_turn: 0,
+            language_id,
+        });
+        Some(entry.summary.channel_id.clone())
+    }
+
+    /// Restore a boot-grace remote session back to `Idle` when its worker node reconnects and
+    /// reconciles the matching `(node_id, assignment_id, lease_epoch)`.
+    pub(crate) fn resume_reconciled_remote_session(
+        &self,
+        session_id: &str,
+        node_id: &NodeId,
+        assignment_id: &str,
+        lease_epoch: u64,
+        allow_from_boot_grace: bool,
+    ) -> bool {
+        let updated = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return false;
+            };
+            let matches = entry.remote.as_ref().is_some_and(|r| {
+                &r.node_id == node_id
+                    && r.assignment_id == assignment_id
+                    && r.lease_epoch == lease_epoch
+            });
+            if !matches {
+                return false;
+            }
+            match entry.summary.status {
+                SessionStatus::Stopped | SessionStatus::Error => return false,
+                SessionStatus::Interrupted | SessionStatus::Hibernated
+                    if !allow_from_boot_grace =>
+                {
+                    return false;
+                }
+                SessionStatus::Interrupted
+                | SessionStatus::Hibernated
+                | SessionStatus::Starting => {
+                    entry.summary.status = SessionStatus::Idle;
+                    entry.summary.last_error = None;
+                    Some(self.visible_summary(entry))
+                }
+                _ => None,
+            }
+        };
+        if let Some(summary) = updated {
+            self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+        }
+        true
+    }
+
     pub(crate) fn interrupt_remote_session(&self, session_id: &str, reason: &str) {
         let updated = {
             let mut inner = self.inner.lock().unwrap();

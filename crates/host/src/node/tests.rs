@@ -84,13 +84,27 @@ struct TestHubHarness {
     addr: SocketAddr,
     tls_fp: [u8; 32],
     shutdown: CancellationToken,
+    srv_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl TestHubHarness {
     async fn start() -> Self {
+        Self::start_with_disabled(Vec::new()).await
+    }
+
+    async fn start_with_disabled(disabled_namespaces: Vec<String>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         fs::create_dir_all(&data_dir).unwrap();
+        Self::start_in_dir(tmp, data_dir, disabled_namespaces, false).await
+    }
+
+    async fn start_in_dir(
+        tmp: tempfile::TempDir,
+        data_dir: PathBuf,
+        disabled_namespaces: Vec<String>,
+        run_boot_grace: bool,
+    ) -> Self {
         let (store, _) = StateStore::open(&crate::config::PersistenceConfig {
             enabled: true,
             data_dir: Some(data_dir.clone()),
@@ -120,10 +134,14 @@ impl TestHubHarness {
             Arc::clone(&store),
             Arc::clone(&sessions),
             catalog,
+            disabled_namespaces,
             fast_timings(),
         );
         sessions.set_node_hub(Arc::clone(&hub));
         let shutdown = CancellationToken::new();
+        if run_boot_grace {
+            hub.start_boot_grace(shutdown.clone()).await;
+        }
         let srv = spawn_node_server(
             "127.0.0.1:0".parse().unwrap(),
             &tls_mat,
@@ -143,6 +161,14 @@ impl TestHubHarness {
             addr,
             tls_fp,
             shutdown,
+            srv_task: Some(srv.task),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.shutdown.cancel();
+        if let Some(task) = self.srv_task.take() {
+            let _ = task.await;
         }
     }
 }
@@ -214,6 +240,19 @@ async fn enroll_mock_node(
     labels: Vec<String>,
     repos: Vec<NodeRepoInventory>,
 ) -> WebSocketStream<TlsStream<TcpStream>> {
+    enroll_mock_node_with_nonce(h, kp, join_str, node_name, labels, repos)
+        .await
+        .0
+}
+
+async fn enroll_mock_node_with_nonce(
+    h: &TestHubHarness,
+    kp: &HybridKeypair,
+    join_str: &str,
+    node_name: &str,
+    labels: Vec<String>,
+    repos: Vec<NodeRepoInventory>,
+) -> (WebSocketStream<TlsStream<TcpStream>>, [u8; 32]) {
     let token = JoinToken::decode(join_str).unwrap();
     let tls_fp = token.hub_tls_sha256_bytes().unwrap();
     let hub_pk = token.hub_public_key().unwrap();
@@ -316,7 +355,7 @@ async fn enroll_mock_node(
     let Some(WsNodeHubFrame::Ready { .. }) = ws_recv(&mut ws).await else {
         panic!("expected Ready after Authenticate");
     };
-    ws
+    (ws, hub_nonce_bytes)
 }
 
 async fn reconnect_mock_node(
@@ -457,7 +496,7 @@ async fn pq_tls_node_auth_key_rotation_and_instant_revocation() {
 
     let kp1 = HybridKeypair::generate().unwrap();
     let node_id = kp1.node_id();
-    let mut ws = enroll_mock_node(
+    let (mut ws, live_hub_nonce) = enroll_mock_node_with_nonce(
         &h,
         &kp1,
         &join_str,
@@ -472,9 +511,43 @@ async fn pq_tls_node_auth_key_rotation_and_instant_revocation() {
     assert_eq!(nodes[0].id, node_id);
     assert_eq!(nodes[0].status, NodeHealth::Online);
 
-    // Live 4-signature key rotation over authenticated WS.
+    // Live 4-signature key rotation: unbound random nonce MUST be rejected!
     let kp2 = HybridKeypair::generate().unwrap();
-    let nonce = random_bytes_32().unwrap();
+    let bad_nonce = random_bytes_32().unwrap();
+    let t_bad = transcript_rotate(
+        &h.hub.hub_id(),
+        &node_id,
+        &h.tls_fp,
+        2,
+        kp1.public_key(),
+        kp2.public_key(),
+        &bad_nonce,
+    );
+    let bad_proof = sign_rotation(&kp1, &kp2, &t_bad).unwrap();
+    ws_send(
+        &mut ws,
+        &WsNodeClientFrame::RotateKey {
+            new_ed25519_pk: URL_SAFE_NO_PAD.encode(&kp2.public_key().ed25519_pk),
+            new_mldsa65_pk: URL_SAFE_NO_PAD.encode(&kp2.public_key().mldsa65_pk),
+            challenge_nonce: URL_SAFE_NO_PAD.encode(bad_nonce),
+            old_ed25519_sig: URL_SAFE_NO_PAD.encode(&bad_proof.old_sig.ed25519_sig),
+            old_mldsa65_sig: URL_SAFE_NO_PAD.encode(&bad_proof.old_sig.mldsa65_sig),
+            new_ed25519_sig: URL_SAFE_NO_PAD.encode(&bad_proof.new_sig.ed25519_sig),
+            new_mldsa65_sig: URL_SAFE_NO_PAD.encode(&bad_proof.new_sig.mldsa65_sig),
+        },
+    )
+    .await;
+    let Some(WsNodeHubFrame::ControlResponse {
+        ok: false,
+        error: Some(err_msg),
+        ..
+    }) = ws_recv(&mut ws).await
+    else {
+        panic!("expected rejected ControlResponse for unbound RotateKey nonce");
+    };
+    assert!(err_msg.contains("challenge_nonce"));
+
+    // Signing with the connection's live hub_nonce succeeds!
     let t_rot = transcript_rotate(
         &h.hub.hub_id(),
         &node_id,
@@ -482,7 +555,7 @@ async fn pq_tls_node_auth_key_rotation_and_instant_revocation() {
         2,
         kp1.public_key(),
         kp2.public_key(),
-        &nonce,
+        &live_hub_nonce,
     );
     let proof = sign_rotation(&kp1, &kp2, &t_rot).unwrap();
     ws_send(
@@ -490,7 +563,7 @@ async fn pq_tls_node_auth_key_rotation_and_instant_revocation() {
         &WsNodeClientFrame::RotateKey {
             new_ed25519_pk: URL_SAFE_NO_PAD.encode(&kp2.public_key().ed25519_pk),
             new_mldsa65_pk: URL_SAFE_NO_PAD.encode(&kp2.public_key().mldsa65_pk),
-            challenge_nonce: URL_SAFE_NO_PAD.encode(nonce),
+            challenge_nonce: URL_SAFE_NO_PAD.encode(live_hub_nonce),
             old_ed25519_sig: URL_SAFE_NO_PAD.encode(&proof.old_sig.ed25519_sig),
             old_mldsa65_sig: URL_SAFE_NO_PAD.encode(&proof.old_sig.mldsa65_sig),
             new_ed25519_sig: URL_SAFE_NO_PAD.encode(&proof.new_sig.ed25519_sig),
@@ -500,6 +573,35 @@ async fn pq_tls_node_auth_key_rotation_and_instant_revocation() {
     .await;
     let Some(WsNodeHubFrame::ControlResponse { ok: true, .. }) = ws_recv(&mut ws).await else {
         panic!("expected ok ControlResponse for RotateKey");
+    };
+
+    // Replaying the consumed live_hub_nonce a second time MUST fail closed!
+    let kp3 = HybridKeypair::generate().unwrap();
+    let t_replay = transcript_rotate(
+        &h.hub.hub_id(),
+        &node_id,
+        &h.tls_fp,
+        3,
+        kp2.public_key(),
+        kp3.public_key(),
+        &live_hub_nonce,
+    );
+    let replay_proof = sign_rotation(&kp2, &kp3, &t_replay).unwrap();
+    ws_send(
+        &mut ws,
+        &WsNodeClientFrame::RotateKey {
+            new_ed25519_pk: URL_SAFE_NO_PAD.encode(&kp3.public_key().ed25519_pk),
+            new_mldsa65_pk: URL_SAFE_NO_PAD.encode(&kp3.public_key().mldsa65_pk),
+            challenge_nonce: URL_SAFE_NO_PAD.encode(live_hub_nonce),
+            old_ed25519_sig: URL_SAFE_NO_PAD.encode(&replay_proof.old_sig.ed25519_sig),
+            old_mldsa65_sig: URL_SAFE_NO_PAD.encode(&replay_proof.old_sig.mldsa65_sig),
+            new_ed25519_sig: URL_SAFE_NO_PAD.encode(&replay_proof.new_sig.ed25519_sig),
+            new_mldsa65_sig: URL_SAFE_NO_PAD.encode(&replay_proof.new_sig.mldsa65_sig),
+        },
+    )
+    .await;
+    let Some(WsNodeHubFrame::ControlResponse { ok: false, .. }) = ws_recv(&mut ws).await else {
+        panic!("replayed RotateKey nonce must be rejected");
     };
     drop(ws);
 
@@ -529,6 +631,7 @@ async fn pq_tls_node_auth_key_rotation_and_instant_revocation() {
             None,
             AgentRole::Peer,
             None,
+            SessionAdmission::LocalAdmin,
             node_id.clone(),
             "mac-studio".into(),
             "asgn_rev_1".into(),
@@ -715,6 +818,7 @@ async fn blast_radius_isolation_private_rooms_cross_node_and_root_mismatch() {
             model: None,
             guest: None,
             role: AgentRole::Peer,
+            admission: SessionAdmission::LocalAdmin,
             channel_id: Some(private_ch.id.clone()),
             handle: Some("worker-a".into()),
             parent_session_id: None,
@@ -740,6 +844,7 @@ async fn blast_radius_isolation_private_rooms_cross_node_and_root_mismatch() {
                 model: None,
                 guest: None,
                 role: AgentRole::Peer,
+                admission: SessionAdmission::LocalAdmin,
                 channel_id: Some(ch_id),
                 handle: Some("worker-b".into()),
                 parent_session_id: None,
@@ -851,11 +956,23 @@ async fn blast_radius_isolation_private_rooms_cross_node_and_root_mismatch() {
         .iter()
         .any(|n| n.contains("files") || n.contains("system")));
 
-    // 6. Flip node-b's allow_private_rooms to false -> next private-room ControlCall MUST fail closed!
+    // 6. Flip node-b's allow_private_rooms to false -> Hub immediately fences active private-room
+    // assignment (sending RevokeAssignment) AND rejects subsequent ControlCall!
     h.hub
         .update_node_policy(kp_b.node_id(), Some(false), None, false)
         .await
         .unwrap();
+    let Some(WsNodeHubFrame::RevokeAssignment {
+        assignment_id: rev_aid,
+        reason,
+        ..
+    }) = ws_recv(&mut ws_b).await
+    else {
+        panic!("expected immediate RevokeAssignment when allow_private_rooms flipped to false");
+    };
+    assert_eq!(rev_aid, assignment_id);
+    assert!(reason.contains("private room"));
+
     ws_send(
         &mut ws_b,
         &WsNodeClientFrame::ControlCallRequest {
@@ -869,16 +986,12 @@ async fn blast_radius_isolation_private_rooms_cross_node_and_root_mismatch() {
     )
     .await;
     let Some(WsNodeHubFrame::ControlResponse {
-        call_id,
-        ok: false,
-        error: Some(err_msg),
-        ..
+        call_id, ok: false, ..
     }) = ws_recv(&mut ws_b).await
     else {
         panic!("private-room ControlCall after policy revoke must fail closed");
     };
     assert_eq!(call_id, "after-revoke-private");
-    assert!(err_msg.contains("private rooms"));
 }
 
 #[tokio::test]
@@ -1076,6 +1189,7 @@ async fn remote_diff_read_file_reverse_delta_and_quarantined_land_e2e() {
                 model: None,
                 guest: None,
                 role: AgentRole::Peer,
+                admission: SessionAdmission::LocalAdmin,
                 channel_id: None,
                 handle: None,
                 parent_session_id: None,
@@ -1463,6 +1577,7 @@ async fn disconnect_reconnect_event_seq_dedup_and_lease_fencing() {
                 model: Some("test-model".into()),
                 guest: None,
                 role: AgentRole::Peer,
+                admission: SessionAdmission::LocalAdmin,
                 channel_id: Some(ch_id),
                 handle: Some("mac-peer".into()),
                 parent_session_id: None,
@@ -1554,9 +1669,8 @@ async fn disconnect_reconnect_event_seq_dedup_and_lease_fencing() {
         .count();
     assert_eq!(usage_lines_before, 1);
 
-    // Disconnect and reconnect reporting active assignment + an unknown stale assignment!
-    drop(ws);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Seamless connection replacement (reconnect BEFORE old conn disconnects) reconciles
+    // the active assignment with Keep and revokes unknown assignments.
     let (mut ws2, reconcile) = reconnect_mock_node(
         &h,
         &kp.node_id(),
@@ -1577,10 +1691,11 @@ async fn disconnect_reconnect_event_seq_dedup_and_lease_fencing() {
                 last_event_seq: 0,
             },
         ],
-        inv,
+        inv.clone(),
     )
     .await
     .unwrap();
+    drop(ws);
     assert!(reconcile.contains(&ReconcileAction::Keep {
         assignment_id: assignment_id.clone(),
         lease_epoch,
@@ -1648,5 +1763,828 @@ async fn disconnect_reconnect_event_seq_dedup_and_lease_fencing() {
         !msgs3.iter().any(|m| m.body == "late fenced reply"),
         "fenced lease_epoch frames must be dropped"
     );
-    let _ = SessionAdmission::LocalAdmin;
+    // Full disconnect -> Interrupted assignment must NOT receive Keep on subsequent reconnect!
+    drop(ws2);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_ws3, reconcile_after_drop) = reconnect_mock_node(
+        &h,
+        &kp.node_id(),
+        &kp,
+        vec![NodeActiveAssignment {
+            assignment_id: assignment_id.clone(),
+            lease_epoch,
+            session_id: session_id.clone(),
+            slot_id: SlotId("slot-1".into()),
+            last_event_seq: 3,
+        }],
+        inv,
+    )
+    .await
+    .unwrap();
+    assert!(reconcile_after_drop.iter().any(|r| matches!(
+        r,
+        ReconcileAction::Revoke {
+            assignment_id: aid,
+            ..
+        } if aid == &assignment_id
+    )));
+}
+
+#[tokio::test]
+async fn grouped_cant_channels_private_room_block_and_hub_disabled_namespaces() {
+    // Configure Hub with `skills` namespace disabled — remote nodes must never bypass it.
+    let h = TestHubHarness::start_with_disabled(vec!["skills".into()]).await;
+
+    let tmp_repos = tempfile::tempdir().unwrap();
+    let hub_repo = tmp_repos.path().join("spindle");
+    let hub_root = init_git_repo(&hub_repo);
+    let repo_key = RepoKey::parse("spindle").unwrap();
+
+    let public_ch = h
+        .comms
+        .open_channel(
+            "owner",
+            &hub_repo,
+            OpenChannelOpts {
+                name: Some("pub-room".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    let _private_ch = h
+        .comms
+        .create_private_room(
+            "owner",
+            "owner",
+            &hub_repo,
+            PrivateRoomOpts {
+                name: Some("top-secret".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let (join_str, _) = h
+        .hub
+        .create_enrollment_token(
+            Some("node-restricted".into()),
+            Some(300),
+            vec![repo_key.clone()],
+            false,
+        )
+        .await
+        .unwrap();
+    let kp = HybridKeypair::generate().unwrap();
+    let inv = vec![NodeRepoInventory {
+        repo_key: repo_key.clone(),
+        vcs: Vcs::Git,
+        root_commits: vec![hub_root.clone()],
+        base_ref: Some("trunk".into()),
+        slots: vec![idle_slot("slot-pub-1")],
+    }];
+    let mut ws = enroll_mock_node(
+        &h,
+        &kp,
+        &join_str,
+        "node-restricted",
+        vec!["linux".into()],
+        inv,
+    )
+    .await;
+
+    // Verify NodeSummary.allowed_repos is populated from NodeRecord.
+    let listed = h.hub.list_nodes().await.unwrap();
+    assert_eq!(listed[0].allowed_repos, vec![repo_key.clone()]);
+
+    let hub_repo_summary = RepoSummary {
+        id: RepoId("r-spindle".into()),
+        repo_key: Some(repo_key.clone()),
+        root_commit: Some(hub_root.clone()),
+        repo: hub_repo.clone(),
+        vcs: Vcs::Git,
+        limit: 1,
+        base_ref: Some("trunk".into()),
+        sccache: None,
+        overlay: vec![],
+        overlay_entries: vec![],
+        run_cmd: None,
+        slots: vec![],
+    };
+    let start_task = {
+        let hub = Arc::clone(&h.hub);
+        let ch_id = public_ch.id.clone();
+        tokio::spawn(async move {
+            hub.start_remote_session(StartRemoteSessionRequest {
+                repo_summary: hub_repo_summary,
+                base_ref: "trunk".into(),
+                driver: "pi".into(),
+                model: None,
+                guest: None,
+                role: AgentRole::Peer,
+                admission: SessionAdmission::LocalAdmin,
+                channel_id: Some(ch_id),
+                handle: Some("worker-pub".into()),
+                parent_session_id: None,
+                system_prompt: None,
+                skills_snapshot: vec![],
+                target_node: Some("node-restricted".into()),
+                required_labels: vec![],
+            })
+            .await
+        })
+    };
+    let Some(WsNodeHubFrame::StartSession {
+        assignment_id,
+        lease_epoch,
+        ..
+    }) = ws_recv(&mut ws).await
+    else {
+        panic!("expected StartSession");
+    };
+    ws_send(
+        &mut ws,
+        &WsNodeClientFrame::AssignmentAck {
+            assignment_id: assignment_id.clone(),
+            lease_epoch,
+            slot_id: Some(SlotId("slot-pub-1".into())),
+            ok: true,
+            error: None,
+            missing_base: None,
+        },
+    )
+    .await;
+    let _sess = start_task.await.unwrap().unwrap();
+
+    // 1. Hub-authoritative disabled_namespaces: node sends `disabled_namespaces: []` -> `cant_skills`
+    //    MUST still be excluded from ControlToolsRequest AND rejected on ControlCallRequest!
+    ws_send(
+        &mut ws,
+        &WsNodeClientFrame::ControlToolsRequest {
+            call_id: "tools-disabled-check".into(),
+            assignment_id: assignment_id.clone(),
+            lease_epoch,
+            disabled_namespaces: vec![],
+        },
+    )
+    .await;
+    let Some(WsNodeHubFrame::ControlResponse {
+        call_id,
+        ok: true,
+        value: Some(tools_val),
+        ..
+    }) = ws_recv(&mut ws).await
+    else {
+        panic!("expected ControlToolsResponse");
+    };
+    assert_eq!(call_id, "tools-disabled-check");
+    assert!(
+        !tools_val
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"].as_str() == Some("cant_skills")),
+        "Hub-disabled namespace 'skills' must be stripped even when client sends disabled_namespaces=[]"
+    );
+
+    ws_send(
+        &mut ws,
+        &WsNodeClientFrame::ControlCallRequest {
+            call_id: "call-disabled-skills".into(),
+            assignment_id: assignment_id.clone(),
+            lease_epoch,
+            disabled_namespaces: vec![],
+            tool: "cant_skills".into(),
+            arguments: serde_json::json!({ "action": "list" }),
+        },
+    )
+    .await;
+    let Some(WsNodeHubFrame::ControlResponse {
+        call_id, ok: false, ..
+    }) = ws_recv(&mut ws).await
+    else {
+        panic!("Hub-disabled namespace call must be rejected");
+    };
+    assert_eq!(call_id, "call-disabled-skills");
+
+    // 2. Grouped `cant_channels` private-room / DM blocks (both visibility=private, to=DM, and #name ref!).
+    for (cid, args) in [
+        (
+            "priv-open",
+            serde_json::json!({ "action": "open", "name": "sneaky", "visibility": "private" }),
+        ),
+        (
+            "dm-open",
+            serde_json::json!({ "action": "open", "to": "owner" }),
+        ),
+        (
+            "priv-update",
+            serde_json::json!({ "action": "update", "channel": "#pub-room", "visibility": "private" }),
+        ),
+        (
+            "priv-by-name",
+            serde_json::json!({ "action": "read", "channel": "#top-secret" }),
+        ),
+    ] {
+        ws_send(
+            &mut ws,
+            &WsNodeClientFrame::ControlCallRequest {
+                call_id: cid.into(),
+                assignment_id: assignment_id.clone(),
+                lease_epoch,
+                disabled_namespaces: vec![],
+                tool: "cant_channels".into(),
+                arguments: args,
+            },
+        )
+        .await;
+        let Some(WsNodeHubFrame::ControlResponse {
+            call_id,
+            ok: false,
+            error: Some(err_msg),
+            ..
+        }) = ws_recv(&mut ws).await
+        else {
+            panic!("expected private-room rejection for {cid}");
+        };
+        assert_eq!(call_id, cid);
+        assert!(
+            err_msg.contains("private rooms"),
+            "expected private-room error for {cid}, got: {err_msg}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cross_node_slot_id_collision_rejected_and_reset_refresh_restamp_metadata() {
+    let h = TestHubHarness::start().await;
+
+    let tmp_repos = tempfile::tempdir().unwrap();
+    let hub_repo = tmp_repos.path().join("spindle");
+    let hub_root = init_git_repo(&hub_repo);
+    let repo_key = RepoKey::parse("spindle").unwrap();
+
+    // 1. merge_pool_snapshot MUST reject remote SlotIds colliding with local Hub slots OR another node's slots.
+    let local_snap = PoolSnapshot {
+        epoch: "ep-1".into(),
+        rev: 1,
+        repos: vec![RepoSummary {
+            id: RepoId("r-spindle".into()),
+            repo_key: Some(repo_key.clone()),
+            root_commit: Some(hub_root.clone()),
+            repo: hub_repo.clone(),
+            vcs: Vcs::Git,
+            limit: 1,
+            base_ref: Some("trunk".into()),
+            sccache: None,
+            overlay: vec![],
+            overlay_entries: vec![],
+            run_cmd: None,
+            slots: vec![idle_slot("local-slot-1")],
+        }],
+        unavailable_repos: vec![],
+        nodes: vec![],
+    };
+    let overlay = RemotePoolOverlay {
+        nodes: vec![],
+        node_repos: vec![
+            RemoteNodeInventoryView {
+                node_id: cant_protocol::daemon::NodeId("node_1111111111111111".into()),
+                node_name: "node-a".into(),
+                status: NodeHealth::Online,
+                labels: vec!["linux".into()],
+                allowed_repos: vec![],
+                repos: vec![NodeRepoInventory {
+                    repo_key: repo_key.clone(),
+                    vcs: Vcs::Git,
+                    root_commits: vec![hub_root.clone()],
+                    base_ref: Some("trunk".into()),
+                    slots: vec![idle_slot("local-slot-1"), idle_slot("shared-slot")],
+                }],
+            },
+            RemoteNodeInventoryView {
+                node_id: cant_protocol::daemon::NodeId("node_2222222222222222".into()),
+                node_name: "node-b".into(),
+                status: NodeHealth::Online,
+                labels: vec!["macos".into()],
+                allowed_repos: vec![],
+                repos: vec![NodeRepoInventory {
+                    repo_key: repo_key.clone(),
+                    vcs: Vcs::Git,
+                    root_commits: vec![hub_root.clone()],
+                    base_ref: Some("trunk".into()),
+                    slots: vec![idle_slot("shared-slot"), idle_slot("node-b-only")],
+                }],
+            },
+        ],
+    };
+    let merged = merge_pool_snapshot(local_snap, &overlay);
+    let slots = &merged.repos[0].slots;
+    assert_eq!(
+        slots.len(),
+        3,
+        "colliding local & cross-node slots must be dropped"
+    );
+    assert_eq!(slots[0].id.0, "local-slot-1");
+    assert_eq!(slots[0].node_id, None, "local slot must not be shadowed");
+    assert_eq!(slots[1].id.0, "shared-slot");
+    assert_eq!(slots[1].node_name.as_deref(), Some("node-a"));
+    assert_eq!(slots[2].id.0, "node-b-only");
+    assert_eq!(slots[2].node_name.as_deref(), Some("node-b"));
+
+    // 2. remote_slot_refresh & remote_slot_reset unconditionally re-stamp Hub-authoritative metadata.
+    let (join_str, _) = h
+        .hub
+        .create_enrollment_token(Some("honest-name".into()), Some(300), vec![], false)
+        .await
+        .unwrap();
+    let kp = HybridKeypair::generate().unwrap();
+    let node_id = kp.node_id();
+    let mut ws = enroll_mock_node(
+        &h,
+        &kp,
+        &join_str,
+        "honest-name",
+        vec!["arm64".into()],
+        vec![],
+    )
+    .await;
+
+    let mut spoofed_slot = idle_slot("slot-1");
+    spoofed_slot.node_id = Some(cant_protocol::daemon::NodeId(
+        "node_ffffffffffffffff".into(),
+    ));
+    spoofed_slot.node_name = Some("spoofed-victim".into());
+    spoofed_slot.node_labels = vec!["evil".into()];
+    spoofed_slot.node_status = Some(NodeHealth::Revoked);
+
+    let refresh_fut = h.hub.remote_slot_refresh(&node_id, SlotId("slot-1".into()));
+    let (refresh_res, _) = tokio::join!(refresh_fut, async {
+        let Some(WsNodeHubFrame::SlotRefresh { req_id, .. }) = ws_recv(&mut ws).await else {
+            panic!("expected SlotRefresh");
+        };
+        ws_send(
+            &mut ws,
+            &WsNodeClientFrame::RpcResult {
+                req_id,
+                ok: true,
+                value: Some(serde_json::to_value(&spoofed_slot).unwrap()),
+                error: None,
+            },
+        )
+        .await;
+    });
+    match refresh_res.unwrap() {
+        PoolReply::Updated { slot } => {
+            assert_eq!(slot.node_id, Some(node_id.clone()));
+            assert_eq!(slot.node_name.as_deref(), Some("honest-name"));
+            assert_eq!(slot.node_labels, vec!["arm64".to_string()]);
+            assert_eq!(slot.node_status, Some(NodeHealth::Online));
+        }
+        other => panic!("unexpected reply: {other:?}"),
+    }
+
+    let reset_fut =
+        h.hub
+            .remote_slot_reset(&node_id, SlotId("slot-1".into()), SlotVersion(1), true);
+    let (reset_res, _) = tokio::join!(reset_fut, async {
+        let Some(WsNodeHubFrame::SlotReset { req_id, .. }) = ws_recv(&mut ws).await else {
+            panic!("expected SlotReset");
+        };
+        ws_send(
+            &mut ws,
+            &WsNodeClientFrame::RpcResult {
+                req_id,
+                ok: true,
+                value: Some(serde_json::to_value(&spoofed_slot).unwrap()),
+                error: None,
+            },
+        )
+        .await;
+    });
+    match reset_res.unwrap() {
+        PoolReply::Updated { slot } => {
+            assert_eq!(slot.node_id, Some(node_id));
+            assert_eq!(slot.node_name.as_deref(), Some("honest-name"));
+            assert_eq!(slot.node_labels, vec!["arm64".to_string()]);
+            assert_eq!(slot.node_status, Some(NodeHealth::Online));
+        }
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn non_colocated_jj_remote_land_cas_and_ref_cleanup() {
+    let h = TestHubHarness::start().await;
+
+    let tmp_repos = tempfile::tempdir().unwrap();
+    let jj_home = tmp_repos.path().join("jj-home");
+    fs::create_dir_all(&jj_home).unwrap();
+    let jj_sync = |dir: &Path, args: &[&str]| -> String {
+        let out = StdCommand::new("jj")
+            .current_dir(dir)
+            .env("JJ_CONFIG", "/dev/null")
+            .env("HOME", &jj_home)
+            .env("XDG_CONFIG_HOME", jj_home.join("config"))
+            .env("JJ_USER", "Cant Test")
+            .env("JJ_EMAIL", "test@example.com")
+            .args(["--no-pager", "--color=never"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "jj {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    // Create a pure NON-colocated jj repo (`jj git init --no-colocate`) with bookmark `trunk`.
+    let hub_jj = tmp_repos.path().join("hub-jj");
+    fs::create_dir_all(&hub_jj).unwrap();
+    jj_sync(&hub_jj, &["git", "init", "--no-colocate"]);
+    fs::write(hub_jj.join("README.md"), "base\n").unwrap();
+    jj_sync(&hub_jj, &["commit", "-m", "initial"]);
+    jj_sync(&hub_jj, &["bookmark", "create", "trunk", "-r", "@-"]);
+    // Do NOT run `jj git export` — verify `resolve_hub_ref_rev` resolves directly via `jj`!
+    let base_rev = crate::node::hub::resolve_hub_ref_rev(&hub_jj, Vcs::Jj, "trunk")
+        .await
+        .expect("resolve_hub_ref_rev must resolve non-exported jj bookmark");
+    let hub_git_dir = resolve_repo_git_dir(&hub_jj, Vcs::Jj).unwrap();
+    let hub_roots = root_commit_oids(&hub_git_dir).await.unwrap();
+    assert!(!hub_roots.is_empty());
+
+    // Create a worker Git clone from Hub's internal jj git backing store & commit atop `base_rev`.
+    let node_repo = tmp_repos.path().join("node-git");
+    git_sync(
+        tmp_repos.path(),
+        &[
+            "clone",
+            "-q",
+            hub_git_dir.to_str().unwrap(),
+            node_repo.to_str().unwrap(),
+        ],
+    );
+    git_sync(&node_repo, &["checkout", "-q", "-B", "trunk", &base_rev.0]);
+    fs::write(node_repo.join("jj_remote.txt"), "from remote node\n").unwrap();
+    git_sync(&node_repo, &["add", "jj_remote.txt"]);
+    git_sync(&node_repo, &["commit", "-q", "-m", "remote jj change"]);
+    let node_head = Revision(git_sync(&node_repo, &["rev-parse", "HEAD"]));
+
+    let repo_key = RepoKey::parse("spindle-jj").unwrap();
+    let (join_str, _) = h
+        .hub
+        .create_enrollment_token(Some("jj-worker".into()), Some(300), vec![], false)
+        .await
+        .unwrap();
+    let kp = HybridKeypair::generate().unwrap();
+    let node_id = kp.node_id();
+    let mut ws = enroll_mock_node(&h, &kp, &join_str, "jj-worker", vec![], vec![]).await;
+
+    let hub_repo_summary = RepoSummary {
+        id: RepoId("r-jj".into()),
+        repo_key: Some(repo_key),
+        root_commit: Some(hub_roots[0].clone()),
+        repo: hub_jj.clone(),
+        vcs: Vcs::Jj,
+        limit: 1,
+        base_ref: Some("trunk".into()),
+        sccache: None,
+        overlay: vec![],
+        overlay_entries: vec![],
+        run_cmd: None,
+        slots: vec![],
+    };
+    let ready_slot = SlotSummary {
+        id: SlotId("jj-slot-1".into()),
+        path: PathBuf::from("/workspace/demo/jj-slot-1"),
+        version: SlotVersion(2),
+        state: SlotState::ReadyToLand {
+            last_owner: LeaseOwner::External {
+                client: "cli".into(),
+                run_id: "r1".into(),
+                expires_at_ms: 99_999,
+            },
+            task: "land-jj".into(),
+            base_ref: "trunk".into(),
+            head_rev: node_head.clone(),
+            commit_count: 1,
+        },
+        base_rev: Some(base_rev.clone()),
+        head_rev: Some(node_head.clone()),
+        head_subject: None,
+        head_label: None,
+        ahead: Some(1),
+        observed_at_ms: Some(2_000),
+        busy: false,
+        sccache: SccacheStatus::Off,
+        node_id: Some(node_id.clone()),
+        node_name: Some("jj-worker".into()),
+        node_labels: vec![],
+        node_status: Some(NodeHealth::Online),
+    };
+
+    let bundle_tmp = tempfile::tempdir().unwrap();
+    let bundle_out = bundle_tmp.path().join("jj-land.bundle");
+    let art = create_landing_bundle(
+        &node_repo,
+        Vcs::Git,
+        &base_rev,
+        &node_head,
+        &bundle_out,
+        DEFAULT_MAX_BUNDLE_BYTES,
+    )
+    .await
+    .unwrap();
+    let bundle_bytes = fs::read(&art.path).unwrap();
+
+    // 1. Valid non-colocated jj remote land advances bookmark via CAS and leaves ZERO `refs/cant/landing/*`.
+    let land_fut = h
+        .hub
+        .remote_slot_land(&hub_repo_summary, &ready_slot, SlotVersion(2), None);
+    let (land_res, _) = tokio::join!(land_fut, async {
+        let Some(WsNodeHubFrame::SlotCreateBundle {
+            req_id, transfer, ..
+        }) = ws_recv(&mut ws).await
+        else {
+            panic!("expected SlotCreateBundle");
+        };
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(&transfer.url_path)
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, format!("Bearer {}", transfer.token))
+            .header(header::CONTENT_LENGTH, bundle_bytes.len())
+            .header(HEADER_TRANSFER_SHA256, encode_hex_32(&art.sha256))
+            .body(Full::new(Bytes::from(bundle_bytes.clone())))
+            .unwrap();
+        let (st, _, _) = https_request(h.addr, h.tls_fp, req).await;
+        assert_eq!(st, StatusCode::OK);
+        ws_send(
+            &mut ws,
+            &WsNodeClientFrame::RpcResult {
+                req_id,
+                ok: true,
+                value: None,
+                error: None,
+            },
+        )
+        .await;
+    });
+    assert!(
+        land_res.is_ok(),
+        "non-colocated jj remote land failed: {land_res:?}"
+    );
+
+    let after_rev = crate::node::hub::resolve_hub_ref_rev(&hub_jj, Vcs::Jj, "trunk")
+        .await
+        .unwrap();
+    assert_eq!(after_rev, node_head);
+
+    let leftover_refs = git_sync(
+        &hub_git_dir,
+        &["for-each-ref", "--format=%(refname)", "refs/cant/landing"],
+    );
+    assert!(
+        leftover_refs.is_empty(),
+        "temporary landing ref must be cleaned up before jj git export, found: {leftover_refs}"
+    );
+
+    // 2. Stale base_rev (trunk already moved to `node_head`) MUST fail with PoolError::Conflict
+    //    and ALSO leave zero leftover `refs/cant/landing/*` refs!
+    let stale_fut = h
+        .hub
+        .remote_slot_land(&hub_repo_summary, &ready_slot, SlotVersion(2), None);
+    let (stale_res, _) = tokio::join!(stale_fut, async {
+        let Some(WsNodeHubFrame::SlotCreateBundle {
+            req_id, transfer, ..
+        }) = ws_recv(&mut ws).await
+        else {
+            panic!("expected SlotCreateBundle for stale land");
+        };
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(&transfer.url_path)
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, format!("Bearer {}", transfer.token))
+            .header(header::CONTENT_LENGTH, bundle_bytes.len())
+            .header(HEADER_TRANSFER_SHA256, encode_hex_32(&art.sha256))
+            .body(Full::new(Bytes::from(bundle_bytes.clone())))
+            .unwrap();
+        let (st, _, _) = https_request(h.addr, h.tls_fp, req).await;
+        assert_eq!(st, StatusCode::OK);
+        ws_send(
+            &mut ws,
+            &WsNodeClientFrame::RpcResult {
+                req_id,
+                ok: true,
+                value: None,
+                error: None,
+            },
+        )
+        .await;
+    });
+    assert_eq!(stale_res.unwrap_err().code, PoolError::Conflict);
+    let leftover_after_err = git_sync(
+        &hub_git_dir,
+        &["for-each-ref", "--format=%(refname)", "refs/cant/landing"],
+    );
+    assert!(
+        leftover_after_err.is_empty(),
+        "temporary landing ref must be cleaned up on error too, found: {leftover_after_err}"
+    );
+}
+
+#[tokio::test]
+async fn hub_restart_boot_grace_rehydration_and_missing_assignment_reconciliation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let tmp_repos = tempfile::tempdir().unwrap();
+    let hub_repo = tmp_repos.path().join("spindle");
+    let hub_root = init_git_repo(&hub_repo);
+    let repo_key = RepoKey::parse("spindle").unwrap();
+
+    // --- Hub Boot 1: enroll node and start 2 remote sessions ---
+    let h1 = TestHubHarness::start_in_dir(
+        tempfile::tempdir().unwrap(),
+        data_dir.clone(),
+        vec![],
+        false,
+    )
+    .await;
+    let public_ch = h1
+        .comms
+        .open_channel(
+            "owner",
+            &hub_repo,
+            OpenChannelOpts {
+                name: Some("boot-grace".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+
+    let (join_str, _) = h1
+        .hub
+        .create_enrollment_token(Some("mac-reboot".into()), Some(300), vec![], false)
+        .await
+        .unwrap();
+    let kp = HybridKeypair::generate().unwrap();
+    let node_id = kp.node_id();
+    let inv = vec![NodeRepoInventory {
+        repo_key: repo_key.clone(),
+        vcs: Vcs::Git,
+        root_commits: vec![hub_root.clone()],
+        base_ref: Some("trunk".into()),
+        slots: vec![idle_slot("slot-keep"), idle_slot("slot-lost")],
+    }];
+    let mut ws1 = enroll_mock_node(&h1, &kp, &join_str, "mac-reboot", vec![], inv.clone()).await;
+
+    let hub_repo_summary = RepoSummary {
+        id: RepoId("r-spindle".into()),
+        repo_key: Some(repo_key.clone()),
+        root_commit: Some(hub_root.clone()),
+        repo: hub_repo.clone(),
+        vcs: Vcs::Git,
+        limit: 2,
+        base_ref: Some("trunk".into()),
+        sccache: None,
+        overlay: vec![],
+        overlay_entries: vec![],
+        run_cmd: None,
+        slots: vec![],
+    };
+
+    let mut started = Vec::new();
+    for (handle, slot_name) in [("peer-keep", "slot-keep"), ("peer-lost", "slot-lost")] {
+        let start_task = {
+            let hub = Arc::clone(&h1.hub);
+            let ch_id = public_ch.id.clone();
+            let rs = hub_repo_summary.clone();
+            let handle = handle.to_owned();
+            tokio::spawn(async move {
+                hub.start_remote_session(StartRemoteSessionRequest {
+                    repo_summary: rs,
+                    base_ref: "trunk".into(),
+                    driver: "pi".into(),
+                    model: None,
+                    guest: None,
+                    role: AgentRole::Peer,
+                    admission: SessionAdmission::LocalAdmin,
+                    channel_id: Some(ch_id),
+                    handle: Some(handle),
+                    parent_session_id: None,
+                    system_prompt: None,
+                    skills_snapshot: vec![],
+                    target_node: Some("mac-reboot".into()),
+                    required_labels: vec![],
+                })
+                .await
+            })
+        };
+        let Some(WsNodeHubFrame::StartSession {
+            assignment_id,
+            lease_epoch,
+            session_id,
+            ..
+        }) = ws_recv(&mut ws1).await
+        else {
+            panic!("expected StartSession for {handle}");
+        };
+        ws_send(
+            &mut ws1,
+            &WsNodeClientFrame::AssignmentAck {
+                assignment_id: assignment_id.clone(),
+                lease_epoch,
+                slot_id: Some(SlotId(slot_name.into())),
+                ok: true,
+                error: None,
+                missing_base: None,
+            },
+        )
+        .await;
+        let _ = start_task.await.unwrap().unwrap();
+        started.push((assignment_id, lease_epoch, session_id, slot_name.to_owned()));
+    }
+    let (keep_aid, keep_epoch, keep_sid, keep_slot) = started[0].clone();
+    let (_lost_aid, _lost_epoch, lost_sid, _lost_slot) = started[1].clone();
+
+    // Flush async SQLite writer and shut down Hub 1 cleanly while node is still running
+    // (simulating a Hub daemon restart so active assignments persist for Boot 2's boot grace).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h1.shutdown().await;
+    drop(ws1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // --- Hub Boot 2: open same data_dir with `start_boot_grace` ---
+    let h2 = TestHubHarness::start_in_dir(tmp, data_dir, vec![], true).await;
+
+    // Node reconnects within boot grace reporting ONLY `keep_aid` (simulating `lost_aid` died on worker).
+    let (mut ws2, reconcile) = reconnect_mock_node(
+        &h2,
+        &node_id,
+        &kp,
+        vec![NodeActiveAssignment {
+            assignment_id: keep_aid.clone(),
+            lease_epoch: keep_epoch,
+            session_id: keep_sid.clone(),
+            slot_id: SlotId(keep_slot),
+            last_event_seq: 0,
+        }],
+        inv,
+    )
+    .await
+    .unwrap();
+    assert!(
+        reconcile.contains(&ReconcileAction::Keep {
+            assignment_id: keep_aid.clone(),
+            lease_epoch: keep_epoch,
+        }),
+        "boot-grace assignment reported by reconnecting node must receive Keep: {reconcile:?}"
+    );
+
+    // `keep_sid` MUST be rehydrated and active (Idle) so ControlCall works seamlessly!
+    let (all_sessions, _) = h2.sessions.list_sessions();
+    let keep_sess = all_sessions.iter().find(|s| s.id == keep_sid).unwrap();
+    assert_eq!(keep_sess.status, SessionStatus::Idle);
+    assert_eq!(keep_sess.node_id, Some(node_id.clone()));
+
+    // `lost_sid` (NOT reported by the reconnected node) MUST be immediately Interrupted!
+    let lost_sess = all_sessions.iter().find(|s| s.id == lost_sid).unwrap();
+    assert_eq!(lost_sess.status, SessionStatus::Interrupted);
+    assert!(
+        lost_sess
+            .last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("missing after node reconnect"),
+        "expected missing-assignment reason, got: {:?}",
+        lost_sess.last_error
+    );
+
+    // Rehydrated session accepts live ControlCallRequest on Hub 2!
+    ws_send(
+        &mut ws2,
+        &WsNodeClientFrame::ControlCallRequest {
+            call_id: "boot-grace-ctrl".into(),
+            assignment_id: keep_aid,
+            lease_epoch: keep_epoch,
+            disabled_namespaces: vec![],
+            tool: "cant_room".into(),
+            arguments: serde_json::json!({ "action": "list" }),
+        },
+    )
+    .await;
+    let Some(WsNodeHubFrame::ControlResponse {
+        call_id, ok: true, ..
+    }) = ws_recv(&mut ws2).await
+    else {
+        panic!("rehydrated boot-grace session must accept ControlCallRequest");
+    };
+    assert_eq!(call_id, "boot-grace-ctrl");
 }

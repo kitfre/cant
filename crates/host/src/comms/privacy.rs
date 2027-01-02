@@ -310,4 +310,17 @@ impl CommsHub {
             .get(id)
             .is_some_and(|ch| ch.visibility == ChannelVisibility::Private)
     }
+
+    /// Resolve a channel by ID or `#name` and report whether it is member-only
+    /// (`ChannelKind::Direct` DM or `ChannelVisibility::Private`).
+    pub(crate) fn channel_is_member_only(&self, channel_ref: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let Ok(id) = super::resolve_channel_locked(&inner, channel_ref) else {
+            return false;
+        };
+        inner
+            .channels
+            .get(&id)
+            .is_some_and(ChannelRecord::member_only)
+    }
 }

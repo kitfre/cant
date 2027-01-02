@@ -540,6 +540,7 @@ async fn serve_epoch(
             Arc::clone(manager.store()),
             Arc::clone(manager.sessions()),
             Arc::clone(manager.catalog()),
+            manager.pool_config.disabled_namespaces.clone(),
             crate::node::hub::NodeHubTimings::default(),
         );
         manager.sessions().set_node_hub(Arc::clone(&hub));
