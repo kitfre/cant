@@ -118,6 +118,9 @@ pub(super) struct Settings {
 #[derive(Args)]
 pub(super) struct Add {
     repo: PathBuf,
+    /// Logical RepoKey slug used to match this repository across distributed worker nodes
+    #[arg(long, value_parser = parse_repo_key)]
+    key: Option<cant_protocol::daemon::RepoKey>,
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
     slots: Option<u32>,
     #[arg(long)]
@@ -194,6 +197,10 @@ fn parse_overlay(arg: &str) -> Result<OverlayEntry, String> {
     })
 }
 
+fn parse_repo_key(raw: &str) -> Result<cant_protocol::daemon::RepoKey, String> {
+    cant_protocol::daemon::RepoKey::parse(raw).map_err(str::to_owned)
+}
+
 fn canonical(path: &Path) -> Result<PathBuf, String> {
     let resolved = path
         .canonicalize()
@@ -210,6 +217,7 @@ fn add(cfg: &mut CantConfig, args: Add) -> Result<(), String> {
         return Err(format!("Repository already configured: {}", repo.display()));
     }
     let mut entry = RepoPoolConfig {
+        key: args.key,
         slots: args.slots,
         base_ref: args.base_ref,
         overlay: args.overlay,

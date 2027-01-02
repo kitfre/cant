@@ -26,6 +26,21 @@ use crate::{
 };
 use cant_protocol::pool::*;
 pub use command::{Acquire, Claimant, Fence, WorkspacePoolManager, WriterStatus};
+
+/// If `name` is an isolated Hub-synced base ref (`cant/bases/<40-or-64-lowercase-hex-oid>`),
+/// return the commit OID suffix.
+pub(crate) fn cant_base_oid(name: &str) -> Option<&str> {
+    let oid = name.strip_prefix("cant/bases/")?;
+    if matches!(oid.len(), 40 | 64)
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Some(oid)
+    } else {
+        None
+    }
+}
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,

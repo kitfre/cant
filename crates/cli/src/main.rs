@@ -1,6 +1,7 @@
 mod checkpoint_check;
 mod guest;
 mod hook;
+mod node_cli;
 mod pool_cli;
 mod sdk;
 
@@ -296,6 +297,11 @@ enum Commands {
         action: Option<pool_cli::PoolCommand>,
         #[command(flatten)]
         status: pool_cli::Status,
+    },
+    /// Manage distributed PQ-TLS worker nodes (Hub admin and worker runtime)
+    Node {
+        #[command(subcommand)]
+        action: node_cli::NodeCommand,
     },
     /// Inspect or garbage-collect Cant's durable state store
     Storage {
@@ -1097,6 +1103,12 @@ async fn run(cli: Cli) -> Result<(), String> {
             require_local("pool")?;
             let action = action.unwrap_or(pool_cli::PoolCommand::Status(status));
             pool_cli::run(&socket, cfg.clone(), action).await
+        }
+        Commands::Node { action } => {
+            if action.requires_local_hub() {
+                require_local("node")?;
+            }
+            node_cli::run(&socket, action).await
         }
         Commands::Storage { action } => match action.unwrap_or(StorageCommand::Status) {
             StorageCommand::Status => {

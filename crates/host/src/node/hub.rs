@@ -2178,24 +2178,29 @@ impl NodeHub {
             ..
         }) = &ack
         {
-            let tmp_dir = tempfile::Builder::new()
+            let bundle_res = match tempfile::Builder::new()
                 .prefix("cant-rev-bundle-")
                 .tempdir()
-                .map_err(|e| format!("temp dir failed: {e}"))?;
-            let bundle_path = tmp_dir.path().join("reverse.bundle");
-            let artifact = create_reverse_delta_bundle(
-                &req.repo_summary.repo,
-                req.repo_summary.vcs,
-                &base_rev,
-                node_tips,
-                &bundle_path,
-                DEFAULT_MAX_BUNDLE_BYTES,
-            )
-            .await
-            .map_err(|e| format!("reverse delta bundle creation failed: {e}"));
+            {
+                Ok(tmp_dir) => {
+                    let bundle_path = tmp_dir.path().join("reverse.bundle");
+                    create_reverse_delta_bundle(
+                        &req.repo_summary.repo,
+                        req.repo_summary.vcs,
+                        &base_rev,
+                        node_tips,
+                        &bundle_path,
+                        DEFAULT_MAX_BUNDLE_BYTES,
+                    )
+                    .await
+                    .map(|art| (tmp_dir, art))
+                    .map_err(|e| format!("reverse delta bundle creation failed: {e}"))
+                }
+                Err(e) => Err(format!("temp dir failed: {e}")),
+            };
 
-            match artifact {
-                Ok(art) => {
+            match bundle_res {
+                Ok((tmp_dir, art)) => {
                     match self.transfers.mint_download(
                         selected.node_id.clone(),
                         art.path,
@@ -2397,10 +2402,11 @@ impl NodeHub {
             let has_matching_idle = live.repos.iter().any(|inv| {
                 &inv.repo_key == repo_key
                     && inv.root_commits.contains(hub_root)
-                    && inv
+                    && (inv
                         .slots
                         .iter()
                         .any(|s| matches!(s.state, SlotState::Idle) && !s.busy)
+                        || (inv.slots.len() as u32) < inv.slot_limit)
             });
             if !has_matching_idle {
                 continue;

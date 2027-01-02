@@ -26,7 +26,12 @@ use std::{
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
 };
 
+// Release runner binaries stay well below 512 MiB; unoptimized debug binaries with full DWARF
+// symbols (e.g. `cant-monty-runner` linking `cant-host`) can exceed 512 MiB during `cargo test`.
+#[cfg(not(debug_assertions))]
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg(debug_assertions)]
+const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct PinnedRunner {

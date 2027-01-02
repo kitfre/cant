@@ -427,7 +427,11 @@ fn check_ref_paths(p: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 pub(super) async fn target(p: &Path, name: &str) -> Result<Revision> {
-    let branch = format!("refs/heads/{name}");
+    let branch = if let Some(oid) = super::cant_base_oid(name) {
+        format!("refs/cant/bases/{oid}")
+    } else {
+        format!("refs/heads/{name}")
+    };
     git(p, &["check-ref-format", &branch]).await?;
     check_ref_paths(p, &branch)?;
     let check = run(p, Vcs::Git, &["show-ref", "--verify", "--quiet", &branch]).await?;

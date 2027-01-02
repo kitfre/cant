@@ -159,6 +159,10 @@ pub struct NodeSummary {
     pub last_seen_ms: u64,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Repository and slot inventory reported by a worker node for one `RepoKey`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -170,6 +174,8 @@ pub struct NodeRepoInventory {
     pub root_commits: Vec<Revision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub slot_limit: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slots: Vec<SlotSummary>,
 }

@@ -466,9 +466,12 @@ impl SessionManager {
                     } else {
                         entry.next_turn_seq.saturating_add(1)
                     };
-                    entry.next_turn_seq = entry.next_turn_seq.max(effective_seq);
+                    // Allocate a distinct monotonic sequence number for the assistant turn so it
+                    // never collides with the user prompt turn (which already took `turn_seq`).
+                    let assistant_seq = entry.next_turn_seq.max(effective_seq).saturating_add(1);
+                    entry.next_turn_seq = assistant_seq;
                     let turn = SessionTurn {
-                        seq: effective_seq,
+                        seq: assistant_seq,
                         role: "assistant".into(),
                         text: text.clone(),
                         timestamp_ms: now,

@@ -735,6 +735,7 @@ async fn blast_radius_isolation_private_rooms_cross_node_and_root_mismatch() {
                         vcs: Vcs::Git,
                         root_commits: vec![wrong_root.clone()],
                         base_ref: Some("trunk".into()),
+                        slot_limit: 0,
                         slots: vec![idle_slot("slot-wrong-root")],
                     },
                     NodeRepoInventory {
@@ -742,6 +743,7 @@ async fn blast_radius_isolation_private_rooms_cross_node_and_root_mismatch() {
                         vcs: Vcs::Git,
                         root_commits: vec![hub_root.clone()],
                         base_ref: Some("trunk".into()),
+                        slot_limit: 0,
                         slots: vec![idle_slot("slot-unauth")],
                     },
                 ],
@@ -778,6 +780,7 @@ async fn blast_radius_isolation_private_rooms_cross_node_and_root_mismatch() {
         vcs: Vcs::Git,
         root_commits: vec![hub_root.clone()],
         base_ref: Some("trunk".into()),
+        slot_limit: 0,
         slots: vec![idle_slot("slot-idle-1")],
     }];
     let mut ws_a = enroll_mock_node(
@@ -1157,6 +1160,7 @@ async fn remote_diff_read_file_reverse_delta_and_quarantined_land_e2e() {
             vcs: Vcs::Git,
             root_commits: vec![hub_root.clone()],
             base_ref: Some("trunk".into()),
+            slot_limit: 0,
             slots: vec![idle_slot("remote-slot-1")],
         }],
     )
@@ -1538,6 +1542,7 @@ async fn disconnect_reconnect_event_seq_dedup_and_lease_fencing() {
         vcs: Vcs::Git,
         root_commits: vec![hub_root.clone()],
         base_ref: Some("trunk".into()),
+        slot_limit: 0,
         slots: vec![idle_slot("slot-1")],
     }];
     let mut ws = enroll_mock_node(
@@ -1841,6 +1846,7 @@ async fn grouped_cant_channels_private_room_block_and_hub_disabled_namespaces() 
         vcs: Vcs::Git,
         root_commits: vec![hub_root.clone()],
         base_ref: Some("trunk".into()),
+        slot_limit: 0,
         slots: vec![idle_slot("slot-pub-1")],
     }];
     let mut ws = enroll_mock_node(
@@ -2059,6 +2065,7 @@ async fn cross_node_slot_id_collision_rejected_and_reset_refresh_restamp_metadat
                     vcs: Vcs::Git,
                     root_commits: vec![hub_root.clone()],
                     base_ref: Some("trunk".into()),
+                    slot_limit: 0,
                     slots: vec![idle_slot("local-slot-1"), idle_slot("shared-slot")],
                 }],
             },
@@ -2073,6 +2080,7 @@ async fn cross_node_slot_id_collision_rejected_and_reset_refresh_restamp_metadat
                     vcs: Vcs::Git,
                     root_commits: vec![hub_root.clone()],
                     base_ref: Some("trunk".into()),
+                    slot_limit: 0,
                     slots: vec![idle_slot("shared-slot"), idle_slot("node-b-only")],
                 }],
             },
@@ -2441,6 +2449,7 @@ async fn hub_restart_boot_grace_rehydration_and_missing_assignment_reconciliatio
         vcs: Vcs::Git,
         root_commits: vec![hub_root.clone()],
         base_ref: Some("trunk".into()),
+        slot_limit: 0,
         slots: vec![idle_slot("slot-keep"), idle_slot("slot-lost")],
     }];
     let mut ws1 = enroll_mock_node(&h1, &kp, &join_str, "mac-reboot", vec![], inv.clone()).await;

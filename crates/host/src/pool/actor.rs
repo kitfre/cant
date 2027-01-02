@@ -1860,6 +1860,10 @@ impl Journal {
             self.slot.dirty(DirtyReason::WriterUnverified);
             return Ok(None);
         }
+        if matches!(action, Action::Release(_, _, WriterStatus::Fenced)) {
+            self.slot.dirty(DirtyReason::Fenced);
+            return Ok(None);
+        }
         // A confirmed discard of unprovable lineage uses the same in-place
         // reset as the operator, but only against the reviewed bytes and base.
         if matches!(action, Action::Discard(_)) && self.slot.unverified_lineage() {

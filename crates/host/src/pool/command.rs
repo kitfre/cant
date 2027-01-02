@@ -35,6 +35,7 @@ pub struct Fence {
 pub enum WriterStatus {
     Quiescent,
     Unverified,
+    Fenced,
 }
 
 pub(super) enum Credential {
@@ -567,7 +568,7 @@ impl WorkspacePoolManager {
     }
 
     // Production callers must go through PoolRuntime's writer fence.
-    pub(super) async fn reset_detailed(
+    pub(crate) async fn reset_detailed(
         &self,
         slot: SlotId,
         version: SlotVersion,

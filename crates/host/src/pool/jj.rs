@@ -146,24 +146,36 @@ pub(super) fn registration(repo: &Repository, s: &SlotRecord) -> Result<()> {
     }
     ensure(found)
 }
-async fn bookmark(p: &Path, op: &str, name: &str) -> Result<Revision> {
-    let value = at(
-        p,
-        op,
-        &[
-            "bookmark",
-            "list",
-            &format!("exact:{name}"),
-            "-T",
-            r#"if(!remote, conflict ++ "\n")"#,
-        ],
-    )
-    .await?;
-    if value.is_empty() {
-        return Err(PoolError::NotFound);
+fn base_revset(name: &str) -> String {
+    if let Some(oid) = super::cant_base_oid(name) {
+        format!("commit_id({oid})")
+    } else {
+        format!(r#"exactly(bookmarks(exact:"{name}"),1)"#)
     }
-    ensure(value == "false\n")?;
-    let set = format!(r#"exactly(bookmarks(exact:"{name}"),1)"#);
+}
+
+async fn bookmark(p: &Path, op: &str, name: &str) -> Result<Revision> {
+    let set = if let Some(oid) = super::cant_base_oid(name) {
+        format!("commit_id({oid})")
+    } else {
+        let value = at(
+            p,
+            op,
+            &[
+                "bookmark",
+                "list",
+                &format!("exact:{name}"),
+                "-T",
+                r#"if(!remote, conflict ++ "\n")"#,
+            ],
+        )
+        .await?;
+        if value.is_empty() {
+            return Err(PoolError::NotFound);
+        }
+        ensure(value == "false\n")?;
+        format!(r#"exactly(bookmarks(exact:"{name}"),1)"#)
+    };
     let target = revision(&log(p, op, &set, "commit_id").await?)?;
     ensure(
         log(
@@ -507,17 +519,15 @@ async fn idle_rewrite(
 
     // Keep the parent on the bookmark's ancestry even after a later fast
     // forward. Its change ID and its own parents must not change either.
-    let parent = format!(r#"@- & ::exactly(bookmarks(exact:"{}"),1)"#, a.base_ref);
+    let base_rs = base_revset(&a.base_ref);
+    let parent = format!(r#"@- & ::({base_rs})"#);
     let identity = r#"change_id ++ " " ++ parents.map(|c| c.commit_id()).join(",")"#;
     let original = log(p, checkpoint, &parent, identity).await?;
     ensure(!original.is_empty())?;
     // For this single-commit stack, exclusivity is exactly a private,
     // unprotected visible head. Check that and bookmark ancestry even on
     // unrelated ops; an identical commit ID pins its parents and tree.
-    let set = format!(
-        r#"(@ & visible_heads() & (::exactly(bookmarks(exact:"{}"),1))+) ~ ({PROTECTED})"#,
-        a.base_ref
-    );
+    let set = format!(r#"(@ & visible_heads() & (::({base_rs}))+) ~ ({PROTECTED})"#);
     let tip = r#"commit_id ++ " " ++ working_copies.map(|w| w.name()).join(",")"#;
     let mut cursor = old.cursor.clone();
     let mut state_at: BTreeMap<&str, Scratch> = BTreeMap::new();
