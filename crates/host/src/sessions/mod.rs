@@ -2622,6 +2622,7 @@ impl SessionManager {
                 .flatten(),
             resume_handle,
             strict_native,
+            isolate_node_env: false,
         };
         let mut proc = match InteractiveBackend::spawn_resolved(
             Ok(driver),

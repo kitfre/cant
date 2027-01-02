@@ -26,11 +26,12 @@ use crate::node::crypto::{
 };
 use crate::node::probe::probe_host_capabilities;
 use crate::node::server::MAX_NODE_FRAME_BYTES;
-use crate::node::tls::{build_client_config, ClientTlsTrust};
+use crate::node::tls::{build_client_config, cert_sha256, ClientTlsTrust};
 use crate::node::transfers::HEADER_TRANSFER_SHA256;
 use crate::node::worker_config::{
-    ensure_state_dir, hub_http_origin, load_node_config, load_or_generate_node_identity,
-    save_node_config, save_node_identity, WorkerNodeConfig,
+    ensure_state_dir, hub_http_origin, load_node_config, load_node_identity, node_config_path,
+    node_identity_path, save_node_config, save_node_identity, validate_hub_ws_url,
+    WorkerNodeConfig,
 };
 use crate::pool::{
     resolve_repo_git_dir, root_commit_oids, Acquire, Claimant, VcsBackend, WorkspacePoolManager,
@@ -44,8 +45,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use cant_protocol::daemon::{
     Backend, DaemonRequest, DaemonResponse, NodeActiveAssignment, NodeCapabilities,
-    NodeRepoInventory, PermissionRequest, ReconcileAction, RemoteSessionEvent, RepoKey,
-    TransferGrant, WsNodeClientFrame, WsNodeHubFrame, PROTOCOL_V2,
+    NodeRepoInventory, PermissionRequest, ReconcileAction, RemoteSessionEvent, ReplLaunchId,
+    RepoKey, TransferGrant, WsNodeClientFrame, WsNodeHubFrame, PROTOCOL_V2,
 };
 use cant_protocol::pool::{
     LeaseId, PoolReply, PoolSnapshot, RepoId, Revision, SlotId, SlotState, SlotSummary,
@@ -96,6 +97,77 @@ const TRANSFER_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 /// Timeout for a local `git fetch` fallback before returning `missing_base`.
 const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum Unix domain socket path length we will bind (safely below macOS's 104-byte `sun_path`).
+const MAX_UNIX_SOCK_PATH_BYTES: usize = 96;
+
+/// Non-blocking exclusive advisory file lock (`<state_dir>/.node.lock`) preventing concurrent
+/// `cant node run`, `cant node rotate-key`, and `cant node join` processes from colliding on the
+/// same worker state directory.
+struct NodeStateLock {
+    _file: fs::File,
+}
+
+impl NodeStateLock {
+    fn try_acquire(state_dir: &Path) -> Result<Self, String> {
+        let lock_path = state_dir.join(".node.lock");
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "refusing non-regular node lock path '{}'",
+                    lock_path.display()
+                ));
+            }
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts
+            .open(&lock_path)
+            .map_err(|e| format!("opening node state lock '{}': {e}", lock_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod 0600 '{}': {e}", lock_path.display()))?;
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => Err(format!(
+                "worker state directory '{}' is locked by another `cant node` process (stop `cant node run` before rotating keys or starting another worker)",
+                state_dir.display()
+            )),
+            Err(fs::TryLockError::Error(e)) => Err(format!(
+                "acquiring exclusive lock on '{}': {e}",
+                lock_path.display()
+            )),
+        }
+    }
+}
+
+fn is_valid_commit_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64)
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_assignment_id(assignment_id: &str) -> Result<(), String> {
+    if assignment_id.is_empty()
+        || assignment_id.len() > 128
+        || assignment_id.contains('/')
+        || assignment_id.contains('\\')
+        || assignment_id.contains("..")
+        || assignment_id.chars().any(char::is_control)
+    {
+        return Err(format!("invalid assignment_id '{assignment_id}'"));
+    }
+    Ok(())
+}
+
 /// Runtime options for `run_worker`.
 #[derive(Debug, Clone)]
 pub struct WorkerRunOptions {
@@ -130,7 +202,19 @@ pub async fn join_hub(
     let token =
         JoinToken::decode(join_token_raw).map_err(|e| format!("invalid join token: {e}"))?;
     let state_dir = ensure_state_dir(state_dir)?;
-    let kp = load_or_generate_node_identity(&state_dir)?;
+    let _lock = NodeStateLock::try_acquire(&state_dir)?;
+
+    if fs::symlink_metadata(node_config_path(&state_dir)).is_ok()
+        || fs::symlink_metadata(node_identity_path(&state_dir)).is_ok()
+    {
+        return Err(format!(
+            "node state directory '{}' already contains enrollment state (node.json or node-identity.key); refusing to overwrite or reuse identity across Hubs",
+            state_dir.display()
+        ));
+    }
+
+    // Generate keypair purely in memory; persist identity + config ONLY after Hub accepts enrollment.
+    let kp = HybridKeypair::generate().map_err(|e| e.to_string())?;
     let cfg = WorkerNodeConfig::from_join_token(
         &token,
         kp.node_id(),
@@ -139,12 +223,14 @@ pub async fn join_hub(
         true,
         trust_system_ca,
     )?;
+    cfg.validate()?;
 
-    let tls_fp = cfg.hub_tls_fingerprint()?;
     let hub_pk = cfg.hub_public_key()?;
     let secret = token.secret_bytes().map_err(|e| e.to_string())?;
     let token_hash = hash_enrollment_secret(&secret);
     let client_nonce = random_bytes_32().map_err(|e| e.to_string())?;
+
+    let (mut ws, tls_fp) = connect_node_ws(&cfg).await?;
     let t_enroll = transcript_enroll(
         &cfg.hub_id,
         &tls_fp,
@@ -155,7 +241,6 @@ pub async fn join_hub(
     );
     let enroll_sig = kp.sign(&t_enroll).map_err(|e| e.to_string())?;
 
-    let (mut ws, _tls_fp) = connect_node_ws(&cfg).await?;
     send_client_frame(
         &mut ws,
         &WsNodeClientFrame::Enroll {
@@ -187,7 +272,11 @@ pub async fn join_hub(
     .await?;
     close_ws_cleanly(&mut ws).await;
 
-    save_node_config(&state_dir, &cfg)?;
+    save_node_identity(&state_dir, &kp)?;
+    if let Err(err) = save_node_config(&state_dir, &cfg) {
+        let _ = fs::remove_file(node_identity_path(&state_dir));
+        return Err(err);
+    }
     Ok(cfg)
 }
 
@@ -196,13 +285,13 @@ pub async fn join_hub(
 /// incremented `key_version`.
 pub async fn rotate_node_key(state_dir: &Path) -> Result<u64, String> {
     let state_dir = ensure_state_dir(state_dir)?;
+    let _lock = NodeStateLock::try_acquire(&state_dir)?;
     let mut cfg = load_node_config(&state_dir)?;
-    let old_kp = load_or_generate_node_identity(&state_dir)?;
-    let tls_fp = cfg.hub_tls_fingerprint()?;
+    let old_kp = load_node_identity(&state_dir)?;
     let hub_pk = cfg.hub_public_key()?;
 
     let client_nonce = random_bytes_32().map_err(|e| e.to_string())?;
-    let (mut ws, _) = connect_node_ws(&cfg).await?;
+    let (mut ws, tls_fp) = connect_node_ws(&cfg).await?;
     send_client_frame(
         &mut ws,
         &WsNodeClientFrame::Hello {
@@ -255,21 +344,35 @@ pub async fn rotate_node_key(state_dir: &Path) -> Result<u64, String> {
     )
     .await?;
 
-    let resp = tokio::time::timeout(Duration::from_secs(15), recv_hub_frame(&mut ws))
-        .await
-        .map_err(|_| "timed out waiting for Hub key rotation ack".to_owned())??;
-    match resp {
-        WsNodeHubFrame::ControlResponse { ok: true, .. } => {
-            save_node_identity(&state_dir, &new_kp)?;
-            cfg.key_version = next_version;
-            save_node_config(&state_dir, &cfg)?;
-            close_ws_cleanly(&mut ws).await;
-            Ok(next_version)
+    // Loop reading Hub frames until the `rotate_key` ack arrives or the bounded deadline expires,
+    // servicing any interleaved `Ping` heartbeats and ignoring unrelated control traffic.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for Hub key rotation ack".to_owned());
         }
-        WsNodeHubFrame::ControlResponse { error, .. } => {
-            Err(error.unwrap_or_else(|| "Hub rejected key rotation".to_owned()))
+        let resp = tokio::time::timeout(remaining, recv_hub_frame(&mut ws))
+            .await
+            .map_err(|_| "timed out waiting for Hub key rotation ack".to_owned())??;
+        match resp {
+            WsNodeHubFrame::Ping { ts_ms } => {
+                send_client_frame(&mut ws, &WsNodeClientFrame::Pong { ts_ms }).await?;
+            }
+            WsNodeHubFrame::ControlResponse {
+                call_id, ok, error, ..
+            } if call_id == "rotate_key" => {
+                if ok {
+                    save_node_identity(&state_dir, &new_kp)?;
+                    cfg.key_version = next_version;
+                    save_node_config(&state_dir, &cfg)?;
+                    close_ws_cleanly(&mut ws).await;
+                    return Ok(next_version);
+                }
+                return Err(error.unwrap_or_else(|| "Hub rejected key rotation".to_owned()));
+            }
+            _ => continue,
         }
-        other => Err(format!("unexpected frame after RotateKey: {other:?}")),
     }
 }
 
@@ -305,8 +408,9 @@ pub async fn run_worker_until_signal(opts: WorkerRunOptions) -> Result<(), Strin
 /// Run the persistent outbound `cant node` worker loop until `shutdown` is cancelled.
 pub async fn run_worker(opts: WorkerRunOptions, shutdown: CancellationToken) -> Result<(), String> {
     let state_dir = ensure_state_dir(&opts.state_dir)?;
+    let _node_lock = NodeStateLock::try_acquire(&state_dir)?;
     let cfg = load_node_config(&state_dir)?;
-    let kp = Arc::new(load_or_generate_node_identity(&state_dir)?);
+    let kp = Arc::new(load_node_identity(&state_dir)?);
 
     // Initialize local worker SQLite store + WorkspacePoolManager for explicitly registered repos.
     let db_dir = state_dir.join("db");
@@ -321,13 +425,70 @@ pub async fn run_worker(opts: WorkerRunOptions, shutdown: CancellationToken) -> 
 
     let pool_root = state_dir.join("pool");
     fs::create_dir_all(&pool_root).map_err(|e| format!("creating worker pool dir: {e}"))?;
-    let sockets_dir = state_dir.join("sockets");
-    fs::create_dir_all(&sockets_dir).map_err(|e| format!("creating worker sockets dir: {e}"))?;
+    let pi_sessions_dir = state_dir.join("pi-sessions");
+    if let Ok(meta) = fs::symlink_metadata(&pi_sessions_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "refusing symlinked or non-directory pi-sessions path '{}'",
+                pi_sessions_dir.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(&pi_sessions_dir)
+            .map_err(|e| format!("creating worker pi-sessions dir: {e}"))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&sockets_dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(&pi_sessions_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 0700 '{}': {e}", pi_sessions_dir.display()))?;
     }
+    let default_sockets_dir = state_dir.join("sockets");
+    if let Ok(meta) = fs::symlink_metadata(&default_sockets_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "refusing symlinked or non-directory sockets path '{}'",
+                default_sockets_dir.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(&default_sockets_dir)
+            .map_err(|e| format!("creating worker sockets dir: {e}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&default_sockets_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 0700 '{}': {e}", default_sockets_dir.display()))?;
+    }
+    // Keep Unix socket paths well under macOS's 104-byte `sun_path` limit: if `<state_dir>/sockets`
+    // is too long for `a-<12-hex>.sock`, fall back to a private `0700` temp dir under `/tmp`.
+    let sample_sock_len = default_sockets_dir
+        .join("a-0123456789ab.sock")
+        .as_os_str()
+        .as_encoded_bytes()
+        .len();
+    let (sockets_dir, _sockets_tmp) = if sample_sock_len <= MAX_UNIX_SOCK_PATH_BYTES {
+        (default_sockets_dir, None)
+    } else {
+        let tmp_base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let td = tempfile::Builder::new()
+            .prefix("cantn-")
+            .tempdir_in(&tmp_base)
+            .map_err(|e| format!("creating short worker sockets dir: {e}"))?;
+        let p = td.path().to_path_buf();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod 0700 '{}': {e}", p.display()))?;
+        }
+        (p, Some(td))
+    };
 
     let pool_cfg = cfg.to_pool_config();
     let pool = if pool_cfg.repos.is_empty() {
@@ -383,6 +544,8 @@ pub async fn run_worker(opts: WorkerRunOptions, shutdown: CancellationToken) -> 
         repo_meta,
         capabilities,
         sockets_dir,
+        _sockets_tmp,
+        pi_sessions_dir,
         launch_config: opts.launch_config,
         delta_coalesce: opts.delta_coalesce,
         state: Mutex::new(WorkerState::default()),
@@ -429,9 +592,26 @@ pub async fn run_worker(opts: WorkerRunOptions, shutdown: CancellationToken) -> 
 
     // Graceful teardown: stop all running local assignments and shut down local pool cleanly.
     runtime.shutdown_all_assignments().await;
-    if let Some(mgr) = runtime.pool.as_ref() {
-        if let Ok(owned) = Arc::try_unwrap(Arc::clone(mgr)) {
-            let _ = owned.shutdown().await;
+    let unwrap_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut rt_opt = Some(runtime);
+    while let Some(rt_arc) = rt_opt.take() {
+        match Arc::try_unwrap(rt_arc) {
+            Ok(rt) => {
+                if let Some(mgr_arc) = rt.pool {
+                    if let Ok(owned) = Arc::try_unwrap(mgr_arc) {
+                        let _ = owned.shutdown().await;
+                    }
+                }
+                break;
+            }
+            Err(rt_arc) => {
+                if tokio::time::Instant::now() >= unwrap_deadline {
+                    drop(rt_arc);
+                    break;
+                }
+                rt_opt = Some(rt_arc);
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
         }
     }
     Ok(())
@@ -511,11 +691,25 @@ impl LocalAssignment {
         };
         (seq, frame)
     }
+
+    fn prune_acked(&mut self, last_acked_event_seq: u64) {
+        while let Some(front) = self.event_ring.front() {
+            if front.event_seq <= last_acked_event_seq {
+                if let Some(dropped) = self.event_ring.pop_front() {
+                    self.event_ring_bytes =
+                        self.event_ring_bytes.saturating_sub(dropped.approx_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct WorkerState {
     outbound_tx: Option<mpsc::Sender<WsNodeClientFrame>>,
+    conn_cancel: Option<CancellationToken>,
     assignments: HashMap<String, LocalAssignment>,
     slot_hub_base_refs: HashMap<SlotId, String>,
     pending_control_calls:
@@ -529,6 +723,8 @@ struct WorkerRuntime {
     repo_meta: HashMap<RepoKey, RegisteredRepoMeta>,
     capabilities: NodeCapabilities,
     sockets_dir: PathBuf,
+    _sockets_tmp: Option<tempfile::TempDir>,
+    pi_sessions_dir: PathBuf,
     launch_config: InteractiveLaunchConfig,
     delta_coalesce: Duration,
     state: Mutex<WorkerState>,
@@ -577,20 +773,34 @@ impl WorkerRuntime {
             .collect()
     }
 
-    fn emit_assignment_event(&self, assignment_id: &str, turn_seq: u64, event: RemoteSessionEvent) {
+    async fn emit_assignment_event(
+        &self,
+        assignment_id: &str,
+        turn_seq: u64,
+        event: RemoteSessionEvent,
+    ) {
         let maybe_send = {
             let mut st = self.state.lock().unwrap();
             let frame = st
                 .assignments
                 .get_mut(assignment_id)
                 .map(|a| a.push_event(turn_seq, event).1);
-            match (frame, st.outbound_tx.clone()) {
-                (Some(f), Some(tx)) => Some((tx, f)),
+            match (frame, st.outbound_tx.clone(), st.conn_cancel.clone()) {
+                (Some(f), Some(tx), Some(cancel)) => Some((tx, cancel, f)),
                 _ => None,
             }
         };
-        if let Some((tx, frame)) = maybe_send {
-            let _ = tx.try_send(frame);
+        if let Some((tx, cancel, frame)) = maybe_send {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                res = tokio::time::timeout(WORKER_WS_WRITE_TIMEOUT, tx.send(frame)) => {
+                    if !matches!(res, Ok(Ok(()))) {
+                        // Outbound queue saturated or closed; trigger reconnect so event_ring replays losslessly.
+                        cancel.cancel();
+                    }
+                }
+            }
         }
     }
 
@@ -610,11 +820,10 @@ impl WorkerRuntime {
         self: &Arc<Self>,
         shutdown: CancellationToken,
     ) -> Result<(), String> {
-        let tls_fp = self.cfg.hub_tls_fingerprint()?;
         let hub_pk = self.cfg.hub_public_key()?;
         let client_nonce = random_bytes_32().map_err(|e| e.to_string())?;
 
-        let (mut ws, _) = connect_node_ws(&self.cfg).await?;
+        let (mut ws, tls_fp) = connect_node_ws(&self.cfg).await?;
         send_client_frame(
             &mut ws,
             &WsNodeClientFrame::Hello {
@@ -643,14 +852,9 @@ impl WorkerRuntime {
 
         let conn_cancel = shutdown.child_token();
         let (out_tx, mut out_rx) = mpsc::channel::<WsNodeClientFrame>(WORKER_OUTBOUND_CAP);
-        {
-            self.state.lock().unwrap().outbound_tx = Some(out_tx.clone());
-        }
 
-        // Apply Hub reconciliation actions: replay buffered events for `Keep`, fence `Revoke`.
-        self.apply_reconcile(reconcile, &out_tx);
-
-        // Split WS into dedicated writer + reader tasks so writes never deadlock reads.
+        // Split WS into dedicated writer + reader tasks BEFORE replaying reconciled events so
+        // `out_rx` is actively drained and replay bursts (>256 events) never drop frames.
         let (mut ws_sink, mut ws_stream) = ws.split();
         let (pong_tx, mut pong_rx) = mpsc::channel::<Bytes>(16);
         let writer_cancel = conn_cancel.clone();
@@ -697,6 +901,14 @@ impl WorkerRuntime {
                 }
             }
         });
+
+        // Apply Hub reconciliation actions: fence `Revoke`, prune acked events, stream all
+        // unacked buffered events monotonically, and atomically publish `outbound_tx` once caught up.
+        if !self.apply_reconcile(reconcile, &out_tx, &conn_cancel).await {
+            conn_cancel.cancel();
+            let _ = writer_task.await;
+            return Err("failed replaying reconciled assignment events to Hub".into());
+        }
 
         // Watch local pool snapshot changes and push `InventoryUpdated` to Hub.
         let inv_watcher = self.pool.as_ref().map(|pool| {
@@ -776,6 +988,7 @@ impl WorkerRuntime {
         {
             let mut st = self.state.lock().unwrap();
             st.outbound_tx = None;
+            st.conn_cancel = None;
             for (_, tx) in st.pending_control_calls.drain() {
                 let _ = tx.send(Err("disconnected from Hub".into()));
             }
@@ -787,12 +1000,13 @@ impl WorkerRuntime {
         }
     }
 
-    fn apply_reconcile(
+    async fn apply_reconcile(
         &self,
         reconcile: Vec<ReconcileAction>,
         out_tx: &mpsc::Sender<WsNodeClientFrame>,
-    ) {
-        let mut to_replay: Vec<WsNodeClientFrame> = Vec::new();
+        conn_cancel: &CancellationToken,
+    ) -> bool {
+        let mut kept: HashMap<String, (u64, u64)> = HashMap::new();
         let mut to_revoke: Vec<(
             mpsc::UnboundedSender<AssignmentCmd>,
             CancellationToken,
@@ -801,24 +1015,18 @@ impl WorkerRuntime {
         )> = Vec::new();
 
         {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
             for action in reconcile {
                 match action {
                     ReconcileAction::Keep {
                         assignment_id,
                         lease_epoch,
+                        last_acked_event_seq,
                     } => {
-                        if let Some(a) = st.assignments.get(&assignment_id) {
+                        if let Some(a) = st.assignments.get_mut(&assignment_id) {
                             if a.lease_epoch == lease_epoch {
-                                for ev in &a.event_ring {
-                                    to_replay.push(WsNodeClientFrame::SessionEvent {
-                                        assignment_id: a.assignment_id.clone(),
-                                        lease_epoch: a.lease_epoch,
-                                        event_seq: ev.event_seq,
-                                        turn_seq: ev.turn_seq,
-                                        event: ev.event.clone(),
-                                    });
-                                }
+                                a.prune_acked(last_acked_event_seq);
+                                kept.insert(assignment_id, (lease_epoch, last_acked_event_seq));
                             }
                         }
                     }
@@ -842,14 +1050,56 @@ impl WorkerRuntime {
             }
         }
 
-        for frame in to_replay {
-            let _ = out_tx.try_send(frame);
-        }
         for (cmd_tx, stop, proxy_cancel, fenced_flag) in to_revoke {
             fenced_flag.store(true, Ordering::Release);
             proxy_cancel.cancel();
             stop.cancel();
             let _ = cmd_tx.send(AssignmentCmd::Revoke);
+        }
+
+        // Drain unacked events in bounded batches while `outbound_tx` is still `None`, then
+        // atomically install `outbound_tx` once caught up so live events never overtake replayed ones.
+        loop {
+            let mut batch: Vec<WsNodeClientFrame> = Vec::new();
+            {
+                let mut st = self.state.lock().unwrap();
+                for (aid, (lease_epoch, sent_up_to)) in kept.iter_mut() {
+                    if let Some(a) = st.assignments.get(aid) {
+                        if a.lease_epoch == *lease_epoch {
+                            for ev in &a.event_ring {
+                                if ev.event_seq > *sent_up_to {
+                                    batch.push(WsNodeClientFrame::SessionEvent {
+                                        assignment_id: a.assignment_id.clone(),
+                                        lease_epoch: a.lease_epoch,
+                                        event_seq: ev.event_seq,
+                                        turn_seq: ev.turn_seq,
+                                        event: ev.event.clone(),
+                                    });
+                                    *sent_up_to = ev.event_seq;
+                                }
+                            }
+                        }
+                    }
+                }
+                if batch.is_empty() {
+                    st.outbound_tx = Some(out_tx.clone());
+                    st.conn_cancel = Some(conn_cancel.clone());
+                    return true;
+                }
+            }
+
+            for frame in batch {
+                let sent = tokio::select! {
+                    biased;
+                    _ = conn_cancel.cancelled() => false,
+                    res = tokio::time::timeout(WORKER_WS_WRITE_TIMEOUT, out_tx.send(frame)) => {
+                        matches!(res, Ok(Ok(())))
+                    }
+                };
+                if !sent {
+                    return false;
+                }
+            }
         }
     }
 
@@ -1228,24 +1478,34 @@ impl WorkerRuntime {
             .pool
             .as_ref()
             .ok_or_else(|| "worker has no local pool".to_owned())?;
+        let refreshed = pool
+            .refresh(slot_id.clone())
+            .await
+            .map_err(|e| format!("refreshing slot '{}' before bundling: {e}", slot_id.0))?;
+        if !matches!(refreshed.state, SlotState::ReadyToLand { .. }) {
+            return Err(format!(
+                "refusing to bundle slot '{}': expected ReadyToLand state, found {:?}",
+                slot_id.0, refreshed.state
+            ));
+        }
+        if refreshed.base_rev.as_ref() != Some(&base_rev) {
+            return Err("local slot base_rev does not match Hub request".into());
+        }
+        if refreshed.head_rev.as_ref() != Some(&expected_head) {
+            return Err("local slot head_rev does not match expected_head".into());
+        }
+
         let snap = pool.snapshot();
-        let (repo_path, vcs, slot) = snap
+        let (repo_path, vcs) = snap
             .repos
             .iter()
             .find_map(|r| {
                 r.slots
                     .iter()
-                    .find(|s| s.id == slot_id)
-                    .map(|s| (r.repo.clone(), r.vcs, s.clone()))
+                    .any(|s| s.id == slot_id)
+                    .then(|| (r.repo.clone(), r.vcs))
             })
             .ok_or_else(|| format!("unknown slot '{}'", slot_id.0))?;
-
-        if slot.base_rev.as_ref() != Some(&base_rev) {
-            return Err("local slot base_rev does not match Hub request".into());
-        }
-        if slot.head_rev.as_ref() != Some(&expected_head) {
-            return Err("local slot head_rev does not match expected_head".into());
-        }
 
         let tmp = tempfile::Builder::new()
             .prefix("cant-worker-land-")
@@ -1334,10 +1594,17 @@ impl WorkerRuntime {
                 ))
             })?
             .clone();
+        validate_assignment_id(&args.assignment_id).map_err(StartSessionFailure::Error)?;
         if !crate::config::valid_base_ref(&args.base_ref) {
             return Err(StartSessionFailure::Error(format!(
                 "invalid base_ref '{}'",
                 args.base_ref
+            )));
+        }
+        if !is_valid_commit_oid(&args.base_rev.0) {
+            return Err(StartSessionFailure::Error(format!(
+                "invalid base_rev commit OID '{}'",
+                args.base_rev.0
             )));
         }
         let git_dir = resolve_repo_git_dir(&meta.repo_path, meta.vcs)
@@ -1410,19 +1677,27 @@ impl WorkerRuntime {
 
         let slot_id = grant.slot_id.clone();
         let lease_id = grant.lease_id.clone();
-        let slot_path = grant.path.clone();
-        let slot_env = grant.env.clone();
+        let slot_path = grant
+            .path
+            .canonicalize()
+            .unwrap_or_else(|_| grant.path.clone());
+        let mut slot_env = grant.env.clone();
+        slot_env.retain(|k, _| {
+            !k.starts_with("CANT_NODE_") && k != "CANT_DATA_DIR" && k != "CANT_CONFIG"
+        });
 
-        // 3. Spawn strictly scoped `0600` per-assignment local Unix control-proxy socket.
+        // 3. Spawn strictly scoped `0600` per-assignment local Unix control-proxy socket with a
+        //    cryptographically random per-assignment `ReplLaunchId` secret token.
         let proxy_cancel = CancellationToken::new();
-        let sock_path = self
-            .sockets_dir
-            .join(format!("{}.sock", args.assignment_id));
+        let launch_token = ReplLaunchId(uuid::Uuid::new_v4().to_string());
+        let short_id = uuid::Uuid::new_v4().simple().to_string();
+        let sock_path = self.sockets_dir.join(format!("a-{}.sock", &short_id[..12]));
         if let Err(err) = self
             .spawn_assignment_control_proxy(
                 sock_path.clone(),
                 args.assignment_id.clone(),
                 args.lease_epoch,
+                launch_token.clone(),
                 proxy_cancel.clone(),
             )
             .await
@@ -1440,7 +1715,7 @@ impl WorkerRuntime {
             .unwrap_or(SessionGuest::Native);
         let spawn_env = InteractiveSpawnEnv {
             repl_guest,
-            launch: None,
+            launch: Some(launch_token),
             daemon_socket: Some(sock_path.clone()),
             slot_env,
             session_id: args.session_id.clone(),
@@ -1448,9 +1723,13 @@ impl WorkerRuntime {
             model: args.model.clone(),
             system_prompt: args.system_prompt.clone(),
             session_skills: SessionSkillLaunch::default(),
-            pi_session_file: None,
+            pi_session_file: (args.driver == "pi").then(|| {
+                self.pi_sessions_dir
+                    .join(format!("{}.jsonl", args.assignment_id))
+            }),
             resume_handle: None,
             strict_native: false,
+            isolate_node_env: true,
         };
         let stop = CancellationToken::new();
         let mut backend = match InteractiveBackend::spawn(
@@ -1515,7 +1794,8 @@ impl WorkerRuntime {
                 &args.assignment_id,
                 0,
                 RemoteSessionEvent::ObservedModel { model },
-            );
+            )
+            .await;
         }
 
         if let Some(prompt) = args.initial_prompt {
@@ -1568,10 +1848,24 @@ impl WorkerRuntime {
         fenced_flag: Arc<AtomicBool>,
     ) {
         let mut seen_prompts: HashSet<String> = HashSet::new();
+        let mut queued_prompts: VecDeque<(u64, String, String)> = VecDeque::new();
         let mut fenced = false;
         let mut exit_reason: Option<String> = None;
 
-        while let Some(cmd) = cmd_rx.recv().await {
+        loop {
+            let cmd = if let Some((turn_seq, prompt, idempotency_key)) = queued_prompts.pop_front()
+            {
+                AssignmentCmd::Prompt {
+                    turn_seq,
+                    prompt,
+                    idempotency_key,
+                }
+            } else {
+                let Some(next) = cmd_rx.recv().await else {
+                    break;
+                };
+                next
+            };
             match cmd {
                 AssignmentCmd::Prompt {
                     turn_seq,
@@ -1606,11 +1900,13 @@ impl WorkerRuntime {
                                     _ = tokio::time::sleep_until(deadline) => {
                                         if !delta_buf.is_empty() {
                                             let text = std::mem::take(&mut delta_buf);
-                                            rt_emit.emit_assignment_event(
-                                                &aid_emit,
-                                                turn_seq,
-                                                RemoteSessionEvent::Delta { text },
-                                            );
+                                            rt_emit
+                                                .emit_assignment_event(
+                                                    &aid_emit,
+                                                    turn_seq,
+                                                    RemoteSessionEvent::Delta { text },
+                                                )
+                                                .await;
                                         }
                                         flush_deadline = None;
                                         continue;
@@ -1623,11 +1919,13 @@ impl WorkerRuntime {
                             let Some(ev) = next_ev else {
                                 if !delta_buf.is_empty() {
                                     let text = std::mem::take(&mut delta_buf);
-                                    rt_emit.emit_assignment_event(
-                                        &aid_emit,
-                                        turn_seq,
-                                        RemoteSessionEvent::Delta { text },
-                                    );
+                                    rt_emit
+                                        .emit_assignment_event(
+                                            &aid_emit,
+                                            turn_seq,
+                                            RemoteSessionEvent::Delta { text },
+                                        )
+                                        .await;
                                 }
                                 break;
                             };
@@ -1643,25 +1941,29 @@ impl WorkerRuntime {
                             // Flush pending coalesced deltas before any non-delta event!
                             if !delta_buf.is_empty() {
                                 let text = std::mem::take(&mut delta_buf);
-                                rt_emit.emit_assignment_event(
-                                    &aid_emit,
-                                    turn_seq,
-                                    RemoteSessionEvent::Delta { text },
-                                );
+                                rt_emit
+                                    .emit_assignment_event(
+                                        &aid_emit,
+                                        turn_seq,
+                                        RemoteSessionEvent::Delta { text },
+                                    )
+                                    .await;
                                 flush_deadline = None;
                             }
 
                             match ev {
                                 crate::sessions::driver::SessionEvent::Delta(_) => unreachable!(),
                                 crate::sessions::driver::SessionEvent::Progress(text) => {
-                                    rt_emit.emit_assignment_event(
-                                        &aid_emit,
-                                        turn_seq,
-                                        RemoteSessionEvent::Progress {
-                                            status: "progress".into(),
-                                            detail: Some(text),
-                                        },
-                                    );
+                                    rt_emit
+                                        .emit_assignment_event(
+                                            &aid_emit,
+                                            turn_seq,
+                                            RemoteSessionEvent::Progress {
+                                                status: "progress".into(),
+                                                detail: Some(text),
+                                            },
+                                        )
+                                        .await;
                                 }
                                 crate::sessions::driver::SessionEvent::DiscardPartial => {}
                                 crate::sessions::driver::SessionEvent::Activity {
@@ -1677,19 +1979,21 @@ impl WorkerRuntime {
                                     let kind = tool_name.unwrap_or_else(|| {
                                         if active { "tool_start" } else { "tool_end" }.into()
                                     });
-                                    rt_emit.emit_assignment_event(
-                                        &aid_emit,
-                                        turn_seq,
-                                        RemoteSessionEvent::Activity {
-                                            call_id,
-                                            kind,
-                                            summary,
-                                            code,
-                                            language,
-                                            output,
-                                            is_error,
-                                        },
-                                    );
+                                    rt_emit
+                                        .emit_assignment_event(
+                                            &aid_emit,
+                                            turn_seq,
+                                            RemoteSessionEvent::Activity {
+                                                call_id,
+                                                kind,
+                                                summary,
+                                                code,
+                                                language,
+                                                output,
+                                                is_error,
+                                            },
+                                        )
+                                        .await;
                                 }
                                 crate::sessions::driver::SessionEvent::PermissionRequested {
                                     rpc_id,
@@ -1700,53 +2004,63 @@ impl WorkerRuntime {
                                         .lock()
                                         .unwrap()
                                         .insert(request.request_id.clone(), (rpc_id, allow_opt));
-                                    rt_emit.emit_assignment_event(
-                                        &aid_emit,
-                                        turn_seq,
-                                        RemoteSessionEvent::PermissionRequest { request },
-                                    );
+                                    rt_emit
+                                        .emit_assignment_event(
+                                            &aid_emit,
+                                            turn_seq,
+                                            RemoteSessionEvent::PermissionRequest { request },
+                                        )
+                                        .await;
                                 }
                                 crate::sessions::driver::SessionEvent::ObservedModel(model) => {
-                                    rt_emit.emit_assignment_event(
-                                        &aid_emit,
-                                        turn_seq,
-                                        RemoteSessionEvent::ObservedModel { model },
-                                    );
+                                    rt_emit
+                                        .emit_assignment_event(
+                                            &aid_emit,
+                                            turn_seq,
+                                            RemoteSessionEvent::ObservedModel { model },
+                                        )
+                                        .await;
                                 }
                                 crate::sessions::driver::SessionEvent::ContextUsage(Some(
                                     usage,
                                 )) => {
-                                    rt_emit.emit_assignment_event(
-                                        &aid_emit,
-                                        turn_seq,
-                                        RemoteSessionEvent::ContextUsage { usage },
-                                    );
+                                    rt_emit
+                                        .emit_assignment_event(
+                                            &aid_emit,
+                                            turn_seq,
+                                            RemoteSessionEvent::ContextUsage { usage },
+                                        )
+                                        .await;
                                 }
                                 crate::sessions::driver::SessionEvent::ContextUsage(None)
                                 | crate::sessions::driver::SessionEvent::HarnessAutoCompacted => {}
                                 crate::sessions::driver::SessionEvent::TurnTokenUsage(u) => {
-                                    rt_emit.emit_assignment_event(
-                                        &aid_emit,
-                                        turn_seq,
-                                        RemoteSessionEvent::TurnTokenUsage {
-                                            input_tokens: u.input_tokens,
-                                            output_tokens: u.output_tokens,
-                                            cache_read_tokens: u.cache_read_tokens,
-                                            cache_write_tokens: u.cache_write_tokens,
-                                        },
-                                    );
+                                    rt_emit
+                                        .emit_assignment_event(
+                                            &aid_emit,
+                                            turn_seq,
+                                            RemoteSessionEvent::TurnTokenUsage {
+                                                input_tokens: u.input_tokens,
+                                                output_tokens: u.output_tokens,
+                                                cache_read_tokens: u.cache_read_tokens,
+                                                cache_write_tokens: u.cache_write_tokens,
+                                            },
+                                        )
+                                        .await;
                                 }
                                 crate::sessions::driver::SessionEvent::TurnComplete {
                                     assistant_text,
                                     ..
                                 } => {
-                                    rt_emit.emit_assignment_event(
-                                        &aid_emit,
-                                        turn_seq,
-                                        RemoteSessionEvent::TurnComplete {
-                                            text: assistant_text,
-                                        },
-                                    );
+                                    rt_emit
+                                        .emit_assignment_event(
+                                            &aid_emit,
+                                            turn_seq,
+                                            RemoteSessionEvent::TurnComplete {
+                                                text: assistant_text,
+                                            },
+                                        )
+                                        .await;
                                 }
                             }
                         }
@@ -1793,7 +2107,17 @@ impl WorkerRuntime {
                                             stop_after_turn = true;
                                         }
                                         Some(AssignmentCmd::SkillsUpdated) => {}
-                                        Some(AssignmentCmd::Prompt { .. }) => {}
+                                        Some(AssignmentCmd::Prompt {
+                                            turn_seq,
+                                            prompt,
+                                            idempotency_key,
+                                        }) => {
+                                            queued_prompts.push_back((
+                                                turn_seq,
+                                                prompt,
+                                                idempotency_key,
+                                            ));
+                                        }
                                         None => {
                                             stop.cancel();
                                             stop_after_turn = true;
@@ -1849,7 +2173,8 @@ impl WorkerRuntime {
                 RemoteSessionEvent::Exited {
                     reason: exit_reason,
                 },
-            );
+            )
+            .await;
         }
 
         self.state
@@ -1868,8 +2193,19 @@ impl WorkerRuntime {
         sock_path: PathBuf,
         assignment_id: String,
         lease_epoch: u64,
+        launch_token: ReplLaunchId,
         cancel: CancellationToken,
     ) -> Result<(), String> {
+        if let Some(parent) = sock_path.parent() {
+            let meta = fs::symlink_metadata(parent)
+                .map_err(|e| format!("stat control proxy dir '{}': {e}", parent.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing symlinked control proxy dir '{}'",
+                    parent.display()
+                ));
+            }
+        }
         let _ = fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).map_err(|e| {
             format!(
@@ -1880,7 +2216,10 @@ impl WorkerRuntime {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+            if let Err(e) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
+                let _ = fs::remove_file(&sock_path);
+                return Err(format!("chmod 0600 '{}': {e}", sock_path.display()));
+            }
         }
 
         let rt = Arc::clone(self);
@@ -1893,14 +2232,23 @@ impl WorkerRuntime {
                         let Ok((stream, _)) = res else { break };
                         let rt_conn = Arc::clone(&rt);
                         let aid = assignment_id.clone();
+                        let tok = launch_token.clone();
                         let conn_cancel = cancel.clone();
                         tokio::spawn(async move {
                             let service = service_fn(move |req: Request<Incoming>| {
                                 let rt_req = Arc::clone(&rt_conn);
                                 let aid_req = aid.clone();
+                                let tok_req = tok.clone();
                                 async move {
                                     Ok::<_, std::convert::Infallible>(
-                                        handle_proxy_http(rt_req, aid_req, lease_epoch, req).await,
+                                        handle_proxy_http(
+                                            rt_req,
+                                            aid_req,
+                                            lease_epoch,
+                                            tok_req,
+                                            req,
+                                        )
+                                        .await,
                                     )
                                 }
                             });
@@ -2009,10 +2357,18 @@ enum StartSessionFailure {
     Error(String),
 }
 
+fn verify_launch_token(provided: Option<&ReplLaunchId>, expected: &ReplLaunchId) -> bool {
+    let Some(provided) = provided else {
+        return false;
+    };
+    constant_time::verify_slices_are_equal(provided.0.as_bytes(), expected.0.as_bytes()).is_ok()
+}
+
 async fn handle_proxy_http(
     rt: Arc<WorkerRuntime>,
     assignment_id: String,
     lease_epoch: u64,
+    expected_launch: ReplLaunchId,
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     if req.method() != Method::POST || req.uri().path() != "/v2/rpc" {
@@ -2066,9 +2422,18 @@ async fn handle_proxy_http(
             supervised: false,
         },
         DaemonRequest::ControlTools {
+            launch,
             disabled_namespaces,
             ..
         } => {
+            if !verify_launch_token(launch.as_ref(), &expected_launch) {
+                return json_rpc_response(
+                    StatusCode::FORBIDDEN,
+                    &DaemonResponse::Error {
+                        message: "unauthorized: invalid or missing CANT_REPL_LAUNCH token".into(),
+                    },
+                );
+            }
             let call_id = format!("ctl_{}", uuid::Uuid::new_v4().simple());
             match rt
                 .forward_control_request(
@@ -2093,11 +2458,20 @@ async fn handle_proxy_http(
             }
         }
         DaemonRequest::ControlCall {
+            launch,
             disabled_namespaces,
             tool,
             arguments,
             ..
         } => {
+            if !verify_launch_token(launch.as_ref(), &expected_launch) {
+                return json_rpc_response(
+                    StatusCode::FORBIDDEN,
+                    &DaemonResponse::Error {
+                        message: "unauthorized: invalid or missing CANT_REPL_LAUNCH token".into(),
+                    },
+                );
+            }
             let call_id = format!("ctl_{}", uuid::Uuid::new_v4().simple());
             match rt
                 .forward_control_request(
@@ -2125,9 +2499,14 @@ async fn handle_proxy_http(
                 },
             }
         }
-        _ => DaemonResponse::Error {
-            message: "Operation is not permitted on worker node control proxy".into(),
-        },
+        _ => {
+            return json_rpc_response(
+                StatusCode::FORBIDDEN,
+                &DaemonResponse::Error {
+                    message: "Operation is not permitted on worker node control proxy".into(),
+                },
+            );
+        }
     };
     json_rpc_response(StatusCode::OK, &resp)
 }
@@ -2171,8 +2550,8 @@ fn rewrite_slot_base_ref(mut slot: SlotSummary, hub_refs: &HashMap<SlotId, Strin
 
 async fn connect_tls_to_hub(
     cfg: &WorkerNodeConfig,
-) -> Result<(TlsStream<TcpStream>, String, String), String> {
-    let parsed = url::Url::parse(&cfg.hub_url).map_err(|e| format!("invalid hub_url: {e}"))?;
+) -> Result<(TlsStream<TcpStream>, String, String, [u8; 32]), String> {
+    let parsed = validate_hub_ws_url(&cfg.hub_url)?;
     let host = parsed
         .host_str()
         .ok_or_else(|| "hub_url missing host".to_owned())?
@@ -2208,6 +2587,16 @@ async fn connect_tls_to_hub(
         .map_err(|_| "PQ-TLS handshake timed out".to_owned())?
         .map_err(|e| format!("PQ-TLS handshake failed: {e}"))?;
 
+    // Extract the live negotiated peer leaf certificate SHA-256 so both pinned certs AND
+    // `trust_system_ca: true` CA-signed certs bind transcripts to the actual TLS peer certificate.
+    let peer_tls_fp = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|leaf| cert_sha256(leaf.as_ref()))
+        .ok_or_else(|| "Hub TLS handshake presented no peer certificate".to_owned())?;
+
     let host_header = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -2218,21 +2607,20 @@ async fn connect_tls_to_hub(
     } else {
         parsed.path().to_owned()
     };
-    Ok((tls, host_header, path))
+    Ok((tls, host_header, path, peer_tls_fp))
 }
 
 async fn connect_node_ws(
     cfg: &WorkerNodeConfig,
 ) -> Result<(WebSocketStream<TlsStream<TcpStream>>, [u8; 32]), String> {
-    let tls_fp = cfg.hub_tls_fingerprint()?;
-    let (tls, _host_header, _path) = connect_tls_to_hub(cfg).await?;
+    let (tls, _host_header, _path, peer_tls_fp) = connect_tls_to_hub(cfg).await?;
     let mut ws_cfg = WebSocketConfig::default();
     ws_cfg.max_message_size = Some(MAX_NODE_FRAME_BYTES);
     ws_cfg.max_frame_size = Some(MAX_NODE_FRAME_BYTES);
     let (ws, _) = tokio_tungstenite::client_async_with_config(&cfg.hub_url, tls, Some(ws_cfg))
         .await
         .map_err(|e| format!("WebSocket handshake to {} failed: {e}", cfg.hub_url))?;
-    Ok((ws, tls_fp))
+    Ok((ws, peer_tls_fp))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2423,7 +2811,7 @@ async fn upload_bundle_to_hub(
         return Err("bundle size changed before upload".into());
     }
 
-    let (tls, host_header, _) = connect_tls_to_hub(cfg).await?;
+    let (tls, host_header, _, _) = connect_tls_to_hub(cfg).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
         .await
         .map_err(|e| format!("HTTP/1.1 transfer handshake failed: {e}"))?;
@@ -2469,11 +2857,14 @@ async fn upload_bundle_to_hub(
         .map_err(|e| format!("bundle upload failed: {e}"))?;
 
     let status = resp.status();
-    let body = Limited::new(resp.into_body(), 16 * 1024)
-        .collect()
-        .await
-        .map(|b| b.to_bytes())
-        .unwrap_or_default();
+    let body = tokio::time::timeout(
+        TRANSFER_HTTP_TIMEOUT,
+        Limited::new(resp.into_body(), 16 * 1024).collect(),
+    )
+    .await
+    .map_err(|_| "timed out reading Hub bundle upload response".to_owned())?
+    .map(|b| b.to_bytes())
+    .unwrap_or_default();
     if status != StatusCode::OK {
         return Err(format!(
             "Hub rejected bundle upload ({status}): {}",
@@ -2492,7 +2883,7 @@ async fn download_bundle_from_hub(
 ) -> Result<[u8; 32], String> {
     let _ = hub_http_origin(&cfg.hub_url)?;
     validate_transfer_url_path(&grant.url_path)?;
-    let (tls, host_header, _) = connect_tls_to_hub(cfg).await?;
+    let (tls, host_header, _, _) = connect_tls_to_hub(cfg).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
         .await
         .map_err(|e| format!("HTTP/1.1 download handshake failed: {e}"))?;
@@ -2720,6 +3111,9 @@ async fn collect_local_tips(
 }
 
 async fn ensure_cant_base_ref(git_dir: &Path, rev: &Revision) -> Result<(), String> {
+    if !is_valid_commit_oid(&rev.0) {
+        return Err(format!("invalid base_rev commit OID '{}'", rev.0));
+    }
     let full_ref = format!("refs/cant/bases/{}", rev.0);
     let out = Command::new("git")
         .env_remove("GIT_DIR")

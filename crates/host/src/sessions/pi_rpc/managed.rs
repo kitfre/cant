@@ -34,6 +34,7 @@ fn fixture(stamped: bool, script: &str) -> (TempDir, InteractiveSpawnEnv, PiLaun
         pi_session_file: Some(cwd.path().join("demo.jsonl")),
         resume_handle: None,
         strict_native: false,
+        isolate_node_env: false,
     };
     let launch = PiLaunchConfig {
         program: "/bin/sh".into(),

@@ -1704,6 +1704,7 @@ async fn disconnect_reconnect_event_seq_dedup_and_lease_fencing() {
     assert!(reconcile.contains(&ReconcileAction::Keep {
         assignment_id: assignment_id.clone(),
         lease_epoch,
+        last_acked_event_seq: 2,
     }));
     assert!(reconcile.iter().any(|r| matches!(
         r,
@@ -2553,6 +2554,7 @@ async fn hub_restart_boot_grace_rehydration_and_missing_assignment_reconciliatio
         reconcile.contains(&ReconcileAction::Keep {
             assignment_id: keep_aid.clone(),
             lease_epoch: keep_epoch,
+            last_acked_event_seq: 0,
         }),
         "boot-grace assignment reported by reconnecting node must receive Keep: {reconcile:?}"
     );

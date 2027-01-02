@@ -255,6 +255,8 @@ pub enum ReconcileAction {
     Keep {
         assignment_id: String,
         lease_epoch: u64,
+        #[serde(default)]
+        last_acked_event_seq: u64,
     },
     Revoke {
         assignment_id: String,

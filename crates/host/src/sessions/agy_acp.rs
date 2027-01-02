@@ -1200,6 +1200,7 @@ async fn agy_exports_only_the_stamped_guests_mcp_route() {
             pi_session_file: None,
             resume_handle: None,
             strict_native: false,
+            isolate_node_env: false,
         };
         let agy = AgyInteractiveProcess::spawn(&launch, &cwd, &env).unwrap();
         agy.shutdown().await;

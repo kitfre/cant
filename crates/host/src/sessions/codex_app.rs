@@ -1038,6 +1038,7 @@ mod tests {
             pi_session_file: None,
             resume_handle: None,
             strict_native: false,
+            isolate_node_env: false,
         };
         CodexAppProcess::spawn(&launch, &cwd, &env)
             .unwrap()

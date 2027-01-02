@@ -653,6 +653,7 @@ impl SessionManager {
     /// Rehydrate a `RemoteSessionBinding` onto a SQLite-hydrated `SessionEntry` during Hub boot
     /// grace so a reconnecting node resumes events, control calls, and prompts seamlessly.
     /// Returns `Some(channel_id)` when the session was rehydrated, or `None` if absent/terminal.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rehydrate_remote_session(
         &self,
         session_id: &str,
@@ -661,6 +662,7 @@ impl SessionManager {
         assignment_id: String,
         lease_epoch: u64,
         slot_id: Option<SlotId>,
+        last_event_seq: u64,
     ) -> Option<Option<String>> {
         let mut inner = self.inner.lock().unwrap();
         let entry = inner.sessions.get_mut(session_id)?;
@@ -681,7 +683,7 @@ impl SessionManager {
             assignment_id,
             lease_epoch,
             slot_id,
-            last_event_seq: 0,
+            last_event_seq,
             active_turn_seq: entry.next_turn_seq,
             turn_started_ms: None,
             turn_tool_calls: 0,
@@ -702,26 +704,22 @@ impl SessionManager {
         assignment_id: &str,
         lease_epoch: u64,
         allow_from_boot_grace: bool,
-    ) -> bool {
-        let updated = {
+    ) -> Option<u64> {
+        let (last_event_seq, updated) = {
             let mut inner = self.inner.lock().unwrap();
-            let Some(entry) = inner.sessions.get_mut(session_id) else {
-                return false;
-            };
-            let matches = entry.remote.as_ref().is_some_and(|r| {
-                &r.node_id == node_id
+            let entry = inner.sessions.get_mut(session_id)?;
+            let last_event_seq = entry.remote.as_ref().and_then(|r| {
+                (&r.node_id == node_id
                     && r.assignment_id == assignment_id
-                    && r.lease_epoch == lease_epoch
-            });
-            if !matches {
-                return false;
-            }
-            match entry.summary.status {
-                SessionStatus::Stopped | SessionStatus::Error => return false,
+                    && r.lease_epoch == lease_epoch)
+                    .then_some(r.last_event_seq)
+            })?;
+            let updated = match entry.summary.status {
+                SessionStatus::Stopped | SessionStatus::Error => return None,
                 SessionStatus::Interrupted | SessionStatus::Hibernated
                     if !allow_from_boot_grace =>
                 {
-                    return false;
+                    return None;
                 }
                 SessionStatus::Interrupted
                 | SessionStatus::Hibernated
@@ -731,12 +729,13 @@ impl SessionManager {
                     Some(self.visible_summary(entry))
                 }
                 _ => None,
-            }
+            };
+            (last_event_seq, updated)
         };
         if let Some(summary) = updated {
             self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
         }
-        true
+        Some(last_event_seq)
     }
 
     pub(crate) fn interrupt_remote_session(&self, session_id: &str, reason: &str) {

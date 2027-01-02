@@ -149,6 +149,7 @@ impl WorkerNodeConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        validate_hub_ws_url(&self.hub_url)?;
         let _ = self.hub_tls_fingerprint()?;
         let _ = self.hub_public_key()?;
         validate_node_name(&self.node_name)?;
@@ -258,6 +259,12 @@ pub fn save_node_config(state_dir: &Path, cfg: &WorkerNodeConfig) -> Result<(), 
     bytes.push(b'\n');
     write_atomic_file(&path, &bytes, 0o600)
         .map_err(|e| format!("writing '{}': {e}", path.display()))
+}
+
+pub fn load_node_identity(state_dir: &Path) -> Result<HybridKeypair, String> {
+    let state_dir = ensure_state_dir(state_dir)?;
+    let path = node_identity_path(&state_dir);
+    HybridKeypair::load_from_path(&path).map_err(|e| e.to_string())
 }
 
 pub fn load_or_generate_node_identity(state_dir: &Path) -> Result<HybridKeypair, String> {
@@ -388,6 +395,7 @@ pub async fn add_worker_repo_clone(
     slots: u32,
     base_ref: Option<String>,
 ) -> Result<WorkerRepoEntry, String> {
+    let url = url.trim();
     validate_clone_url(url)?;
     if !(1..=64).contains(&slots) {
         return Err(format!("slots must be in 1..=64 (got {slots})"));
@@ -425,7 +433,7 @@ pub async fn add_worker_repo_clone(
             .map_err(|e| format!("chmod 0700 '{}': {e}", repos_dir.display()))?;
     }
     let dest = repos_dir.join(key.as_str());
-    if dest.exists() {
+    if fs::symlink_metadata(&dest).is_ok() {
         return Err(format!(
             "target clone directory '{}' already exists",
             dest.display()
@@ -490,19 +498,39 @@ pub async fn add_worker_repo_clone(
     Ok(entry)
 }
 
+/// Validate that `hub_ws_url` is a clean `wss://` URL (no plaintext `ws://`, userinfo,
+/// query string, or fragment).
+pub fn validate_hub_ws_url(hub_ws_url: &str) -> Result<url::Url, String> {
+    if hub_ws_url.len() > 2048 || hub_ws_url.chars().any(char::is_control) {
+        return Err("hub_url is oversized or contains control characters".into());
+    }
+    let parsed = url::Url::parse(hub_ws_url).map_err(|e| format!("invalid hub_url: {e}"))?;
+    if parsed.scheme() != "wss" {
+        return Err(format!(
+            "hub_url must use wss:// (got '{}')",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err("hub_url missing host".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("hub_url must not contain userinfo".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("hub_url must not contain query or fragment".into());
+    }
+    Ok(parsed)
+}
+
 /// Format a Hub HTTP base URL (`https://host:port`) from `hub_url` (`wss://host:port/v2/node`).
 pub fn hub_http_origin(hub_ws_url: &str) -> Result<String, String> {
-    let parsed = url::Url::parse(hub_ws_url).map_err(|e| format!("invalid hub_url: {e}"))?;
-    let scheme = match parsed.scheme() {
-        "wss" => "https",
-        "ws" => "http",
-        other => return Err(format!("unsupported hub_url scheme '{other}'")),
-    };
+    let parsed = validate_hub_ws_url(hub_ws_url)?;
     let host = parsed
         .host_str()
         .ok_or_else(|| "hub_url missing host".to_owned())?;
     let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-    Ok(format!("{scheme}://{host}{port_part}"))
+    Ok(format!("https://{host}{port_part}"))
 }
 
 /// Helper for tests and CLI to encode a 32-byte fingerprint as lowercase hex.
@@ -526,5 +554,7 @@ mod tests {
             hub_http_origin("wss://127.0.0.1:9443/v2/node").unwrap(),
             "https://127.0.0.1:9443"
         );
+        assert!(hub_http_origin("ws://127.0.0.1:9443/v2/node").is_err());
+        assert!(validate_hub_ws_url("wss://user:pass@127.0.0.1:9443/v2/node").is_err());
     }
 }

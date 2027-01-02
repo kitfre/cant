@@ -118,6 +118,7 @@ async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
             pi_session_file: None,
             resume_handle: None,
             strict_native: false,
+            isolate_node_env: false,
         };
         let proc = InteractiveBackend::spawn(driver, &launch, dir.path(), &env).unwrap();
         proc.shutdown().await;
@@ -7626,6 +7627,7 @@ done
             pi_session_file: None,
             resume_handle: None,
             strict_native: false,
+            isolate_node_env: false,
         };
         assert!(!format!("{env:?}").contains(&id.0));
         let room = Some("ch-demo");

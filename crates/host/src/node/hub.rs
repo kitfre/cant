@@ -393,6 +393,7 @@ impl NodeHub {
                 row.assignment_id.clone(),
                 row.lease_epoch,
                 slot_opt.clone(),
+                row.last_event_seq,
             ) else {
                 stale_rows.push(row);
                 continue;
@@ -710,19 +711,22 @@ impl NodeHub {
                             .then(|| (a.session_id.clone(), a.pending_boot_grace))
                     });
                     if let Some((session_id, was_boot_grace)) = matched {
-                        if self.sessions.resume_reconciled_remote_session(
-                            &session_id,
-                            &node_id,
-                            &rep.assignment_id,
-                            rep.lease_epoch,
-                            was_boot_grace,
-                        ) {
+                        if let Some(last_acked_event_seq) =
+                            self.sessions.resume_reconciled_remote_session(
+                                &session_id,
+                                &node_id,
+                                &rep.assignment_id,
+                                rep.lease_epoch,
+                                was_boot_grace,
+                            )
+                        {
                             if let Some(a) = st.assignments.get_mut(&rep.assignment_id) {
                                 a.pending_boot_grace = false;
                             }
                             actions.push(ReconcileAction::Keep {
                                 assignment_id: rep.assignment_id.clone(),
                                 lease_epoch: rep.lease_epoch,
+                                last_acked_event_seq,
                             });
                             continue;
                         }
@@ -1269,7 +1273,7 @@ impl NodeHub {
                         .map(|l| l.allow_private_rooms)
                         .unwrap_or(false)
                 };
-                let _ = self.sessions.apply_remote_session_event(
+                if let Ok(true) = self.sessions.apply_remote_session_event(
                     &assignment_id,
                     lease_epoch,
                     node_id,
@@ -1277,7 +1281,17 @@ impl NodeHub {
                     event_seq,
                     turn_seq,
                     event,
-                );
+                ) {
+                    let _ = self
+                        .store
+                        .node_update_assignment_last_event_seq(
+                            assignment_id,
+                            lease_epoch,
+                            event_seq,
+                            now_ms(),
+                        )
+                        .await;
+                }
                 true
             }
             WsNodeClientFrame::ControlToolsRequest {
@@ -2119,6 +2133,7 @@ impl NodeHub {
                 lease_epoch,
                 base_rev: base_rev.clone(),
                 state: "active".into(),
+                last_event_seq: 0,
                 created_at_ms: now,
                 updated_at_ms: now,
             })
@@ -2262,6 +2277,7 @@ impl NodeHub {
                             lease_epoch,
                             base_rev,
                             state: "active".into(),
+                            last_event_seq: 0,
                             created_at_ms: now,
                             updated_at_ms: now_ms(),
                         })

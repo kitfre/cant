@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::process::Command;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PROBE_STDOUT_BYTES: u64 = 4096;
 
 const ALLOWLIST_TOOLCHAINS: &[(&str, &[&str])] = &[
     ("cargo", &["--version"]),
@@ -86,6 +87,7 @@ async fn probe_memory_gib() -> u32 {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .kill_on_drop(true)
                 .output(),
         )
         .await;
@@ -163,19 +165,32 @@ async fn probe_toolchains() -> Vec<String> {
 }
 
 async fn probe_one_toolchain(name: &str, exe: &Path, args: &[&str]) -> String {
+    use tokio::io::AsyncReadExt;
+
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await;
-    if let Ok(Ok(output)) = out {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            if let Some(ver) = extract_major_minor(&text) {
-                return format!("{name} {ver}");
-            }
+    let Ok(mut child) = cmd.spawn() else {
+        return name.to_owned();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return name.to_owned();
+    };
+    let fut = async {
+        let mut buf = Vec::new();
+        let mut reader = stdout.take(MAX_PROBE_STDOUT_BYTES);
+        let _ = reader.read_to_end(&mut buf).await;
+        drop(reader);
+        let status = child.wait().await.ok()?;
+        status.success().then_some(buf)
+    };
+    if let Ok(Some(buf)) = tokio::time::timeout(PROBE_TIMEOUT, fut).await {
+        let text = String::from_utf8_lossy(&buf);
+        if let Some(ver) = extract_major_minor(&text) {
+            return format!("{name} {ver}");
         }
     }
     name.to_owned()

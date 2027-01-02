@@ -253,20 +253,32 @@ pub struct InteractiveSpawnEnv {
     pub resume_handle: Option<DriverSessionHandle>,
     /// Imported sessions must never start blank or replay prompts on a failed load.
     pub strict_native: bool,
+    /// When true (worker node child drivers), also strip `CANT_CONFIG` so host config paths
+    /// never leak into remote agent processes. `CANT_NODE_*` and `CANT_DATA_DIR` are always stripped.
+    pub isolate_node_env: bool,
 }
 
 impl InteractiveSpawnEnv {
-    pub(super) fn apply_to(&self, cmd: &mut tokio::process::Command) {
+    pub(crate) fn apply_to(&self, cmd: &mut tokio::process::Command) {
         cmd.envs(&self.slot_env)
             .env_remove("CANT_STRICT")
             .env_remove("CANT_REPL_LAUNCH")
             .env_remove("CANT_REPL_GUEST")
             .env_remove("CANT_AGY_CWD")
             .env_remove("CANT_MCP_CWD")
+            .env_remove("CANT_DATA_DIR")
             .env_remove("NOTIFY_SOCKET")
             .env_remove("WATCHDOG_USEC")
-            .env_remove("WATCHDOG_PID")
-            .env("CANT_WORKER", "1")
+            .env_remove("WATCHDOG_PID");
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_some_and(|s| s.starts_with("CANT_NODE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        if self.isolate_node_env {
+            cmd.env_remove("CANT_CONFIG");
+        }
+        cmd.env("CANT_WORKER", "1")
             .env("CANT_WORKER_SESSION_ID", &self.session_id);
         if let Some(launch) = &self.launch {
             cmd.env("CANT_REPL_LAUNCH", &launch.0)

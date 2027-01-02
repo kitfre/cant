@@ -685,6 +685,7 @@ CREATE TABLE IF NOT EXISTS node_assignments (
     lease_epoch INTEGER NOT NULL,
     base_rev TEXT NOT NULL,
     state TEXT NOT NULL,
+    last_event_seq INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );

@@ -123,6 +123,7 @@ pub struct NodeAssignmentRow {
     pub lease_epoch: u64,
     pub base_rev: Revision,
     pub state: String,
+    pub last_event_seq: u64,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -491,12 +492,17 @@ impl StateStore {
             conn.execute(
                 "INSERT INTO node_assignments (
                     assignment_id, node_id, session_id, slot_id, repo_key,
-                    lease_epoch, base_rev, state, created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    lease_epoch, base_rev, state, last_event_seq, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(assignment_id) DO UPDATE SET
+                    slot_id = CASE WHEN excluded.slot_id != '' THEN excluded.slot_id ELSE node_assignments.slot_id END,
                     lease_epoch = excluded.lease_epoch,
                     base_rev = excluded.base_rev,
                     state = excluded.state,
+                    last_event_seq = CASE
+                        WHEN excluded.lease_epoch > node_assignments.lease_epoch THEN excluded.last_event_seq
+                        ELSE MAX(node_assignments.last_event_seq, excluded.last_event_seq)
+                    END,
                     updated_at_ms = excluded.updated_at_ms
                  WHERE excluded.lease_epoch >= node_assignments.lease_epoch",
                 params![
@@ -508,6 +514,7 @@ impl StateStore {
                     row.lease_epoch as i64,
                     row.base_rev.0,
                     row.state,
+                    row.last_event_seq as i64,
                     row.created_at_ms as i64,
                     row.updated_at_ms as i64,
                 ],
@@ -544,6 +551,32 @@ impl StateStore {
         .await
     }
 
+    pub async fn node_update_assignment_last_event_seq(
+        &self,
+        assignment_id: String,
+        lease_epoch: u64,
+        last_event_seq: u64,
+        updated_at_ms: u64,
+    ) -> Result<bool, NodeStoreError> {
+        self.nodes_op(move |conn| {
+            let rows = conn
+                .execute(
+                    "UPDATE node_assignments
+                     SET last_event_seq = MAX(last_event_seq, ?1), updated_at_ms = ?2
+                     WHERE assignment_id = ?3 AND lease_epoch = ?4 AND last_event_seq < ?1",
+                    params![
+                        last_event_seq as i64,
+                        updated_at_ms as i64,
+                        assignment_id,
+                        lease_epoch as i64
+                    ],
+                )
+                .map_err(db_err)?;
+            Ok(rows == 1)
+        })
+        .await
+    }
+
     pub async fn node_list_assignments(
         &self,
         node_id: Option<NodeId>,
@@ -568,15 +601,16 @@ impl StateStore {
                     lease_epoch: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
                     base_rev: Revision(r.get(6)?),
                     state: r.get(7)?,
-                    created_at_ms: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
-                    updated_at_ms: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                    last_event_seq: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                    created_at_ms: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                    updated_at_ms: u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0),
                 })
             };
             if let Some(nid) = node_id {
                 let mut stmt = conn
                     .prepare(
                         "SELECT assignment_id, node_id, session_id, slot_id, repo_key,
-                                lease_epoch, base_rev, state, created_at_ms, updated_at_ms
+                                lease_epoch, base_rev, state, last_event_seq, created_at_ms, updated_at_ms
                          FROM node_assignments
                          WHERE node_id = ?1
                          ORDER BY created_at_ms ASC",
@@ -592,7 +626,7 @@ impl StateStore {
                 let mut stmt = conn
                     .prepare(
                         "SELECT assignment_id, node_id, session_id, slot_id, repo_key,
-                                lease_epoch, base_rev, state, created_at_ms, updated_at_ms
+                                lease_epoch, base_rev, state, last_event_seq, created_at_ms, updated_at_ms
                          FROM node_assignments
                          ORDER BY created_at_ms ASC",
                     )
@@ -793,6 +827,7 @@ mod tests {
                 lease_epoch: 1,
                 base_rev: Revision("0123456789abcdef0123456789abcdef01234567".into()),
                 state: "active".into(),
+                last_event_seq: 0,
                 created_at_ms: 5_500,
                 updated_at_ms: 5_500,
             })
@@ -824,6 +859,7 @@ mod tests {
                 lease_epoch: 3,
                 base_rev: Revision("0123456789abcdef0123456789abcdef01234567".into()),
                 state: "active".into(),
+                last_event_seq: 42,
                 created_at_ms: 5_500,
                 updated_at_ms: 6_500,
             })
@@ -839,6 +875,7 @@ mod tests {
                 lease_epoch: 2,
                 base_rev: Revision("0123456789abcdef0123456789abcdef01234567".into()),
                 state: "stale".into(),
+                last_event_seq: 1,
                 created_at_ms: 5_500,
                 updated_at_ms: 7_000,
             })
